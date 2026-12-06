@@ -2,6 +2,7 @@ export * from "./artifacts.js";
 export * from "./atif.js";
 export * from "./conformance.js";
 export * from "./execution.js";
+export * from "./fingerprint.js";
 export * from "./json.js";
 export * from "./journal.js";
 export * from "./loop.js";

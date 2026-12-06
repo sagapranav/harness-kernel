@@ -19,6 +19,10 @@ export const EVENT_TYPES = {
   modelProtocolError: "model.protocol.error",
   actionStarted: "action.started",
   actionCompleted: "action.completed",
+  authorizationDecided: "authorization.decided",
+  authorizationRequested: "authorization.requested",
+  budgetExceeded: "budget.exceeded",
+  configChanged: "config.changed",
   childStarted: "child.started",
   childCompleted: "child.completed",
   mailboxMessageReceived: "mailbox.message.received",
@@ -28,6 +32,15 @@ export const EVENT_TYPES = {
   environmentRecorded: "environment.recorded",
   workspaceChanged: "workspace.changed",
 } as const;
+
+/**
+ * `metadata.status` of the placeholder tool result the loop appends for a call
+ * that is held by an unanswered `authorization.requested` event. The
+ * placeholder keeps the transcript paired while the run is checkpointed; it is
+ * not the call's result, so it never closes the call for compaction or crash
+ * recovery. The real result (or the denial) supersedes it in the projection.
+ */
+export const AWAITING_AUTHORIZATION_STATUS = "awaiting_authorization";
 
 function dataRecord(event: JournalEvent): Record<string, unknown> {
   if (
@@ -113,6 +126,10 @@ function unpairedToolCallError(
   for (const event of events.slice(0, boundaryIndex + 1)) {
     const message = eventMessage(event);
     if (message === null || !Array.isArray(message.content)) continue;
+    // A call still awaiting authorization has only a placeholder result; a
+    // boundary past it would orphan the real result that arrives later.
+    const placeholder =
+      message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
     for (const candidate of message.content) {
       const block =
         typeof candidate === "object" && candidate !== null
@@ -122,6 +139,7 @@ function unpairedToolCallError(
         open.add(block.id);
       }
       if (
+        !placeholder &&
         block?.type === "tool_result" &&
         typeof block.toolCallId === "string"
       ) {

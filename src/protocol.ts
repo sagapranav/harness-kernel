@@ -291,6 +291,18 @@ export interface ActionReceipt {
   metadata?: Metadata;
 }
 
+/**
+ * A host policy decision for one tool call, returned by the loop's
+ * `authorizeAction` hook before any `action.started` event. `allow` may carry
+ * an authority grant that is copied onto the invocation; `deny` must say why,
+ * because the model is shown the reason; `ask` defers the call to an
+ * out-of-band approval and checkpoints the run. See docs/GUARDS.md.
+ */
+export type ActionAuthorization =
+  | { decision: "allow"; grant?: string; reason?: string }
+  | { decision: "deny"; reason: string }
+  | { decision: "ask"; reason?: string; request?: Metadata };
+
 export interface EvidenceClaim {
   claimId: string;
   text: string;
@@ -463,9 +475,12 @@ export interface ContextCompaction {
   model?: ProviderRef;
 }
 
+/** Which bound ended a `limited` run. Absent on outcomes that predate budgets. */
+export type LoopLimitKind = "turns" | "cost" | "tokens" | "actions";
+
 export type LoopOutcome =
   | { status: "completed"; turns: number }
   | { status: "checkpointed"; turns: number; reason: string }
   | { status: "failed"; turns: number; error: string }
   | { status: "cancelled"; turns: number }
-  | { status: "limited"; turns: number; limit: number };
+  | { status: "limited"; turns: number; limit: number; kind?: LoopLimitKind };
