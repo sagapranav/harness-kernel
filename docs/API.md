@@ -163,7 +163,7 @@ the guide that specifies the behavior.
 
 ## `…/telemetry` — built-in cold projection
 
-- `telemetryProjection` / `TelemetrySummary` — rebuildable usage/action/outcome aggregates for `foldProjection`; version 2 adds the `cache` section and `unpricedModelCalls`. `costUsd` sums the costs that were journaled and is a lower bound while `unpricedModelCalls` (completed calls with no `costUsd`) is above zero.
+- `telemetryProjection` / `TelemetrySummary` — rebuildable usage/action/outcome aggregates for `foldProjection`; version 3. `costUsd` sums the costs that were journaled and is a lower bound while `unpricedModelCalls` (calls that may have been billed and have no journaled cost) is above zero; `thrownModelCalls` counts invocations that threw, which are free to the budget and to this projection. With no pricing hook the first two equal `measureBudgetUsage()`'s `costUsd` and `unpriced.length` (docs/CACHING.md).
 - `CacheHealthSummary` — the `cache` section: attributed and unattributed calls, uncached/read/write/total input tokens, `hitRatio`, writes by lifetime (docs/CACHING.md).
 - `cacheUsage(usage, accounting)` / `CacheUsage` — one call's input split into uncached, cache-read, and cache-write tokens that mean the same for every provider; `null` when the figures contradict the accounting.
 - `inputTokenAccounting(telemetry)` — the accounting of recorded telemetry: declared `usage.inputAccounting`, else the built-in normalizer's convention, else `null`.

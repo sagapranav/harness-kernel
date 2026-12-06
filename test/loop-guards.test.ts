@@ -1630,6 +1630,132 @@ test("a rejected response keeps its real telemetry for the budget", async () => 
   ]);
 });
 
+test("the telemetry projection and the budget agree on cost and on what is unpriced", async () => {
+  // At every prefix of a journal, so the agreement also holds in each crash
+  // window: the projection's figures are the budget's own measurement of the
+  // whole journal with no pricing hook.
+  const agree = (
+    sessionId: string,
+    events: JournalEvent[],
+  ): { costUsd: number; unpriced: number; thrown: number } => {
+    for (let cut = 0; cut <= events.length; cut += 1) {
+      const prefix = events.slice(0, cut);
+      const usage = measureBudgetUsage(prefix);
+      const { state } = foldProjection(sessionId, prefix, telemetryProjection);
+      assert.equal(
+        state.unpricedModelCalls,
+        usage.unpriced.length,
+        `${sessionId} unpriced after ${cut} event(s)`,
+      );
+      assert.equal(state.costUsd, usage.costUsd, `${sessionId} cost at ${cut}`);
+    }
+    const { state } = foldProjection(sessionId, events, telemetryProjection);
+    return {
+      costUsd: state.costUsd,
+      unpriced: state.unpricedModelCalls,
+      thrown: state.thrownModelCalls,
+    };
+  };
+  const duplicate = [
+    { id: "same", name: "alpha" },
+    { id: "same", name: "beta" },
+  ];
+  const retry = { modelRetryDelayMs: () => 0 };
+
+  // Two thrown attempts, then a priced answer: the cost is complete.
+  const thrown = await harness("agree-thrown", [
+    { throws: "connection reset" },
+    { throws: "connection reset" },
+    { text: "done", costUsd: 0.25 },
+  ]);
+  assert.equal((await thrown.run(retry)).status, "completed");
+  assert.deepEqual(agree("agree-thrown", await thrown.events()), {
+    costUsd: 0.25,
+    unpriced: 0,
+    thrown: 2,
+  });
+  // A cost budget is not failed by the thrown attempts either.
+  const bounded = await harness("agree-thrown-budget", [
+    { throws: "connection reset" },
+    { text: "done", costUsd: 0.25 },
+  ]);
+  assert.deepEqual(await bounded.run({ ...retry, budget: { maxCostUsd: 1 } }), {
+    status: "completed",
+    turns: 1,
+  });
+
+  // A thrown attempt, then an answer with no cost: one call is unknown.
+  const mixed = await harness("agree-mixed", [
+    { throws: "timeout" },
+    { calls: [{ id: "call-a", name: "alpha" }], costUsd: 0.5 },
+    { text: "done" },
+  ]);
+  assert.equal((await mixed.run(retry)).status, "completed");
+  assert.deepEqual(agree("agree-mixed", await mixed.events()), {
+    costUsd: 0.5,
+    unpriced: 1,
+    thrown: 1,
+  });
+
+  // A rejected response journaled with no budget: unpriced, not thrown.
+  const plain = await harness("agree-rejected-plain", [
+    { calls: duplicate, costUsd: 0.4 },
+  ]);
+  assert.equal((await plain.run()).status, "failed");
+  assert.deepEqual(agree("agree-rejected-plain", await plain.events()), {
+    costUsd: 0,
+    unpriced: 1,
+    thrown: 0,
+  });
+
+  // The same response under a budget carries its real cost, which both count.
+  const kept = await harness("agree-rejected-kept", [
+    { calls: duplicate, costUsd: 0.4 },
+  ]);
+  assert.equal(
+    (await kept.run({ budget: { maxTokens: 1e6 } })).status,
+    "failed",
+  );
+  assert.deepEqual(agree("agree-rejected-kept", await kept.events()), {
+    costUsd: 0.4,
+    unpriced: 0,
+    thrown: 0,
+  });
+
+  // Unusable telemetry on a rejected response is unknown to both.
+  const broken = await harness("agree-rejected-broken", [
+    { text: "bad", costUsd: 0.4, latencyMs: -1 },
+  ]);
+  assert.equal(
+    (await broken.run({ budget: { maxTokens: 1e6 } })).status,
+    "failed",
+  );
+  assert.deepEqual(agree("agree-rejected-broken", await broken.events()), {
+    costUsd: 0,
+    unpriced: 1,
+    thrown: 0,
+  });
+
+  // A call lost to a crash is unknown to both, and the retry is priced.
+  const lost = await harness("agree-lost", [{ text: "done", costUsd: 0.1 }]);
+  await lost.journal.append("agree-lost", {
+    category: "trace",
+    type: EVENT_TYPES.modelCallStarted,
+    turnId: "turn-lost",
+    data: {
+      configId: "guard-config",
+      configVersion: 1,
+      provider: { provider: "test", model: "test-model" },
+    },
+  });
+  assert.equal((await lost.run()).status, "completed");
+  assert.deepEqual(agree("agree-lost", await lost.events()), {
+    costUsd: 0.1,
+    unpriced: 1,
+    thrown: 0,
+  });
+});
+
 /** A store that returns the whole journal whatever bounds are requested. */
 function ignoringReadBounds(inner: JournalStore): JournalStore {
   return {

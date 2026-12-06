@@ -132,7 +132,7 @@ Two readers take `inputTokens` as reported, without `cacheUsage()`:
 
 ## Cache health
 
-`telemetryProjection` (version 2) adds a `cache` section built on
+`telemetryProjection` has a `cache` section built on
 `telemetryCacheUsage()`:
 
 | Field                   | Meaning                                                                                          |
@@ -153,9 +153,11 @@ The older top-level sums (`inputTokens`, `cacheReadTokens`,
 reported. Across providers, top-level `inputTokens` is not a prompt size; use
 `cache.totalInputTokens`.
 
-The version moved from 1 to 2 because the state gained a section. Projection
-snapshots are keyed by version, so a stored version 1 view is rebuilt from
-the journal rather than extended with figures that would miss earlier calls.
+The version moved from 1 to 2 because the state gained this section, and
+from 2 to 3 when its cost figures changed meaning (see
+[Cost figures](#cost-figures)). Projection snapshots are keyed by version,
+so a stored view of an earlier version is rebuilt from the journal rather
+than extended with figures that would miss or misread earlier calls.
 
 ### Reading it
 
@@ -361,20 +363,71 @@ through the Responses API, and the kernel does not silently ignore a hint.
   response starts. Parallel children that share a prefix all pay the write
   unless the host staggers them.
 - **Cost.** The kernel records token counts and the provider-reported
-  `costUsd` when there is one. It holds no price table. The telemetry
-  projection's `costUsd` is the sum of the costs that were journaled; a call
-  with no `costUsd` adds nothing to it. `unpricedModelCalls` counts those
-  calls, so `costUsd` is complete when the count is zero and a lower bound
-  when it is above zero. A `costUsd` of `0` with a count above zero means
-  the cost is unknown, not that the session was free. The count covers every
-  `model.call.completed` event with no `costUsd`, including a failed attempt
-  journaled with placeholder telemetry; a call lost to a crash has no
-  completion event and is in neither figure. The loop's budget draws the
-  line differently on one point: it treats an invocation that threw as free,
-  because no response was received. To price the rest, give
-  `measureBudgetUsage()` a `priceModelCall` and a `priceInterruptedCall`; it
-  lists the calls it still could not price
-  ([GUARDS.md](GUARDS.md#unknown-cost)).
+  `costUsd` when there is one. It holds no price table. What the telemetry
+  projection can and cannot say about cost is in
+  [Cost figures](#cost-figures).
+
+## Cost figures
+
+`telemetryProjection` (version 3) has three cost figures. They read the
+journal the way the loop's budget does, so the two never disagree about
+which calls have a known cost:
+
+| Field                 | Meaning                                                                                |
+| --------------------- | -------------------------------------------------------------------------------------- |
+| `costUsd`             | Sum of the cost figures that were journaled                                            |
+| `unpricedModelCalls`  | Model calls that may have been billed and whose cost is not in `costUsd`               |
+| `thrownModelCalls`    | Model invocations that threw. No response arrived, so there is nothing to price        |
+| `lastModelCallThrown` | Fold bookkeeping, not a metric: whether the latest completion is in `thrownModelCalls` |
+
+Each journal event moves them as follows.
+
+| Journal event                                                                                    | `costUsd` | `unpricedModelCalls` | `thrownModelCalls` |
+| ------------------------------------------------------------------------------------------------ | --------- | -------------------- | ------------------ |
+| `model.call.completed`, no `error`, `telemetry.costUsd` present                                  | adds it   |                      |                    |
+| `model.call.completed`, no `error`, no `telemetry.costUsd`                                       |           | +1                   |                    |
+| `model.call.completed` with `error` and no `responseTelemetry`: the invocation threw             |           |                      | +1                 |
+| `model.protocol.error` right after such an event: a response did arrive and was rejected         |           | +1                   | -1                 |
+| `model.call.completed` with `error` and `responseTelemetry` that has a `costUsd`                 | adds it   |                      |                    |
+| `model.call.completed` with `error` and `responseTelemetry` that is `null` or has no `costUsd`   |           | +1                   |                    |
+| `model.call.interrupted` with `phase: "invoke"`: the call was lost to a crash                    |           | +1                   |                    |
+| `model.call.interrupted` with `phase: "record"`: only the message was lost; the call was counted |           |                      |                    |
+
+A cost counts only when it is a non-negative finite number. A
+`model.call.completed` event with no telemetry at all is unpriced.
+
+What follows from the table:
+
+- `costUsd` is every cost the journal can know when `unpricedModelCalls` is
+  zero, and a lower bound when it is above zero. A `costUsd` of `0` with a
+  count above zero means the cost is unknown, not that the session was free.
+- A thrown invocation never makes `costUsd` a lower bound. If your provider
+  bills for requests that fail in transit, `thrownModelCalls` is the number
+  of calls to account for outside the kernel.
+- For the whole journal and with no pricing hook,
+  `unpricedModelCalls === measureBudgetUsage(events).unpriced.length` and
+  `costUsd === measureBudgetUsage(events).costUsd`, at every point of the
+  journal, crash windows included. `test/loop-guards.test.ts` pins this.
+
+Where the budget can still say something different, by design:
+
+- **Pricing hooks.** The projection has no price list. With `priceModelCall`
+  or `priceInterruptedCall`, `measureBudgetUsage()` prices calls the
+  projection lists as unpriced, and its `costUsd` is then higher.
+- **Scope.** The projection folds the whole journal. A budget with
+  `scope: "run"` counts only the current run.
+- **Tokens.** For a rejected response the budget counts the tokens in
+  `responseTelemetry`, while the projection's token sums read the zero
+  placeholder in `telemetry`
+  ([GUARDS.md](GUARDS.md#tokens-and-prompt-caching)).
+
+`modelCalls` and `stopReasons` are unchanged: they count every
+`model.call.completed` event that has telemetry, thrown attempts included.
+
+Before version 3, `unpricedModelCalls` counted every `model.call.completed`
+with no `costUsd`. That included thrown attempts, which the budget treats as
+free, and left out calls lost to a crash, which it does not, and `costUsd`
+left out the cost of a rejected response.
 
 ## Sources
 

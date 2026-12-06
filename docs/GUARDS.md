@@ -411,6 +411,29 @@ response was received, the loop journals zero telemetry with an `error`
 field, and there is nothing to price. If your provider bills for requests
 that fail in transit, account for that outside the kernel.
 
+In the journal a thrown invocation and a rejected response both appear as a
+`model.call.completed` with an `error`. They are told apart by what else is
+recorded: a rejected response has `responseTelemetry` (journaled when a
+budget is configured) or is followed by `model.protocol.error`; a thrown
+invocation has neither.
+
+#### The same figures in telemetry
+
+`telemetryProjection` (version 3) uses these definitions, so a dashboard and
+the budget do not disagree. For the whole journal, and with no pricing hook:
+
+- `unpricedModelCalls` is the number of entries in
+  `measureBudgetUsage(events).unpriced`: the three cases above.
+- `costUsd` equals `measureBudgetUsage(events).costUsd`, including the cost
+  of a rejected response taken from `responseTelemetry`.
+- `thrownModelCalls` counts the invocations that threw. They are in neither
+  of the other two figures.
+
+The projection has no price list and no scope. A budget with `priceModelCall`
+or `priceInterruptedCall` prices calls the projection counts as unpriced,
+and a budget with `scope: "run"` counts only the current run.
+[CACHING.md](CACHING.md#cost-figures) has the event-by-event table.
+
 Nonsense options throw `TypeError` before anything is journaled: a negative
 or non-finite `maxCostUsd`, a non-integer or negative `maxTokens` or
 `maxActions`, an unknown `scope`, a `priceModelCall` or

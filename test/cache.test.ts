@@ -344,7 +344,7 @@ test("telemetry projection folds session cache health across providers", async (
   const events = await journal.read("cache-session");
   const summary = foldProjection("cache-session", events, telemetryProjection);
 
-  assert.equal(summary.version, 2);
+  assert.equal(summary.version, 3);
   // Existing sums keep their raw, provider-reported meaning.
   assert.equal(summary.state.modelCalls, 5);
   assert.equal(summary.state.inputTokens, 1080);
@@ -378,9 +378,13 @@ test("telemetry projection folds session cache health across providers", async (
   assert.equal(telemetryProjection.initial().cache.hitRatio, null);
 });
 
-test("telemetry projection counts the calls that reported no cost", async () => {
+test("telemetry projection counts the calls whose cost is unknown", async () => {
   const journal = new MemoryJournalStore();
-  const completed = (costUsd?: number, error?: string) => ({
+  const completed = (
+    costUsd?: number,
+    error?: string,
+    extra: Record<string, unknown> = {},
+  ) => ({
     category: "trace" as const,
     type: "model.call.completed",
     data: {
@@ -393,7 +397,13 @@ test("telemetry projection counts the calls that reported no cost", async () => 
         usage: { inputTokens: 10, outputTokens: 1 },
         ...(costUsd === undefined ? {} : { costUsd }),
       },
+      ...extra,
     },
+  });
+  const trace = (type: string, data: Record<string, unknown> = {}) => ({
+    category: "trace" as const,
+    type,
+    data,
   });
   const fold = async (sessionId: string) =>
     foldProjection(
@@ -408,6 +418,7 @@ test("telemetry projection counts the calls that reported no cost", async () => 
   const unknown = await fold("unpriced");
   assert.equal(unknown.costUsd, 0);
   assert.equal(unknown.unpricedModelCalls, 2);
+  assert.equal(unknown.thrownModelCalls, 0);
   assert.equal(unknown.modelCalls, 2);
 
   // Every call reported a cost, one of them a real zero: the sum is complete.
@@ -417,27 +428,106 @@ test("telemetry projection counts the calls that reported no cost", async () => 
   assert.equal(known.costUsd, 0.25);
   assert.equal(known.unpricedModelCalls, 0);
 
-  // A mixed session, with a failed attempt journaled without a cost: the sum
-  // is a lower bound and the count says how many calls it leaves out.
-  await journal.append("mixed", completed(0.5));
-  await journal.append("mixed", completed());
-  await journal.append("mixed", completed(undefined, "connection reset"));
-  const mixed = await fold("mixed");
-  assert.equal(mixed.costUsd, 0.5);
-  assert.equal(mixed.unpricedModelCalls, 2);
+  // An invocation that threw has nothing to price. It is counted on its own
+  // and does not turn a complete cost into a lower bound.
+  await journal.append("thrown", completed(0.5));
+  await journal.append("thrown", completed(undefined, "connection reset"));
+  await journal.append("thrown", trace("model.call.started"));
+  await journal.append("thrown", completed(0.25));
+  const thrown = await fold("thrown");
+  assert.equal(thrown.costUsd, 0.75);
+  assert.equal(thrown.unpricedModelCalls, 0);
+  assert.equal(thrown.thrownModelCalls, 1);
+  assert.equal(thrown.lastModelCallThrown, false);
+  assert.equal(thrown.modelCalls, 3);
+  assert.equal(thrown.stopReasons.error, 1);
 
-  // The count folds incrementally like every other figure.
-  const events = await journal.read("mixed");
-  const prefix = foldProjection(
-    "mixed",
-    events.slice(0, 1),
-    telemetryProjection,
+  // A failure followed by model.protocol.error was a response that arrived
+  // and was rejected. With no recorded telemetry its cost is unknown.
+  await journal.append("rejected", completed(undefined, "duplicate ids"));
+  const pending = await fold("rejected");
+  assert.equal(pending.thrownModelCalls, 1);
+  assert.equal(pending.lastModelCallThrown, true);
+  await journal.append("rejected", trace("model.protocol.error"));
+  // A second protocol error does not reclassify anything twice.
+  await journal.append("rejected", trace("model.protocol.error"));
+  const rejected = await fold("rejected");
+  assert.equal(rejected.thrownModelCalls, 0);
+  assert.equal(rejected.unpricedModelCalls, 1);
+  assert.equal(rejected.lastModelCallThrown, false);
+
+  // A rejected response journaled with its real telemetry is priced from
+  // it, and one whose telemetry was unusable is unpriced.
+  await journal.append(
+    "response-telemetry",
+    completed(undefined, "duplicate ids", {
+      responseTelemetry: { costUsd: 0.4 },
+    }),
   );
-  assert.deepEqual(
-    foldProjection("mixed", events, telemetryProjection, prefix).state,
-    mixed,
+  await journal.append("response-telemetry", trace("model.protocol.error"));
+  await journal.append(
+    "response-telemetry",
+    completed(undefined, "bad telemetry", { responseTelemetry: null }),
   );
-  assert.equal(telemetryProjection.initial().unpricedModelCalls, 0);
+  await journal.append("response-telemetry", trace("model.protocol.error"));
+  const withResponse = await fold("response-telemetry");
+  assert.equal(withResponse.costUsd, 0.4);
+  assert.equal(withResponse.unpricedModelCalls, 1);
+  assert.equal(withResponse.thrownModelCalls, 0);
+
+  // A call lost to a crash may have been billed. A lost assistant message
+  // (phase "record") is not a second call: its completion was counted.
+  await journal.append("lost", trace("model.call.started"));
+  await journal.append(
+    "lost",
+    trace("model.call.interrupted", { phase: "invoke" }),
+  );
+  await journal.append("lost", completed(0.1));
+  await journal.append(
+    "lost",
+    trace("model.call.interrupted", { phase: "record" }),
+  );
+  const lost = await fold("lost");
+  assert.equal(lost.unpricedModelCalls, 1);
+  assert.equal(lost.costUsd, 0.1);
+  assert.equal(lost.modelCalls, 1);
+
+  // A completion with no telemetry at all, or a cost that is not a
+  // non-negative finite number, is unknown rather than free or garbage.
+  await journal.append("odd", trace("model.call.completed", {}));
+  await journal.append("odd", completed(-1));
+  await journal.append("odd", completed("0.5" as unknown as number));
+  const odd = await fold("odd");
+  assert.equal(odd.costUsd, 0);
+  assert.equal(odd.unpricedModelCalls, 3);
+  assert.equal(odd.modelCalls, 2);
+
+  // The figures fold incrementally like every other, including across the
+  // pair of events that reclassifies a failure.
+  for (const sessionId of [
+    "thrown",
+    "rejected",
+    "response-telemetry",
+    "lost",
+  ]) {
+    const events = await journal.read(sessionId);
+    for (let cut = 0; cut <= events.length; cut += 1) {
+      const prefix = foldProjection(
+        sessionId,
+        events.slice(0, cut),
+        telemetryProjection,
+      );
+      assert.deepEqual(
+        foldProjection(sessionId, events, telemetryProjection, prefix).state,
+        await fold(sessionId),
+        `${sessionId} resumed at ${cut}`,
+      );
+    }
+  }
+  const initial = telemetryProjection.initial();
+  assert.equal(initial.unpricedModelCalls, 0);
+  assert.equal(initial.thrownModelCalls, 0);
+  assert.equal(initial.lastModelCallThrown, false);
 });
 
 test("encoders without cache hints produce exactly the output they always did", () => {

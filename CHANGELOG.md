@@ -38,6 +38,28 @@ did in 0.3.0 and every encoder's output is the same.
   docs/PROVIDERS.md now states, per API and with sources, where an image
   may appear inside a tool result.
 
+### Changed
+
+- `telemetryProjection` is version 3, and its cost figures now mean what
+  the loop's budget means
+  ([docs/CACHING.md](docs/CACHING.md#cost-figures)). This is the one change
+  in this version to the meaning of an existing figure; stored version 2
+  snapshots are rebuilt from the journal.
+  - `unpricedModelCalls` no longer counts a model invocation that threw,
+    which the budget treats as free. Those are counted in the new
+    `thrownModelCalls`. In 0.3.0 a single retried network error made the
+    count non-zero and `costUsd` read as a lower bound when it was complete.
+  - `unpricedModelCalls` now counts a call lost to a crash
+    (`model.call.interrupted`, phase `invoke`) and a `model.call.completed`
+    event with no telemetry, as the budget does.
+  - `costUsd` includes the cost of a rejected response journaled with
+    `responseTelemetry`, as the budget does. Every other journal gives the
+    same `costUsd` as before.
+  - `lastModelCallThrown` is new fold bookkeeping, not a metric.
+  - With no pricing hook, `unpricedModelCalls` equals
+    `measureBudgetUsage(events).unpriced.length` and `costUsd` equals
+    `measureBudgetUsage(events).costUsd` at every point of a journal.
+
 ### Fixed
 
 - `createChatCompletionStreamAccumulator()` kept only the `type`, `format`,

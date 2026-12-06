@@ -129,6 +129,13 @@ Each rule is short. The reason is in the linked document.
   That covers a call lost to a crash and a response that was rejected, both
   of which the provider may have billed. The telemetry summary's `costUsd` is
   a lower bound whenever `unpricedModelCalls` is above zero.
+- Never let the telemetry projection and the budget disagree about which
+  calls are unpriced. With no pricing hook, `unpricedModelCalls` equals
+  `measureBudgetUsage(events).unpriced.length` and the two `costUsd` figures
+  are equal; an invocation that threw is free to both and is counted in
+  `thrownModelCalls`. A change to one side changes the other, and
+  `test/loop-guards.test.ts` checks them against each other at every point
+  of a journal.
 - Never let a diagnostic fail a run. A context that cannot be fingerprinted
   is journaled with `fingerprintError` and the model call proceeds.
 - Never journal a marker that can exist without the event it describes. A

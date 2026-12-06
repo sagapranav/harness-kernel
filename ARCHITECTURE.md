@@ -76,7 +76,9 @@ disagree on whether an input-token count includes cached tokens, its cache
 figures go through one accounting helper and leave out a call whose
 accounting is unknown rather than guess
 ([docs/CACHING.md](docs/CACHING.md)). Its `costUsd` sums the costs that were
-reported, and `unpricedModelCalls` counts the calls that reported none.
+journaled, `unpricedModelCalls` counts the calls that may have been billed
+and have no journaled cost, and `thrownModelCalls` counts the invocations
+that threw; these are the loop budget's own definitions, so the two agree.
 `evaluationProjection` folds feedback and verdicts, and keeps "not
 evaluated" distinct from "failed" ([docs/RECORD.md](docs/RECORD.md)).
 
