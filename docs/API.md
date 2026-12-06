@@ -58,7 +58,8 @@ the guide that specifies the behavior.
 - `checkOrchestration({adapter, queue, journal?, runtime?})` / `assertOrchestrationConformance` — queue + fenced-journal suite (pass the `FencedJournalStore` itself; the expiry check needs an advancing clock).
 - `checkMailboxStore(mailbox, runtime?)` — mailbox profile, atomic/idempotent send, ordered isolated reads, immutable acknowledgements, and pending-recipient recovery; also available through `checkOrchestration({ mailbox, ... })`.
 - `checkJournalStore`, `checkArtifactStore`, `checkProjectionStore`, `checkSessionCatalog`, `checkWorkQueue`, `checkFencedJournalStore`, `checkRuntimeServices` — per-port checks; the journal check includes that reads honor `afterSequence` and `throughSequence`.
-- `ConformanceCheck`, `StorageConformanceReport`, `OrchestrationConformanceReport`, `StorageConformanceError`, `OrchestrationConformanceError`, `CheckOrchestrationOptions` — report shapes.
+- `checkSessionCatalog` also checks `listSessions()` when the adapter has it and otherwise reports one check with `skipped: true` and a `note`.
+- `ConformanceCheck` (optional `skipped` and `note` mark a check that did not run because an optional capability is absent; it still has `passed: true`), `StorageConformanceReport`, `OrchestrationConformanceReport`, `StorageConformanceError`, `OrchestrationConformanceError`, `CheckOrchestrationOptions` — report shapes.
 
 ## `…/json` — durable JSON discipline
 
@@ -145,7 +146,10 @@ the guide that specifies the behavior.
 ## `…/sessions` — configs, sessions, forks
 
 - `SessionManager` — `create`, `fork`, `completeChild`, `project` (inherited-context projection for children).
-- `SessionCatalog`, `MemorySessionCatalog` — write-once config/descriptor storage.
+- `SessionCatalog`, `MemorySessionCatalog` — write-once config/descriptor storage; the optional `listSessions(options?)` pages every descriptor oldest first (docs/STORAGE.md).
+- `SessionListOptions`, `SessionListPage`, `DEFAULT_SESSION_PAGE_SIZE` — `{ limit?, cursor? }` in, `{ sessions, nextCursor }` out; `nextCursor: null` ends the listing; the default page is 100.
+- `compareSessionOrder(left, right)` — the listing order: the `createdAt` instant, then `id` by code point.
+- `selectSessionPage(descriptors, options?)` — adapter-building helper that sorts descriptors and cuts one page with its cursor.
 - `CreateSessionOptions`, `ForkSessionOptions` — creation options; `ForkSessionOptions.linkInParent: false` skips the parent `child.started` write when forking inside the parent's own running loop.
 - `assertRunConfig`, `assertSessionDescriptor`, `assertChildResult` — validation helpers.
 
@@ -188,6 +192,6 @@ the guide that specifies the behavior.
 - `createFileStorage(rootDirectory, runtime?)` — durable filesystem bundle.
 - `JsonlJournalStore` — one JSONL file per session; single instance per root; heals torn tails; O(1) cached appends.
 - `FileMailboxStore` — standalone durable local inbox; atomic synced snapshots, one writing instance per root, O(n) snapshot I/O.
-- `FileArtifactStore`, `FileProjectionStore`, `FileSessionCatalog` — filesystem ports.
+- `FileArtifactStore`, `FileProjectionStore`, `FileSessionCatalog` — filesystem ports; `FileSessionCatalog.listSessions()` reads every descriptor per page.
 - `renderSessionViewer(storage, sessionId, options?)` — self-contained HTML transcript viewer (Overview / Transcript / Raw tabs, sub-agent navigation, inline images) for a session and its sub-agents.
 - `collectSessionBundle(storage, sessionId, options?)` / `ViewerBundle`, `ViewerSession`, `SessionViewerOptions` — the viewer's data as a plain object (sessions, telemetry, inlined images) for custom rendering.

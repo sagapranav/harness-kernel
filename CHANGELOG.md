@@ -4,6 +4,24 @@ The kernel changes by addition. Unless an entry says otherwise, existing
 events, fields, and default behavior are unchanged, and journals written by an
 earlier version read the same.
 
+## 0.3.1 — 2026-12-05
+
+Follow-ups from the first agent runs built on 0.3.0. Every loop and encoder
+addition is opt-in: with no new option set, the loop appends the events it
+did in 0.3.0 and every encoder's output is the same.
+
+### Added
+
+- **Session listing** ([docs/STORAGE.md](docs/STORAGE.md#listing-sessions)).
+  `SessionCatalog` has an optional `listSessions({ limit?, cursor? })` that
+  pages every descriptor oldest first: by the instant `createdAt` names, then
+  by `id` in code point order. `MemorySessionCatalog` and
+  `FileSessionCatalog` implement it. `selectSessionPage()`,
+  `compareSessionOrder()`, and `DEFAULT_SESSION_PAGE_SIZE` are exported for
+  adapter authors. `checkSessionCatalog()` checks the listing of an adapter
+  that has one and otherwise reports a check with the new
+  `ConformanceCheck.skipped` and `note` fields instead of passing silently.
+
 ## 0.3.0 — 2026-12-05
 
 Everything in this version is opt-in. With no new option set, the loop

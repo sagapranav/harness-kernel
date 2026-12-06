@@ -1,11 +1,21 @@
-import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  readdir,
+  readFile,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { cloneJson, jsonEqual } from "../json.js";
 import { defaultRuntime, type RuntimeServices } from "../runtime.js";
 import {
   assertRunConfig,
   assertSessionDescriptor,
+  selectSessionPage,
   type SessionCatalog,
+  type SessionListOptions,
+  type SessionListPage,
 } from "../sessions.js";
 import type { ImmutableRunConfig, SessionDescriptor } from "../protocol.js";
 import { storageKey } from "./storage-key.js";
@@ -29,6 +39,48 @@ export class FileSessionCatalog implements SessionCatalog {
     );
     if (session !== null) assertSessionDescriptor(session);
     return session;
+  }
+
+  /**
+   * Reads every descriptor under the root for each page, so a page costs one
+   * small file read per session in the catalog. A directory whose descriptor
+   * has not been linked yet (a put in flight, or one a crash interrupted) is
+   * not a session and is skipped; a descriptor that cannot be read, or that
+   * sits under another session's key, fails the listing.
+   */
+  async listSessions(
+    options: SessionListOptions = {},
+  ): Promise<SessionListPage> {
+    const directory = join(this.rootDirectory, "sessions");
+    let keys: string[];
+    try {
+      keys = (await readdir(directory, { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      keys = [];
+    }
+    const sessions: SessionDescriptor[] = [];
+    const batch = 32;
+    for (let offset = 0; offset < keys.length; offset += batch) {
+      const read = await Promise.all(
+        keys.slice(offset, offset + batch).map(async (key) => {
+          const path = join(directory, key, "session.json");
+          const session = await this.readJson<SessionDescriptor>(path);
+          if (session === null) return null;
+          assertSessionDescriptor(session);
+          if (storageKey(session.id, "session id") !== key) {
+            throw new Error(
+              `session descriptor ${path} is stored under another session's key`,
+            );
+          }
+          return session;
+        }),
+      );
+      for (const session of read) if (session !== null) sessions.push(session);
+    }
+    return selectSessionPage(sessions, options);
   }
 
   async putConfig(config: ImmutableRunConfig): Promise<void> {

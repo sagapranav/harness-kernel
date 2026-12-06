@@ -4,6 +4,7 @@ import {
   ExecutionLeaseConflictError,
   type FencedJournalStore,
 } from "./execution.js";
+import { cloneJson, jsonEqual } from "./json.js";
 import {
   JournalConflictError,
   validateChain,
@@ -12,7 +13,7 @@ import {
 import type { ProjectionSnapshot, ProjectionStore } from "./projection.js";
 import type { ImmutableRunConfig, SessionDescriptor } from "./protocol.js";
 import { defaultRuntime, type RuntimeServices } from "./runtime.js";
-import type { SessionCatalog } from "./sessions.js";
+import { compareSessionOrder, type SessionCatalog } from "./sessions.js";
 import type { HarnessStorage } from "./storage.js";
 import {
   MailboxConflictError,
@@ -40,6 +41,13 @@ export interface ConformanceCheck {
   name: string;
   passed: boolean;
   error?: string;
+  /**
+   * True when the check did not run because the adapter does not implement
+   * an optional capability. A skipped check has `passed: true`, so it never
+   * fails a report, and `note` says what was not checked.
+   */
+  skipped?: boolean;
+  note?: string;
 }
 
 export interface StorageConformanceReport {
@@ -392,7 +400,11 @@ export async function checkProjectionStore(
   return checks;
 }
 
-/** Runs immutable config/descriptor and defensive-copy checks. */
+/**
+ * Runs immutable config/descriptor and defensive-copy checks, and the
+ * listing checks when the adapter implements `listSessions()`; without it
+ * they are reported as skipped.
+ */
 export async function checkSessionCatalog(
   catalog: SessionCatalog,
   runtime: RuntimeServices = defaultRuntime,
@@ -472,6 +484,117 @@ export async function checkSessionCatalog(
       (await catalog.getSession(session.id))?.metadata?.value === 1,
       "session read exposed mutable store state",
     );
+  });
+
+  if (catalog.listSessions === undefined) {
+    checks.push({
+      scope: "sessions",
+      name: "listing is paged in creation order",
+      passed: true,
+      skipped: true,
+      note: "the adapter does not implement the optional listSessions(); its order, paging, and copies were not checked",
+    });
+    return checks;
+  }
+  const list = catalog.listSessions.bind(catalog);
+
+  await check(
+    checks,
+    "sessions",
+    "listing is paged in creation order",
+    async () => {
+      // Put out of creation order, with three spellings of one instant, so
+      // neither insertion order nor timestamp text can stand in for the
+      // contract: instant first, then id.
+      const listed: SessionDescriptor[] = [
+        "2001-01-01T00:00:03.000Z",
+        "2001-01-01T00:00:01.000Z",
+        "2001-01-01T00:00:02Z",
+        "2001-01-01T01:00:02.000+01:00",
+        "2001-01-01T00:00:02.000Z",
+      ].map((createdAt) => ({
+        id: runtime.createId("session_listing"),
+        configId: config.id,
+        createdAt,
+        metadata: { value: 1 },
+      }));
+      for (const item of listed) await catalog.putSession(item);
+
+      const seen: SessionDescriptor[] = [];
+      let cursor: string | undefined;
+      for (let pages = 0; ; pages += 1) {
+        requireCondition(pages < 100_000, "listing did not terminate");
+        const page = await list({
+          limit: 2,
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        requireCondition(
+          Array.isArray(page.sessions) && page.sessions.length <= 2,
+          "a page exceeded its limit",
+        );
+        requireCondition(
+          page.nextCursor === null ||
+            (typeof page.nextCursor === "string" && page.nextCursor.length > 0),
+          "nextCursor must be a non-empty string or null",
+        );
+        seen.push(...page.sessions);
+        if (page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+      for (let index = 1; index < seen.length; index += 1) {
+        requireCondition(
+          compareSessionOrder(seen[index - 1]!, seen[index]!) < 0,
+          `sessions ${seen[index - 1]!.id} and ${seen[index]!.id} are out of order or repeated`,
+        );
+      }
+      const expected = [...listed].sort(compareSessionOrder);
+      const found = seen.filter((item) =>
+        listed.some((put) => put.id === item.id),
+      );
+      requireCondition(
+        JSON.stringify(found.map((item) => item.id)) ===
+          JSON.stringify(expected.map((item) => item.id)),
+        "the listing missed a session or returned one twice",
+      );
+      requireCondition(
+        found.every(
+          (item, index) =>
+            item.createdAt === expected[index]!.createdAt &&
+            item.configId === config.id &&
+            item.metadata?.value === 1,
+        ),
+        "a listed descriptor differs from the one that was put",
+      );
+    },
+  );
+
+  await check(checks, "sessions", "listings are isolated copies", async () => {
+    const first = await list({ limit: 1 });
+    const loaded = first.sessions[0];
+    requireCondition(loaded !== undefined, "the listing is empty");
+    const before = cloneJson(loaded);
+    loaded.metadata = { mutated: true };
+    loaded.purpose = "mutated by the conformance check";
+    const again = (await list({ limit: 1 })).sessions[0];
+    requireCondition(
+      again !== undefined && jsonEqual(again, before),
+      "a listing exposed mutable store state",
+    );
+  });
+
+  await check(checks, "sessions", "listing rejects a bad limit", async () => {
+    for (const limit of [0, -1, 1.5]) {
+      let rejected: unknown;
+      try {
+        await list({ limit });
+      } catch (error) {
+        rejected = error;
+      }
+      requireCondition(
+        rejected instanceof Error,
+        `limit ${limit} was accepted`,
+      );
+    }
   });
 
   return checks;
