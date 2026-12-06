@@ -150,12 +150,48 @@ export interface ImmutableRunConfig {
   metadata?: Metadata;
 }
 
+/**
+ * How a provider relates `inputTokens` to its cache counters.
+ *
+ * - `cache_inclusive`: `inputTokens` already contains the tokens read from and
+ *   written to the cache (OpenAI Responses, Chat Completions, OpenRouter).
+ * - `cache_exclusive`: `inputTokens` counts only tokens that were neither read
+ *   from nor written to the cache (Anthropic Messages).
+ */
+export type InputTokenAccounting = "cache_inclusive" | "cache_exclusive";
+
+export interface CacheWriteDetail {
+  /** Cache lifetime the tokens were written with, e.g. `"5m"` or `"1h"`. */
+  ttl: string;
+  tokens: number;
+}
+
 export interface TokenUsage {
+  /**
+   * Input tokens exactly as the provider reported them. Whether this figure
+   * contains cached tokens differs by provider (see `InputTokenAccounting`);
+   * use `cacheUsage()` for a consistent breakdown instead of adding or
+   * subtracting cache counters by hand.
+   */
   inputTokens: number;
   outputTokens: number;
+  /** Tokens served from the prompt cache. */
   cacheReadTokens?: number;
+  /** Total tokens written to the prompt cache, across every lifetime. */
   cacheWriteTokens?: number;
   reasoningTokens?: number;
+  /**
+   * Cache writes split by lifetime, when the provider reports the split. The
+   * entries sum to `cacheWriteTokens`; absent means the split was not
+   * reported, not that nothing was written.
+   */
+  cacheWrites?: CacheWriteDetail[];
+  /**
+   * Declared by adapters whose `ModelTelemetry.provider` name is not one the
+   * kernel recognizes, so cache figures stay derivable from the journal. The
+   * built-in normalizers leave it unset; their provider name identifies it.
+   */
+  inputAccounting?: InputTokenAccounting;
 }
 
 export type ModelStopReason =
