@@ -68,6 +68,61 @@ function assertSha256(value: unknown, label: string): void {
   }
 }
 
+/**
+ * A corrected output is canonical content, so each block needs the fields
+ * its type defines. A block of a type this version does not know is rejected
+ * rather than stored half-understood.
+ */
+function assertContentBlocks(blocks: unknown[], label: string): void {
+  blocks.forEach((candidate, index) => {
+    const at = `${label}[${index}]`;
+    const block = requireRecord(candidate, at);
+    const fail = (message: string): never => {
+      throw new TypeError(`${at} ${message}`);
+    };
+    switch (block.type) {
+      case "text":
+        if (typeof block.text !== "string") fail("text must be a string");
+        break;
+      case "image":
+      case "file":
+        if (block.artifact === undefined) fail("requires an artifact");
+        optionalArtifact(block.artifact, `${at} artifact`);
+        break;
+      case "tool_call":
+        if (!nonEmpty(block.id) || !nonEmpty(block.name)) {
+          fail("requires a tool call id and name");
+        }
+        if (!Object.hasOwn(block, "input")) fail("requires an input");
+        break;
+      case "tool_result":
+        if (!nonEmpty(block.toolCallId)) fail("requires a toolCallId");
+        if (typeof block.isError !== "boolean") {
+          fail("isError must be a boolean");
+        }
+        if (!Array.isArray(block.content)) fail("content must be an array");
+        assertContentBlocks(block.content as unknown[], `${at}.content`);
+        break;
+      case "reasoning":
+        if (block.text !== undefined && typeof block.text !== "string") {
+          fail("text must be a string");
+        }
+        break;
+      case "provider":
+        if (!nonEmpty(block.provider) || !nonEmpty(block.providerType)) {
+          fail("requires a provider and a providerType");
+        }
+        if (block.raw === undefined && block.rawArtifact === undefined) {
+          fail("must retain raw data or an artifact");
+        }
+        optionalArtifact(block.rawArtifact, `${at} rawArtifact`);
+        break;
+      default:
+        fail(`has unknown block type ${String(block.type)}`);
+    }
+  });
+}
+
 function assertRecordTarget(value: unknown, label: string): void {
   const target = requireRecord(value, `${label} target`);
   if (!nonEmpty(target.sessionId)) {
@@ -117,14 +172,13 @@ export function assertFeedbackRecord(feedback: FeedbackRecord): void {
   if (source.correctedOutput !== undefined) {
     if (
       !Array.isArray(source.correctedOutput) ||
-      source.correctedOutput.some(
-        (block) => !isRecord(block) || !nonEmpty(block.type),
-      )
+      source.correctedOutput.length === 0
     ) {
       throw new TypeError(
-        "feedback correctedOutput must be an array of content blocks",
+        "feedback correctedOutput must be a non-empty array of content blocks",
       );
     }
+    assertContentBlocks(source.correctedOutput, "feedback correctedOutput");
   }
   if (source.correctedAction !== undefined) {
     const action = requireRecord(
@@ -244,9 +298,12 @@ export function assertEvaluationRecord(evaluation: EvaluationRecord): void {
         "a not_evaluated evaluation must explain why no verdict was reached",
       );
     }
-  } else if (source.passed === undefined && Object.keys(scores).length === 0) {
+  } else if (
+    source.passed === undefined &&
+    Object.values(scores).every((score) => score === null)
+  ) {
     throw new TypeError(
-      "an evaluated evaluation requires a score or a passed verdict; use not_evaluated when there is none",
+      "an evaluated evaluation requires a non-null score or a passed verdict; use not_evaluated when there is none",
     );
   }
 }
@@ -430,12 +487,22 @@ export interface EvaluationSummary {
     failed: number;
     byEvaluatorKind: Record<string, number>;
   };
-  /** Keyed by evaluator id; a later verdict replaces an earlier one. */
+  /**
+   * The latest `evaluated` record of each evaluator, keyed by evaluator id.
+   * A later abstention does not replace it: failing to re-run a check does
+   * not withdraw what the check last found.
+   */
   latestByEvaluator: Record<string, EvaluationVerdict>;
   /**
-   * Over the latest verdict of each evaluator: false when any failed, true
-   * when at least one passed and none failed, null when none reached a
-   * pass/fail verdict. `not_evaluated` never counts as a failure.
+   * The latest `not_evaluated` record of each evaluator. When its sequence
+   * is higher than the evaluator's entry in `latestByEvaluator`, that verdict
+   * is the last one known but was not confirmed by the most recent run.
+   */
+  latestAbstentionByEvaluator: Record<string, EvaluationVerdict>;
+  /**
+   * Over `latestByEvaluator`: false when any failed, true when at least one
+   * passed and none failed, null when none carries a pass/fail verdict.
+   * `not_evaluated` never counts as a failure and never clears one.
    */
   passed: boolean | null;
   /** Records in this journal whose target is another session; not folded. */
@@ -495,6 +562,7 @@ export const evaluationProjection: ProjectionDefinition<EvaluationSummary> = {
       byEvaluatorKind: {},
     },
     latestByEvaluator: {},
+    latestAbstentionByEvaluator: {},
     passed: null,
     otherSessionTargets: 0,
     unreadable: 0,
@@ -553,10 +621,9 @@ export const evaluationProjection: ProjectionDefinition<EvaluationSummary> = {
           : { explanation: evaluation.explanation }),
         evidenceRefs: evaluation.evidenceRefs,
       };
-      const latestByEvaluator = {
-        ...state.latestByEvaluator,
-        [evaluation.evaluator.id]: verdict,
-      };
+      const latestByEvaluator = evaluated
+        ? { ...state.latestByEvaluator, [evaluation.evaluator.id]: verdict }
+        : state.latestByEvaluator;
       return {
         ...state,
         evaluations: {
@@ -573,6 +640,12 @@ export const evaluationProjection: ProjectionDefinition<EvaluationSummary> = {
           ),
         },
         latestByEvaluator,
+        latestAbstentionByEvaluator: evaluated
+          ? state.latestAbstentionByEvaluator
+          : {
+              ...state.latestAbstentionByEvaluator,
+              [evaluation.evaluator.id]: verdict,
+            },
         passed: overallPassed(latestByEvaluator),
       };
     }

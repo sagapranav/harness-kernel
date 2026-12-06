@@ -185,7 +185,29 @@ test("feedback builder rejects malformed input", () => {
     [{ kind: "label", value: "" }, /label value must be a non-empty string/],
     [{ kind: "comment", comment: undefined }, /requires a non-empty comment/],
     [{ kind: "correction" }, /requires correctedOutput or correctedAction/],
-    [{ correctedOutput: [{ text: "no type" }] }, /array of content blocks/],
+    [{ correctedOutput: [{ text: "no type" }] }, /unknown block type/],
+    [{ correctedOutput: [] }, /non-empty array of content blocks/],
+    [{ correctedOutput: "fixed" }, /non-empty array of content blocks/],
+    [{ correctedOutput: [{ type: "text" }] }, /\[0\] text must be a string/],
+    [{ correctedOutput: [{ type: "image" }] }, /\[0\] requires an artifact/],
+    [
+      { correctedOutput: [{ type: "tool_call", id: "c", name: "read" }] },
+      /\[0\] requires an input/,
+    ],
+    [
+      {
+        correctedOutput: [
+          { type: "text", text: "ok" },
+          {
+            type: "tool_result",
+            toolCallId: "c",
+            isError: false,
+            content: [{ type: "text" }],
+          },
+        ],
+      },
+      /\[1\]\.content\[0\] text must be a string/,
+    ],
     [{ correctedAction: { name: "read" } }, /a tool name and an input/],
     [{ metadata: [] }, /metadata must be an object/],
   ];
@@ -204,6 +226,28 @@ test("feedback builder rejects malformed input", () => {
   assert.throws(
     () => feedbackEvent({ ...rating, value: Number.NaN }),
     /non-finite/,
+  );
+  // An empty or malformed corrected output is not a correction.
+  assert.throws(
+    () =>
+      feedbackEvent({
+        ...rating,
+        kind: "correction",
+        value: null,
+        correctedOutput: [],
+      }),
+    /non-empty array of content blocks/,
+  );
+  assert.doesNotThrow(() =>
+    feedbackEvent({
+      ...rating,
+      kind: "correction",
+      value: null,
+      correctedOutput: [
+        { type: "text", text: "The constant should be 2." },
+        { type: "tool_call", id: "c1", name: "read", input: { path: "a.ts" } },
+      ],
+    }),
   );
 });
 
@@ -244,7 +288,12 @@ test("evaluation builder rejects malformed input and keeps not-evaluated distinc
     ],
     [
       { outcome: "evaluated", passed: undefined, scores: {} },
-      /requires a score or a passed verdict; use not_evaluated/,
+      /requires a non-null score or a passed verdict; use not_evaluated/,
+    ],
+    // Scores that are all null say nothing was computed.
+    [
+      { outcome: "evaluated", passed: undefined, scores: { a: null, b: null } },
+      /requires a non-null score or a passed verdict; use not_evaluated/,
     ],
   ];
   for (const [patch, expected] of cases) {
@@ -254,6 +303,15 @@ test("evaluation builder rejects malformed input and keeps not-evaluated distinc
     }
     assert.throws(() => evaluationEvent(candidate as never), expected);
   }
+  // One real score, or a verdict, is enough beside null scores.
+  assert.doesNotThrow(() =>
+    evaluationEvent({ ...testsPassed, scores: { a: null }, passed: false }),
+  );
+  const { passed: _verdict, ...partialScores } = {
+    ...testsPassed,
+    scores: { a: null, b: 0 },
+  };
+  assert.doesNotThrow(() => evaluationEvent(partialScores));
   assert.doesNotThrow(() => assertEvaluationRecord(judgeAbstained));
   const event = evaluationEvent(judgeAbstained);
   assert.equal("passed" in event.data.evaluation, false);
@@ -368,8 +426,11 @@ test("evaluation projection folds feedback, verdicts, and an overall pass flag",
   });
   assert.deepEqual(Object.keys(summary.state.latestByEvaluator).sort(), [
     "lead",
-    "style-judge",
     "unit-tests",
+  ]);
+  // The abstention is tracked beside the verdicts, not among them.
+  assert.deepEqual(Object.keys(summary.state.latestAbstentionByEvaluator), [
+    "style-judge",
   ]);
   // The later verdict of the same evaluator replaced the failing one.
   assert.deepEqual(summary.state.latestByEvaluator["unit-tests"], {
@@ -384,9 +445,12 @@ test("evaluation projection folds feedback, verdicts, and an overall pass flag",
     evidenceRefs: testsPassed.evidenceRefs,
   });
   assert.notEqual(failed.id, passed.id);
-  assert.equal(summary.state.latestByEvaluator["style-judge"]?.passed, null);
   assert.equal(
-    summary.state.latestByEvaluator["style-judge"]?.outcome,
+    summary.state.latestAbstentionByEvaluator["style-judge"]?.passed,
+    null,
+  );
+  assert.equal(
+    summary.state.latestAbstentionByEvaluator["style-judge"]?.outcome,
     "not_evaluated",
   );
   assert.equal(summary.state.latestByEvaluator.lead?.passed, null);
@@ -488,4 +552,74 @@ test("unknown, older, and unreadable events fold harmlessly", async () => {
   assert.equal(events.length, 9);
   assert.equal(events[2]?.type, "evaluation.calibrated");
   assert.equal(events[2]?.version, 7);
+});
+
+test("a later abstention does not erase a recorded failure", async () => {
+  const journal = new MemoryJournalStore();
+  const fold = async () =>
+    foldProjection(
+      sessionId,
+      await journal.read(sessionId),
+      evaluationProjection,
+    ).state;
+  const abstain: EvaluationRecord = {
+    evaluator: testsPassed.evaluator,
+    target: { sessionId },
+    outcome: "not_evaluated",
+    scores: {},
+    explanation: "The test runner timed out.",
+    evidenceRefs: [],
+  };
+
+  const failure = await journal.append(
+    sessionId,
+    evaluationEvent({ ...testsPassed, passed: false }),
+  );
+  assert.equal((await fold()).passed, false);
+
+  // The re-run could not evaluate. The failure is still the last finding.
+  const abstention = await journal.append(sessionId, evaluationEvent(abstain));
+  let state = await fold();
+  assert.equal(state.passed, false);
+  assert.equal(state.latestByEvaluator["unit-tests"]?.eventId, failure.id);
+  assert.equal(state.latestByEvaluator["unit-tests"]?.passed, false);
+  assert.equal(
+    state.latestAbstentionByEvaluator["unit-tests"]?.eventId,
+    abstention.id,
+  );
+  assert.equal(
+    state.latestAbstentionByEvaluator["unit-tests"]?.explanation,
+    "The test runner timed out.",
+  );
+  assert.equal(state.evaluations.notEvaluated, 1);
+
+  // Another evaluator passing does not turn the session green either.
+  await journal.append(
+    sessionId,
+    evaluationEvent({
+      ...testsPassed,
+      evaluator: { kind: "human", id: "lead", version: "1" },
+    }),
+  );
+  assert.equal((await fold()).passed, false);
+
+  // Only a new evaluated verdict from the same evaluator replaces it.
+  await journal.append(sessionId, evaluationEvent(testsPassed));
+  state = await fold();
+  assert.equal(state.passed, true);
+  assert.equal(
+    state.latestAbstentionByEvaluator["unit-tests"]?.eventId,
+    abstention.id,
+  );
+
+  // An evaluator that has only ever abstained leaves the flag null.
+  const fresh = new MemoryJournalStore();
+  await fresh.append(sessionId, evaluationEvent(abstain));
+  const only = foldProjection(
+    sessionId,
+    await fresh.read(sessionId),
+    evaluationProjection,
+  ).state;
+  assert.equal(only.passed, null);
+  assert.deepEqual(only.latestByEvaluator, {});
 });

@@ -152,6 +152,13 @@ Each kind adds one requirement:
 | `comment`    | `comment` is a non-empty string                      |
 | `correction` | `correctedOutput` or `correctedAction` is present    |
 
+`correctedOutput`, when given, is a non-empty array of canonical content
+blocks, and each block must carry the fields of its type: a `text` block its
+`text`, an `image` or `file` block a valid `artifact`, a `tool_call` its
+`id`, `name`, and `input`, and so on. An empty array, a block with fields
+missing, or a block of an unknown type is rejected. `correctedAction` needs a
+tool `name` and an `input`.
+
 The kernel sets no rating scale. Put the scale in `metadata` if readers need
 it.
 
@@ -196,9 +203,11 @@ representation, at two levels:
 - a `null` score says that one named score could not be computed, while the
   others stand.
 
-An `evaluated` record must carry at least one score or a `passed` verdict;
-with neither, it is a `not_evaluated` record. `passed` may be omitted when an
-evaluator reports scores and leaves the verdict to someone else.
+An `evaluated` record must carry at least one non-null score or a `passed`
+verdict. With neither it says nothing was computed, which is a
+`not_evaluated` record; `scores: { accuracy: null }` without `passed` is
+rejected for that reason. `passed` may be omitted when an evaluator reports
+scores and leaves the verdict to someone else.
 
 `evidenceRefs` is required so that a verdict without evidence says so with
 an explicit `[]`. Treat such a verdict as a claim, not a verification.
@@ -247,28 +256,41 @@ State (`EvaluationSummary`):
 | `evaluations.passed`          | Records with `passed: true`                                              |
 | `evaluations.failed`          | Records with `passed: false`                                             |
 | `evaluations.byEvaluatorKind` | Count per evaluator kind                                                 |
-| `latestByEvaluator`           | The most recent verdict of each evaluator, keyed by `evaluator.id`       |
+| `latestByEvaluator`           | The latest `evaluated` record of each evaluator, keyed by `evaluator.id` |
+| `latestAbstentionByEvaluator` | The latest `not_evaluated` record of each evaluator, keyed the same way  |
 | `passed`                      | The overall flag (below)                                                 |
 | `otherSessionTargets`         | Records in this journal about a different session; not folded            |
 | `unreadable`                  | Feedback or evaluation events whose data this version could not validate |
 
-The counts cover every record. `latestByEvaluator` holds one
-`EvaluationVerdict` per evaluator: `eventId`, `sequence`, `timestamp`,
-`evaluator`, `target`, `outcome`, `passed` (`boolean | null`), `scores`,
-`explanation` when given, and `evidenceRefs`. A later record from the same
-evaluator ID replaces the earlier one, whatever its target, so a re-run
-supersedes the run before it. An evaluator that scores many turns of one
-session separately should fold its own projection or use one ID per target.
+The counts cover every record. Both maps hold one `EvaluationVerdict` per
+evaluator: `eventId`, `sequence`, `timestamp`, `evaluator`, `target`,
+`outcome`, `passed` (`boolean | null`), `scores`, `explanation` when given,
+and `evidenceRefs`.
 
-`passed` is computed over the latest verdict of each evaluator:
+In `latestByEvaluator`, a later `evaluated` record from the same evaluator ID
+replaces the earlier one, whatever its target, so a re-run that reaches a
+result supersedes the run before it. That includes a re-run that reports
+scores without a `passed` verdict: it is that evaluator's current evaluation.
+An evaluator that scores many turns of one session separately should fold its
+own projection or use one ID per target.
+
+A `not_evaluated` record never replaces an evaluated one. If a check fails
+and its re-run times out, the failure is still the last thing the check
+found, and it stays in `latestByEvaluator`. The abstention goes to
+`latestAbstentionByEvaluator`. When an evaluator's abstention has a higher
+`sequence` than its verdict, the verdict is the last one known but the most
+recent run did not confirm it.
+
+`passed` is computed over `latestByEvaluator`:
 
 - `false` when any of them has `passed: false`;
 - `true` when at least one has `passed: true` and none is `false`;
 - `null` when none has a pass/fail verdict: nothing was evaluated, every
-  evaluator abstained, or evaluators reported scores only.
+  evaluator has only abstained, or evaluators reported scores only.
 
-`not_evaluated` never makes the flag `false`. Read `evaluations.notEvaluated`
-and `latestByEvaluator` to see which evaluators abstained.
+`not_evaluated` never makes the flag `false` and never clears a `false`. Read
+`evaluations.notEvaluated` and `latestAbstentionByEvaluator` to see which
+evaluators abstained.
 
 Like every projection, this is a pure fold. It is derived, never
 authoritative, and can be rebuilt from the journal at any time. Events of
