@@ -721,7 +721,13 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
             : { artifacts: converted.artifacts }),
         },
       );
-      for (const call of calls) callSteps.set(call.id, draft);
+      for (const call of calls) {
+        callSteps.set(call.id, draft);
+        // A call id is reused by some providers from turn to turn. A result
+        // slot filled for an earlier call with this id belongs to that call;
+        // the next result is this call's, not a replacement for the old one.
+        resultSlots.delete(call.id);
+      }
       return;
     }
 

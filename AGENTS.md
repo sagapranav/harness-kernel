@@ -100,6 +100,11 @@ Each rule is short. The reason is in the linked document.
   keep each record under its own data key so its evidence does not leak into
   the model's context.
 
+- Never treat a tool call id as unique across a journal. Providers reuse
+  ids from turn to turn; a call is identified by the message that issued
+  it, and a fact recorded by call id belongs to the latest issuance before
+  it ([docs/EVENTS.md](docs/EVENTS.md#actions)).
+
 ### The loop and its guards ([docs/GUARDS.md](docs/GUARDS.md))
 
 - Never remove the loop's expected-head compare-and-append or write to a

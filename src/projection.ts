@@ -4,6 +4,7 @@ import type {
   AppendEventInput,
   ArtifactRef,
   CanonicalMessage,
+  ContentBlock,
   ContextCompaction,
   ContextProjection,
   JournalEvent,
@@ -263,6 +264,25 @@ export function projectContext(
 function supersedeToolResults(
   messages: CanonicalMessage[],
 ): CanonicalMessage[] {
+  // A call id names a call only within the message that issued it: some
+  // providers reuse ids from turn to turn. A result therefore belongs to the
+  // latest issuance of its id before it, and "the same call" below means the
+  // same issuance, so one turn's result never supersedes another turn's.
+  const issuances = new Map<string, number>();
+  const callKey = new Map<ContentBlock, string>();
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content as Array<ContentBlock | null>) {
+      if (block?.type === "tool_call" && typeof block.id === "string") {
+        issuances.set(block.id, (issuances.get(block.id) ?? 0) + 1);
+      } else if (block?.type === "tool_result") {
+        callKey.set(
+          block,
+          `${issuances.get(block.toolCallId) ?? 0}:${block.toolCallId}`,
+        );
+      }
+    }
+  }
   const lastResultIndex = new Map<string, number>();
   const placeholderIndex = new Map<string, number>();
   const seen = new Set<string>();
@@ -272,11 +292,12 @@ function supersedeToolResults(
       message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
     for (const block of message.content) {
       if (block.type !== "tool_result") continue;
-      if (!seen.has(block.toolCallId)) {
-        seen.add(block.toolCallId);
-        if (placeholder) placeholderIndex.set(block.toolCallId, index);
+      const key = callKey.get(block)!;
+      if (!seen.has(key)) {
+        seen.add(key);
+        if (placeholder) placeholderIndex.set(key, index);
       }
-      lastResultIndex.set(block.toolCallId, index);
+      lastResultIndex.set(key, index);
     }
   });
   return messages.flatMap((message, index) => {
@@ -286,8 +307,9 @@ function supersedeToolResults(
     const relocated: CanonicalMessage[] = [];
     const content = message.content.filter((block) => {
       if (block.type !== "tool_result") return true;
-      const last = lastResultIndex.get(block.toolCallId);
-      const anchor = placeholderIndex.get(block.toolCallId);
+      const key = callKey.get(block)!;
+      const last = lastResultIndex.get(key);
+      const anchor = placeholderIndex.get(key);
       if (last === index) return anchor === undefined || anchor === index;
       if (anchor === index && last !== undefined) {
         const answer = messages[last]!;
@@ -296,7 +318,7 @@ function supersedeToolResults(
           content: answer.content.filter(
             (candidate) =>
               candidate.type === "tool_result" &&
-              candidate.toolCallId === block.toolCallId,
+              callKey.get(candidate) === key,
           ),
         });
       }

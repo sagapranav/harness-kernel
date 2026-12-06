@@ -45,8 +45,12 @@ on an inline prompt) therefore delays the whole turn; return `ask` to defer
 instead.
 
 The invocation the hook receives has a fresh `invocationId` on every
-consultation. Key your approvals on `invocation.call.id` or
-`invocation.idempotencyKey` (`<sessionId>:<callId>`), which are stable.
+consultation. Key your approvals on `invocation.idempotencyKey`, which is
+stable across consultations and names one call: `<sessionId>:<callId>`, or
+`<sessionId>:<callId>#<n>` for the n-th time a provider reuses that id in
+the session. `invocation.call.id` is just as stable, but with a provider
+that reuses ids from turn to turn an approval keyed on it would also answer
+a later call ([EVENTS.md](EVENTS.md#actions)).
 
 The hook is given a copy. It decides; it does not edit. Changing the tool
 name, the input, or any other field of the object it receives has no effect

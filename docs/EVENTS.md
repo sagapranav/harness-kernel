@@ -102,6 +102,26 @@ An action has two records:
 `unknown` is intentionally distinct from `failed`. It normally triggers a
 reconciliation step rather than a blind retry.
 
+A tool call id identifies a call only within the assistant message that
+issued it. Some providers reuse ids from turn to turn (`call_0` every
+turn), so the kernel never treats an id as unique across a journal:
+
+- A fact journaled by call id (a tool result, an authorization decision or
+  request) belongs to the latest issuance of that id before it. A fact that
+  names an `invocationId` belongs to the call that invocation ran.
+- `inspectActionState()` and crash recovery therefore see the second
+  `call_0` as a call that has not started, whatever happened to the first.
+- `projectContext()` keeps the latest tool result per issuance, so a later
+  turn's result does not replace an earlier turn's.
+- `ActionInvocation.idempotencyKey` is `<sessionId>:<callId>` for the first
+  issuance of an id in a session and `<sessionId>:<callId>#<n>` for the
+  n-th, so an executor that deduplicates on it does not answer the second
+  call with the first call's result. `invocationId` is always unique.
+
+A reader that joins results to calls by id alone must apply the same rule.
+For a session whose ids are unique, which is every session where the
+provider issues fresh ids, nothing above changes any event or outcome.
+
 At loop startup, the kernel inspects raw events before calling the model
 (`inspectActionState()`) and repairs each crash boundary:
 

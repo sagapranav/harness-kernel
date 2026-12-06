@@ -16,7 +16,7 @@ the guide that specifies the behavior.
 - `InputTokenAccounting`, `CacheWriteDetail` — whether `TokenUsage.inputTokens` contains cached tokens (`cache_inclusive` | `cache_exclusive`), and one cache write by lifetime; `TokenUsage` carries them as optional `inputAccounting` and `cacheWrites` (docs/CACHING.md).
 - `ModelStreamEvent` — incremental model output deltas for live projections (text, reasoning, tool-call deltas, completion).
 - `JournalEvent`, `AppendEventInput`, `EventCategory` — event envelope.
-- `ActionInvocation`, `ActionReceipt`, `ActionStatus` — tool-effect intent and receipt; `ActionReceipt.completesRun` marks a result that ends the run, honoured only under the loop's `completeOnReceipt` (docs/GUARDS.md).
+- `ActionInvocation`, `ActionReceipt`, `ActionStatus` — tool-effect intent and receipt; `idempotencyKey` is `<sessionId>:<callId>`, with `#<n>` appended for the n-th reuse of a call id in a session (docs/EVENTS.md); `ActionReceipt.completesRun` marks a result that ends the run, honoured only under the loop's `completeOnReceipt` (docs/GUARDS.md).
 - `ActionAuthorization` — the `authorizeAction` hook's decision: `allow` (optional `grant`), `deny` (required `reason`), or `ask` (optional `request`) (docs/GUARDS.md).
 - `EvidenceClaim` — verifiable claim with evidence references.
 - `SessionDescriptor`, `ChildResult` — session identity and child conclusions (`noneFound` supported).

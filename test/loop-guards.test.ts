@@ -2576,6 +2576,340 @@ test("mail that races a finishing receipt is read before the run ends", async ()
   );
 });
 
+// ---------------------------------------------------------------------------
+// Call ids reused across turns
+// ---------------------------------------------------------------------------
+
+/** Roles, call ids, and result texts: what a provider would be sent. */
+function transcriptShape(messages: CanonicalMessage[]): string[][] {
+  return messages.map((message) => [
+    message.role,
+    ...message.content.map((block) =>
+      block.type === "tool_call"
+        ? `call ${block.id} ${block.name}`
+        : block.type === "tool_result"
+          ? `result ${block.toolCallId}: ${resultText(block)}`
+          : block.type,
+    ),
+  ]);
+}
+
+/**
+ * A provider that names its call `call_0` on every turn: turn one calls
+ * alpha, turn two calls beta under the same id, turn three answers. The turn
+ * is chosen from the context, so a call that has to be made again after a
+ * crash gives the same response.
+ */
+function reusedIdSession(sessionId: string, finish: boolean) {
+  const runtime = fixedRuntime();
+  const journal = new MemoryJournalStore(runtime);
+  const ran: Record<string, number> = {};
+  const receipt = (invocation: ActionInvocation): ActionReceipt => ({
+    invocationId: invocation.invocationId,
+    status: "succeeded",
+    content: [{ type: "text", text: `ran ${invocation.call.name}` }],
+    ...(finish && invocation.call.name === "beta"
+      ? { completesRun: true }
+      : {}),
+  });
+  const options: AgentLoopOptions = {
+    sessionId,
+    config: runConfig(),
+    journal,
+    runtime,
+    model: {
+      async invoke(request) {
+        const turn = request.context.messages.filter(
+          (message) => message.role === "assistant",
+        ).length;
+        const name = ["alpha", "beta"][turn];
+        return {
+          message: {
+            id: runtime.createId("msg"),
+            role: "assistant",
+            createdAt: runtime.nowIso(),
+            content:
+              name === undefined
+                ? [{ type: "text", text: "done" }]
+                : [{ type: "tool_call", id: "call_0", name, input: {} }],
+          },
+          telemetry: {
+            provider: "test",
+            model: "test-model",
+            latencyMs: 1,
+            stopReason: name === undefined ? "end" : "tool_use",
+            usage: { inputTokens: 10, outputTokens: 2 },
+          },
+        };
+      },
+    },
+    actions: {
+      async execute(invocation) {
+        const key = invocation.idempotencyKey!;
+        ran[key] = (ran[key] ?? 0) + 1;
+        return receipt(invocation);
+      },
+    },
+    // An action that started and has no receipt is not run again.
+    reconcileAction: async ({ invocation }) => receipt(invocation),
+  };
+  return { journal, runtime, options, ran };
+}
+
+test("a call id reused on a later turn is a new call, live and across a crash at every append", async () => {
+  const allow = async (): Promise<ActionAuthorization> => ({
+    decision: "allow",
+  });
+  const variants: Array<{
+    name: string;
+    extra: Partial<AgentLoopOptions>;
+    finish?: boolean;
+    /** Result text of turn one, when the gate refuses it. */
+    firstResult?: string;
+  }> = [
+    { name: "plain", extra: {} },
+    { name: "gate", extra: { authorizeAction: allow } },
+    { name: "budget", extra: { budget: { maxActions: 50, maxTokens: 1e9 } } },
+    { name: "finish", extra: { completeOnReceipt: true }, finish: true },
+    {
+      name: "all",
+      extra: {
+        authorizeAction: allow,
+        budget: { maxActions: 50, maxTokens: 1e9 },
+        completeOnReceipt: true,
+      },
+      finish: true,
+    },
+    {
+      // A denial of the first call_0 must not deny the second.
+      name: "deny-first",
+      extra: {
+        authorizeAction: async (invocation) =>
+          invocation.call.name === "alpha"
+            ? { decision: "deny", reason: "frozen" }
+            : { decision: "allow" },
+      },
+      firstResult:
+        'Authorization denied for tool "alpha"; the action was not run. Reason: frozen',
+    },
+  ];
+
+  for (const variant of variants) {
+    const finish = variant.finish === true;
+    const expectedShape = [
+      ["user", "text"],
+      ["assistant", "call call_0 alpha"],
+      ["tool", `result call_0: ${variant.firstResult ?? "ran alpha"}`],
+      ["assistant", "call call_0 beta"],
+      ["tool", "result call_0: ran beta"],
+      ...(finish ? [] : [["assistant", "text"]]),
+    ];
+    const expectedKeys = (sessionId: string): string[] => [
+      ...(variant.firstResult === undefined ? [`${sessionId}:call_0`] : []),
+      `${sessionId}:call_0#2`,
+    ];
+    const check = async (
+      label: string,
+      session: ReturnType<typeof reusedIdSession>,
+      outcome: Awaited<ReturnType<typeof runAgentLoop>>,
+    ): Promise<void> => {
+      const { sessionId } = session.options;
+      const events = await session.journal.read(sessionId);
+      assert.equal(outcome.status, "completed", label);
+      if (finish) {
+        assert.deepEqual(
+          (outcome as { completedByCallIds?: string[] }).completedByCallIds,
+          ["call_0"],
+          label,
+        );
+      }
+      // Both turns keep their own result, each next to its own call.
+      assert.deepEqual(
+        transcriptShape(projectContext(sessionId, events).messages),
+        expectedShape,
+        label,
+      );
+      // Each call ran once, under its own idempotency key.
+      const keys = ofType(events, EVENT_TYPES.actionStarted).map(
+        (event) =>
+          (dataOf(event).invocation as ActionInvocation).idempotencyKey,
+      );
+      assert.deepEqual(keys, expectedKeys(sessionId), label);
+      for (const key of keys) assert.ok((session.ran[key!] ?? 0) <= 1, label);
+      assert.deepEqual(
+        inspectActionState(events),
+        {
+          unstartedCalls: [],
+          unresolved: [],
+          missingResults: [],
+          awaitingAuthorization: [],
+          deniedWithoutResult: [],
+        },
+        label,
+      );
+      assert.equal(events.at(-1)!.type, EVENT_TYPES.runCompleted, label);
+      assert.equal(
+        ofType(events, EVENT_TYPES.runCompleted).filter(
+          (event) =>
+            (dataOf(event).outcome as { status: string }).status ===
+            "completed",
+        ).length,
+        1,
+        label,
+      );
+    };
+
+    // Uncrashed: the second call_0 is executed and its result does not
+    // replace the first one in the context.
+    const live = reusedIdSession(`reuse-${variant.name}`, finish);
+    await live.journal.append(
+      live.options.sessionId,
+      userEvent(live.runtime, "begin"),
+    );
+    await check(
+      `${variant.name} live`,
+      live,
+      await runAgentLoop({ ...live.options, ...variant.extra }),
+    );
+    const appends =
+      (await live.journal.read(live.options.sessionId)).length - 1;
+
+    // Crashed before each append of the run, both turns included.
+    for (let crashAt = 1; crashAt <= appends; crashAt += 1) {
+      const label = `${variant.name} crash before append ${crashAt}`;
+      const session = reusedIdSession(
+        `reuse-${variant.name}-${crashAt}`,
+        finish,
+      );
+      const { sessionId } = session.options;
+      await session.journal.append(
+        sessionId,
+        userEvent(session.runtime, "begin"),
+      );
+      await assert.rejects(
+        runAgentLoop({
+          ...session.options,
+          ...variant.extra,
+          journal: crashingAt(session.journal, crashAt),
+        }),
+        /process died/,
+        label,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal((await session.journal.read(sessionId)).length, crashAt);
+      await check(
+        label,
+        session,
+        await runAgentLoop({ ...session.options, ...variant.extra }),
+      );
+    }
+  }
+});
+
+test("action state and the projected context scope a reused call id to its turn", async () => {
+  const runtime = fixedRuntime();
+  const journal = new MemoryJournalStore(runtime);
+  const assistant = (turnId: string, name: string) =>
+    messageEvent(
+      {
+        id: runtime.createId("msg"),
+        role: "assistant",
+        createdAt: NOW,
+        content: [{ type: "tool_call", id: "call_0", name, input: {} }],
+      },
+      turnId,
+    );
+  const result = (status: string, text: string, invocationId: string) =>
+    messageEvent({
+      id: runtime.createId("msg"),
+      role: "tool",
+      createdAt: NOW,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "call_0",
+          isError: false,
+          content: [{ type: "text", text }],
+        },
+      ],
+      metadata: { invocationId, status },
+    });
+  const invocation = (invocationId: string, name: string) => ({
+    invocationId,
+    sessionId: "scoped",
+    turnId: "t",
+    call: { type: "tool_call" as const, id: "call_0", name, input: {} },
+  });
+
+  // Turn one: pending, then reconciled. Its two results are one call's.
+  await journal.append("scoped", assistant("turn-1", "alpha"));
+  await journal.append("scoped", {
+    category: "trace",
+    type: EVENT_TYPES.actionStarted,
+    data: { invocation: invocation("inv-1", "alpha") },
+  });
+  await journal.append("scoped", result("pending", "submitted", "inv-1"));
+  await journal.append("scoped", {
+    category: "trace",
+    type: EVENT_TYPES.actionCompleted,
+    data: {
+      invocation: invocation("inv-1", "alpha"),
+      receipt: {
+        invocationId: "inv-1",
+        status: "succeeded",
+        content: [{ type: "text", text: "confirmed" }],
+      },
+    },
+  });
+  await journal.append("scoped", result("succeeded", "confirmed", "inv-1"));
+  // Turn two issues the same id and the process dies.
+  await journal.append("scoped", assistant("turn-2", "beta"));
+
+  let events = await journal.read("scoped");
+  const state = inspectActionState(events);
+  assert.deepEqual(
+    state.unstartedCalls.map(({ call, turnId }) => [call.name, turnId]),
+    [["beta", "turn-2"]],
+  );
+  assert.deepEqual(state.unresolved, []);
+  assert.deepEqual(state.missingResults, []);
+
+  // A result that names its invocation still belongs to turn one's call
+  // when it is journaled after the id was issued again.
+  await journal.append(
+    "scoped",
+    result("succeeded", "confirmed again", "inv-1"),
+  );
+  events = await journal.read("scoped");
+  assert.deepEqual(
+    inspectActionState(events).unstartedCalls.map(({ call }) => call.name),
+    ["beta"],
+  );
+
+  // The context keeps the latest result of each issuance, not of the id.
+  const twoTurns = [
+    assistant("turn-1", "alpha"),
+    result("pending", "submitted", "inv-1"),
+    result("succeeded", "confirmed", "inv-1"),
+    assistant("turn-2", "beta"),
+    result("succeeded", "ran beta", "inv-2"),
+  ];
+  const context = new MemoryJournalStore(runtime);
+  for (const event of twoTurns) await context.append("scoped-context", event);
+  assert.deepEqual(
+    transcriptShape(
+      projectContext("scoped-context", await context.read("scoped-context"))
+        .messages,
+    ),
+    [
+      ["assistant", "call call_0 alpha"],
+      ["tool", "result call_0: confirmed"],
+      ["assistant", "call call_0 beta"],
+      ["tool", "result call_0: ran beta"],
+    ],
+  );
+});
+
 test("with no guard option set the journal is byte-for-byte what it was", async () => {
   // The digest below was produced by running this exact scenario against the
   // commit before guards existed (dc7a55e). It covers every event envelope

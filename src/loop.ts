@@ -381,6 +381,8 @@ export interface ActionStateInspection {
 interface GatePendingCall {
   call: ToolCallBlock;
   turnId: string | null;
+  /** Which issuance of this call id this is; 1 unless the id was reused. */
+  ordinal: number;
   denied: { decisionEventId: string; reason: string } | null;
   /** Non-null while the call is deferred; see `awaitingAuthorization`. */
   hold: CallHold | null;
@@ -431,57 +433,134 @@ export function inspectActionState(
   };
 }
 
+/**
+ * One issuance of a tool call: a `tool_call` block in one journaled message.
+ * A call id identifies a call only within the message that issued it. Some
+ * providers reuse ids across turns (`call_0` every turn), so every fact the
+ * journal records by call id belongs to the latest issuance of that id at
+ * the time the fact was journaled, and a fact that names an invocation
+ * belongs to the issuance that invocation started under.
+ */
+interface CallIssuance {
+  /** Null until the message that issues the call is seen. */
+  call: ToolCallBlock | null;
+  turnId: string | null;
+  /** 1 for the first issuance of this id in the journal, 2 for the next. */
+  ordinal: number;
+  started: boolean;
+  hasResult: boolean;
+  hasPlaceholder: boolean;
+  denied: { decisionEventId: string; reason: string } | null;
+  ask: Omit<CallHold, "requestEventId"> | null;
+  openRequestEventId: string | null;
+}
+
+/**
+ * The idempotency key of a call. The first issuance of an id keeps the key
+ * it always had; a later issuance of the same id is a different call and
+ * must not look like a retry of the first to an executor that deduplicates.
+ */
+function callIdempotencyKey(
+  sessionId: string,
+  callId: string,
+  ordinal: number,
+): string {
+  return ordinal > 1
+    ? `${sessionId}:${callId}#${ordinal}`
+    : `${sessionId}:${callId}`;
+}
+
+/** Call ids already issued in a journal, with how often each was issued. */
+function issuedCallCounts(events: JournalEvent[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const event of events) {
+    if (event.type !== EVENT_TYPES.messageAppended) continue;
+    const content = record(eventRecord(event).message)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const candidate of content) {
+      const block = record(candidate);
+      if (
+        block?.type === "tool_call" &&
+        typeof block.id === "string" &&
+        typeof block.name === "string"
+      ) {
+        counts.set(block.id, (counts.get(block.id) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+
 function scanActionState(events: JournalEvent[]): {
   neverStarted: GatePendingCall[];
   unresolved: ActionStateInspection["unresolved"];
   missingResults: ActionStateInspection["missingResults"];
 } {
-  const calls = new Map<
-    string,
-    { call: ToolCallBlock; turnId: string | null }
-  >();
+  // The latest issuance per call id, and every issued call in source order.
+  const latest = new Map<string, CallIssuance>();
+  const issued: CallIssuance[] = [];
+  const counts = new Map<string, number>();
+  const issuanceOf = (callId: string): CallIssuance => {
+    let issuance = latest.get(callId);
+    if (issuance === undefined) {
+      issuance = {
+        call: null,
+        turnId: null,
+        ordinal: 1,
+        started: false,
+        hasResult: false,
+        hasPlaceholder: false,
+        denied: null,
+        ask: null,
+        openRequestEventId: null,
+      };
+      latest.set(callId, issuance);
+    }
+    return issuance;
+  };
   const starts = new Map<string, ActionInvocation>();
+  const invocationIssuance = new Map<string, CallIssuance>();
   const receipts = new Map<string, ActionReceipt>();
-  const resultCallIds = new Set<string>();
   const resultInvocationStatuses = new Map<string, unknown>();
-  // Authorization facts per call id. A deny is terminal and sticks. An `ask`
-  // holds the call from the moment it is journaled, before its request event
-  // exists, until a later allow or deny answers it.
-  const denials = new Map<
-    string,
-    { decisionEventId: string; reason: string }
-  >();
-  const asks = new Map<string, Omit<CallHold, "requestEventId">>();
-  const openRequests = new Map<string, string>();
-  const placeholderCallIds = new Set<string>();
+  const start = (invocation: ActionInvocation): void => {
+    starts.set(invocation.invocationId, invocation);
+    if (invocationIssuance.has(invocation.invocationId)) return;
+    const callId = record(invocation.call)?.id;
+    if (typeof callId !== "string") return;
+    const issuance = issuanceOf(callId);
+    issuance.started = true;
+    invocationIssuance.set(invocation.invocationId, issuance);
+  };
 
   for (const event of events) {
     const data = eventRecord(event);
     if (event.type === EVENT_TYPES.authorizationDecided) {
+      // Authorization facts per issuance. A deny is terminal and sticks. An
+      // `ask` holds the call from the moment it is journaled, before its
+      // request event exists, until a later allow or deny answers it.
       if (typeof data.callId !== "string") continue;
+      const issuance = issuanceOf(data.callId);
       if (data.decision === "ask") {
         const request = record(data.request);
-        asks.set(data.callId, {
+        issuance.ask = {
           decisionEventId: event.id,
           ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
           ...(request === null ? {} : { request }),
-        });
+        };
       } else if (data.decision === "deny") {
-        asks.delete(data.callId);
-        openRequests.delete(data.callId);
-        if (!denials.has(data.callId)) {
-          denials.set(data.callId, {
-            decisionEventId: event.id,
-            reason: typeof data.reason === "string" ? data.reason : "",
-          });
-        }
+        issuance.ask = null;
+        issuance.openRequestEventId = null;
+        issuance.denied ??= {
+          decisionEventId: event.id,
+          reason: typeof data.reason === "string" ? data.reason : "",
+        };
       } else if (data.decision === "allow") {
-        asks.delete(data.callId);
-        openRequests.delete(data.callId);
+        issuance.ask = null;
+        issuance.openRequestEventId = null;
       }
     } else if (event.type === EVENT_TYPES.authorizationRequested) {
       if (typeof data.callId === "string") {
-        openRequests.set(data.callId, event.id);
+        issuanceOf(data.callId).openRequestEventId = event.id;
       }
     } else if (event.type === EVENT_TYPES.messageAppended) {
       const message =
@@ -493,6 +572,7 @@ function scanActionState(events: JournalEvent[]): {
         // authorization; it is not the call's result.
         const placeholder =
           message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
+        const invocationId = message.metadata?.invocationId;
         for (const candidate of message.content) {
           const block = record(candidate);
           if (
@@ -500,60 +580,67 @@ function scanActionState(events: JournalEvent[]): {
             typeof block.id === "string" &&
             typeof block.name === "string"
           ) {
-            calls.set(block.id, {
-              call: block as unknown as ToolCallBlock,
-              turnId: event.turnId,
-            });
+            const ordinal = (counts.get(block.id) ?? 0) + 1;
+            counts.set(block.id, ordinal);
+            let issuance = issuanceOf(block.id);
+            if (issuance.call !== null) {
+              // The id was issued before: this is a new call, and nothing
+              // recorded for the earlier one applies to it.
+              latest.delete(block.id);
+              issuance = issuanceOf(block.id);
+            }
+            issuance.call = block as unknown as ToolCallBlock;
+            issuance.turnId = event.turnId;
+            issuance.ordinal = ordinal;
+            issued.push(issuance);
           }
           if (
             block?.type === "tool_result" &&
             typeof block.toolCallId === "string"
           ) {
-            (placeholder ? placeholderCallIds : resultCallIds).add(
-              block.toolCallId,
-            );
+            // A result that names its invocation belongs to the call that
+            // invocation ran, even if the id has been issued again since.
+            const issuance =
+              (typeof invocationId === "string"
+                ? invocationIssuance.get(invocationId)
+                : undefined) ?? issuanceOf(block.toolCallId);
+            if (placeholder) issuance.hasPlaceholder = true;
+            else issuance.hasResult = true;
           }
         }
-        const invocationId = message.metadata?.invocationId;
         if (typeof invocationId === "string") {
           resultInvocationStatuses.set(invocationId, message.metadata?.status);
         }
       }
     } else if (event.type === EVENT_TYPES.actionStarted) {
       const invocation = data.invocation as ActionInvocation | undefined;
-      if (invocation?.invocationId !== undefined)
-        starts.set(invocation.invocationId, invocation);
+      if (invocation?.invocationId !== undefined) start(invocation);
     } else if (event.type === EVENT_TYPES.actionCompleted) {
       const invocation = data.invocation as ActionInvocation | undefined;
       const receipt = data.receipt as ActionReceipt | undefined;
-      if (invocation?.invocationId !== undefined)
-        starts.set(invocation.invocationId, invocation);
+      if (invocation?.invocationId !== undefined) start(invocation);
       if (receipt?.invocationId !== undefined)
         receipts.set(receipt.invocationId, receipt);
     }
   }
 
-  const startedCallIds = new Set(
-    [...starts.values()].map((invocation) => invocation.call.id),
-  );
-  const neverStarted: GatePendingCall[] = [...calls.values()]
-    .filter(
-      ({ call }) => !startedCallIds.has(call.id) && !resultCallIds.has(call.id),
-    )
-    .map(({ call, turnId }) => {
-      const ask = asks.get(call.id);
-      const requestEventId = openRequests.get(call.id) ?? null;
-      return {
-        call,
-        turnId,
-        denied: denials.get(call.id) ?? null,
-        hold:
-          ask === undefined && requestEventId === null
-            ? null
-            : { decisionEventId: null, ...ask, requestEventId },
-        hasPlaceholder: placeholderCallIds.has(call.id),
-      };
-    });
+  const neverStarted: GatePendingCall[] = issued
+    .filter((issuance) => !issuance.started && !issuance.hasResult)
+    .map((issuance) => ({
+      call: issuance.call!,
+      turnId: issuance.turnId,
+      ordinal: issuance.ordinal,
+      denied: issuance.denied,
+      hold:
+        issuance.ask === null && issuance.openRequestEventId === null
+          ? null
+          : {
+              decisionEventId: null,
+              ...issuance.ask,
+              requestEventId: issuance.openRequestEventId,
+            },
+      hasPlaceholder: issuance.hasPlaceholder,
+    }));
   const unresolved: ActionStateInspection["unresolved"] = [];
   const missingResults: ActionStateInspection["missingResults"] = [];
   for (const invocation of starts.values()) {
@@ -574,7 +661,7 @@ function scanActionState(events: JournalEvent[]): {
       const hasMatchingProjection =
         projectedStatus === receipt.status ||
         (projectedStatus === undefined &&
-          resultCallIds.has(invocation.call.id));
+          invocationIssuance.get(invocation.invocationId)?.hasResult === true);
       if (!hasMatchingProjection) missingResults.push({ invocation, receipt });
     }
   }
@@ -799,17 +886,19 @@ async function appendOutcome(
   return outcome;
 }
 
+/** `ordinal` is which issuance of `call.id` this is in the journal. */
 function createInvocation(
   options: AgentLoopOptions,
   turnId: string | null,
   call: ToolCallBlock,
+  ordinal: number,
 ): ActionInvocation {
   return {
     invocationId: (options.runtime ?? defaultRuntime).createId("invocation"),
     sessionId: options.sessionId,
     turnId: turnId ?? "",
     call,
-    idempotencyKey: `${options.sessionId}:${call.id}`,
+    idempotencyKey: callIdempotencyKey(options.sessionId, call.id, ordinal),
   };
 }
 
@@ -818,12 +907,13 @@ function executeOne(
   appender: SessionAppender,
   turnId: string | null,
   call: ToolCallBlock,
+  ordinal: number,
 ): Promise<{ invocation: ActionInvocation; receipt: ActionReceipt }> {
   return executeInvocation(
     options,
     appender,
     turnId,
-    createInvocation(options, turnId, call),
+    createInvocation(options, turnId, call, ordinal),
   );
 }
 
@@ -950,9 +1040,10 @@ async function authorizeCall(
   appender: SessionAppender,
   turnId: string | null,
   call: ToolCallBlock,
+  ordinal: number,
   openRequestEventId: string | null,
 ): Promise<GateOutcome> {
-  const invocation = createInvocation(options, turnId, call);
+  const invocation = createInvocation(options, turnId, call, ordinal);
   const label = `tool call ${call.id} (${call.name})`;
   let decision: ActionAuthorization;
   try {
@@ -1870,19 +1961,20 @@ async function recoverCrashBoundary(
   // first, all of them before any runs: an allow that never reached
   // action.started is not carried across the crash, while a journaled denial
   // is terminal and only needs its model-visible result.
-  const gates = new Map<string, GateOutcome>();
+  const gates = new Map<GatePendingCall, GateOutcome>();
   if (options.authorizeAction !== undefined) {
     for (const unstarted of actionState.neverStarted) {
       if (unstarted.denied !== null) continue;
       try {
         gates.set(
-          unstarted.call.id,
+          unstarted,
           await authorizeCall(
             options,
             options.authorizeAction,
             appender,
             unstarted.turnId,
             unstarted.call,
+            unstarted.ordinal,
             unstarted.hold?.requestEventId ?? null,
           ),
         );
@@ -1900,7 +1992,7 @@ async function recoverCrashBoundary(
   const heldCallIds: string[] = [];
   for (const unstarted of actionState.neverStarted) {
     const { call, turnId } = unstarted;
-    const gate = gates.get(call.id) ?? null;
+    const gate = gates.get(unstarted) ?? null;
     const denial =
       unstarted.denied ?? (gate?.decision === "deny" ? gate : null);
     if (denial !== null) {
@@ -1959,7 +2051,7 @@ async function recoverCrashBoundary(
       turnId,
       gate?.decision === "allow"
         ? gate.invocation
-        : createInvocation(options, turnId, call),
+        : createInvocation(options, turnId, call, unstarted.ordinal),
     );
     await appender.append(
       messageEvent(resultMessage(invocation, receipt, runtime), turnId),
@@ -2108,6 +2200,9 @@ export async function runAgentLoop(
       : null;
   let previousFingerprint =
     options.fingerprintContext === true ? latestFingerprint(priorEvents) : null;
+  // Seeded from the journal and advanced with each assistant message this
+  // invocation appends; the loop is the session's only writer while it runs.
+  const issuedCalls = issuedCallCounts(priorEvents);
   const appender = new SessionAppender(
     options.journal,
     options.sessionId,
@@ -2336,6 +2431,13 @@ export async function runAgentLoop(
     await appender.append(messageEvent(response.message, turnId));
 
     const calls = toolCalls(response.message);
+    // Which issuance of its id each call is. A provider may reuse an id on a
+    // later turn; the second use is a different call with its own key.
+    const ordinals = calls.map((call) => {
+      const ordinal = (issuedCalls.get(call.id) ?? 0) + 1;
+      issuedCalls.set(call.id, ordinal);
+      return ordinal;
+    });
     if (calls.length === 0) {
       // A final answer may have raced incoming mail. Save both observations,
       // then let the next turn consider the mail within this run's turn budget.
@@ -2354,7 +2456,9 @@ export async function runAgentLoop(
     const heldCallIds: string[] = [];
     if (options.authorizeAction === undefined) {
       executions = await Promise.all(
-        calls.map((call) => executeOne(options, appender, turnId, call)),
+        calls.map((call, index) =>
+          executeOne(options, appender, turnId, call, ordinals[index]!),
+        ),
       );
       for (const { invocation, receipt } of executions) {
         await appender.append(
@@ -2365,7 +2469,7 @@ export async function runAgentLoop(
       // Every call is decided, in source order, before any side effect of
       // this turn begins, so a failing gate leaves nothing half-started.
       const gates: GateOutcome[] = [];
-      for (const call of calls) {
+      for (const [index, call] of calls.entries()) {
         try {
           gates.push(
             await authorizeCall(
@@ -2374,6 +2478,7 @@ export async function runAgentLoop(
               appender,
               turnId,
               call,
+              ordinals[index]!,
               null,
             ),
           );
