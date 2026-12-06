@@ -148,6 +148,10 @@ Each rule is short. The reason is in the linked document.
   config, not a separate event a crash could leave behind.
 - Never measure a budget from process memory. Usage is derived from the
   journal so it survives crashes and continuations.
+- Never fold `maxTurns` and `budget.maxModelCalls` into one. `maxTurns`
+  counts the turns of one invocation; `maxModelCalls` counts
+  `model.call.started` events from the journal, including a call lost to a
+  crash.
 - Never complete a run on a receipt's `completesRun` past a call of the same
   turn that did not succeed, or once anything context-visible follows the
   turn. Only `completeOnReceipt` makes the mark mean anything, and recovery

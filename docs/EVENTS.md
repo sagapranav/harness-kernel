@@ -224,13 +224,21 @@ A crash between the two events makes the next invocation write a second
 `budget.exceeded` before the outcome, so treat the event as "a stop was
 decided here", not as a counter.
 
-| Field      | Type                              | Meaning                                                            |
-| ---------- | --------------------------------- | ------------------------------------------------------------------ |
-| `kind`     | `"cost" \| "tokens" \| "actions"` | The bound that was reached                                         |
-| `limit`    | `number`                          | The configured bound                                               |
-| `measured` | `number`                          | The measured value for that bound; the stop is `measured >= limit` |
-| `scope`    | `"session" \| "run"`              | What was counted                                                   |
-| `usage`    | `object`                          | `{ costUsd, tokens, actions, modelCalls }` at the time of the stop |
+| Field      | Type                                               | Meaning                                                            |
+| ---------- | -------------------------------------------------- | ------------------------------------------------------------------ |
+| `kind`     | `"cost" \| "tokens" \| "actions" \| "model_calls"` | The bound that was reached                                         |
+| `limit`    | `number`                                           | The configured bound                                               |
+| `measured` | `number`                                           | The measured value for that bound; the stop is `measured >= limit` |
+| `scope`    | `"session" \| "run"`                               | What was counted                                                   |
+| `usage`    | `object`                                           | `{ costUsd, tokens, actions, modelCalls }` at the time of the stop |
+
+From 0.3.2, when the budget sets `maxModelCalls`, `usage` also carries
+`modelCallsStarted`: the number of `model.call.started` events in scope,
+which is what that bound measures. `usage.modelCalls` remains the number of
+`model.call.completed` events, so the two differ by the calls a crash took
+before they completed. A budget without `maxModelCalls` writes the four
+fields above and no other
+([GUARDS.md](GUARDS.md#maxturns-and-maxmodelcalls)).
 
 `usage.tokens` is the sum of `usage.inputTokens + usage.outputTokens` as each
 provider reported them. Whether that includes cached tokens depends on the
@@ -291,9 +299,9 @@ receipt whatever the loop's options are, and acted on only under
   was ended by a model turn with no tool calls.
 - A `checkpointed` outcome gains `awaiting: "authorization"` and
   `heldCallIds` (the held tool call IDs) when the gate is holding calls.
-- A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`, or
-  `"turns"`) when a `budget` is configured. A `limited` outcome with no
-  `kind` is a turn limit.
+- A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`,
+  `"model_calls"`, or `"turns"`) when a `budget` is configured. A `limited`
+  outcome with no `kind` is a turn limit.
 
 ## Run record
 

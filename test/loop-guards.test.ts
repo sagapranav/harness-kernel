@@ -921,6 +921,7 @@ test("a cost budget fails loudly when a call cannot be priced", async () => {
     tokens: 12,
     actions: 0,
     modelCalls: 2,
+    modelCallsStarted: 2,
     unpriced: [],
   });
 });
@@ -969,6 +970,207 @@ test("a run budget carries across a checkpoint continuation", async () => {
   assert.equal(h.actions.ran.length, 4);
 });
 
+test("maxModelCalls stops before the next model call and journals what it counted", async () => {
+  const h = await harness("budget-model-calls", LOOPING);
+  const outcome = await h.run({ budget: { maxModelCalls: 3 } });
+  assert.deepEqual(outcome, {
+    status: "limited",
+    turns: 3,
+    limit: 3,
+    kind: "model_calls",
+  });
+  assert.equal(h.model.seen.length, 3);
+  const events = await h.events();
+  assert.deepEqual(dataOf(ofType(events, EVENT_TYPES.budgetExceeded)[0]), {
+    kind: "model_calls",
+    limit: 3,
+    measured: 3,
+    scope: "session",
+    usage: {
+      costUsd: 0.75,
+      tokens: 300,
+      actions: 3,
+      modelCalls: 3,
+      modelCallsStarted: 3,
+    },
+  });
+  assert.equal(events.at(-2)!.type, EVENT_TYPES.budgetExceeded);
+  assert.deepEqual(dataOf(events.at(-1)).outcome, outcome);
+  // The turn the bound stopped after is complete: its tool call ran.
+  assertPaired(projectContext(h.sessionId, events).messages);
+  assert.equal(h.actions.ran.length, 3);
+
+  // A bound of zero never calls the model.
+  const none = await harness("budget-model-calls-zero", LOOPING);
+  assert.deepEqual(await none.run({ budget: { maxModelCalls: 0 } }), {
+    status: "limited",
+    turns: 0,
+    limit: 0,
+    kind: "model_calls",
+  });
+  assert.equal(none.model.seen.length, 0);
+
+  // Bounds reached at the same boundary are reported in their fixed order,
+  // with model calls last.
+  const both = await harness("budget-model-calls-order", LOOPING);
+  assert.deepEqual(
+    await both.run({ budget: { maxModelCalls: 2, maxActions: 2 } }),
+    { status: "limited", turns: 2, limit: 2, kind: "actions" },
+  );
+
+  // A budget without the bound journals the usage it always did.
+  const plain = await harness("budget-model-calls-absent", LOOPING);
+  await plain.run({ budget: { maxActions: 1 } });
+  assert.deepEqual(
+    Object.keys(
+      dataOf(ofType(await plain.events(), EVENT_TYPES.budgetExceeded)[0])
+        .usage as object,
+    ),
+    ["costUsd", "tokens", "actions", "modelCalls"],
+  );
+});
+
+test("maxTurns restarts with every invocation; maxModelCalls is counted from the journal", async () => {
+  // Each invocation checkpoints after two turns, as a worker with a deadline
+  // would, and is then continued.
+  const checkpointing = (): Partial<AgentLoopOptions> => {
+    let boundaries = 0;
+    return {
+      shouldCheckpoint: () => ((boundaries += 1) > 2 ? "deadline" : null),
+    };
+  };
+
+  // maxTurns: 3 never trips, because no single invocation takes three turns.
+  const byTurns = await harness("turns-vs-calls-turns", LOOPING);
+  for (let invocation = 0; invocation < 3; invocation += 1) {
+    assert.deepEqual(await byTurns.run({ ...checkpointing(), maxTurns: 3 }), {
+      status: "checkpointed",
+      turns: 2,
+      reason: "deadline",
+    });
+  }
+  assert.equal(byTurns.model.seen.length, 6);
+
+  // The same sessions under maxModelCalls: 3, in either scope, because a
+  // checkpoint does not close a run.
+  for (const scope of ["session", "run"] as const) {
+    const byCalls = await harness(`turns-vs-calls-${scope}`, LOOPING);
+    const budget = { maxModelCalls: 3, scope };
+    assert.equal(
+      (await byCalls.run({ ...checkpointing(), budget })).status,
+      "checkpointed",
+    );
+    assert.deepEqual(await byCalls.run({ ...checkpointing(), budget }), {
+      status: "limited",
+      turns: 1,
+      limit: 3,
+      kind: "model_calls",
+    });
+    assert.equal(byCalls.model.seen.length, 3);
+    // Measured after the stop: the limited outcome closed the run, so a
+    // run-scoped measurement of the same journal has started again.
+    const events = await byCalls.events();
+    assert.equal(measureBudgetUsage(events).modelCallsStarted, 3);
+    assert.equal(
+      measureBudgetUsage(events, { scope }).modelCallsStarted,
+      scope === "run" ? 0 : 3,
+    );
+
+    // The limited outcome closed the run. A run-scoped bound starts again;
+    // a session-scoped one stays spent.
+    const again = await byCalls.run({ budget, maxTurns: 1 });
+    assert.deepEqual(
+      again,
+      scope === "run"
+        ? { status: "limited", turns: 1, limit: 1, kind: "turns" }
+        : { status: "limited", turns: 0, limit: 3, kind: "model_calls" },
+    );
+  }
+
+  // When both are reached at one boundary, maxTurns is the one reported.
+  const tied = await harness("turns-vs-calls-tied", LOOPING);
+  assert.deepEqual(
+    await tied.run({ maxTurns: 2, budget: { maxModelCalls: 2 } }),
+    { status: "limited", turns: 2, limit: 2, kind: "turns" },
+  );
+});
+
+test("maxModelCalls counts every attempt, including a throw and a call lost to a crash", async () => {
+  // Three attempts of one turn: two throw and are retried, the third answers.
+  const retried = await harness("model-calls-retries", [
+    { throws: "transient" },
+    { throws: "transient" },
+    { calls: [{ id: "call-a", name: "alpha" }] },
+    { text: "never asked" },
+  ]);
+  const outcome = await retried.run({
+    budget: { maxModelCalls: 2 },
+    modelRetryDelayMs: () => 0,
+  });
+  // One turn, three calls. The bound is consulted between turns, so the
+  // retries of a turn can carry the count past it; nothing starts after.
+  assert.deepEqual(outcome, {
+    status: "limited",
+    turns: 1,
+    limit: 2,
+    kind: "model_calls",
+  });
+  assert.equal(retried.model.seen.length, 3);
+  let events = await retried.events();
+  assert.equal(
+    dataOf(ofType(events, EVENT_TYPES.budgetExceeded)[0]).measured,
+    3,
+  );
+  assert.equal(measureBudgetUsage(events).modelCallsStarted, 3);
+  assert.equal(measureBudgetUsage(events).modelCalls, 3);
+
+  // A process that dies after model.call.started made the call, whatever
+  // became of the response: it is counted, though it has no completion.
+  const h = await harness("model-calls-crash", [
+    { text: "lost" },
+    { text: "lost again" },
+    { text: "never asked" },
+  ]);
+  const budget = { maxModelCalls: 2 };
+  for (let death = 0; death < 2; death += 1) {
+    // Append 1 of an invocation that has nothing to repair is
+    // model.call.started; once there is an interruption to mark first, it
+    // is append 2. Dying at the append after it loses the response.
+    await assert.rejects(
+      h.run({ budget, journal: crashingAt(h.journal, death + 2) }),
+      /process died/,
+    );
+  }
+  assert.equal(h.model.seen.length, 2);
+  events = await h.events();
+  assert.equal(ofType(events, EVENT_TYPES.modelCallStarted).length, 2);
+  assert.equal(ofType(events, EVENT_TYPES.modelCallCompleted).length, 0);
+  assert.deepEqual(
+    {
+      started: measureBudgetUsage(events).modelCallsStarted,
+      completed: measureBudgetUsage(events).modelCalls,
+    },
+    { started: 2, completed: 0 },
+  );
+  assert.deepEqual(await h.run({ budget }), {
+    status: "limited",
+    turns: 0,
+    limit: 2,
+    kind: "model_calls",
+  });
+  assert.equal(h.model.seen.length, 2);
+  events = await h.events();
+  const exceeded = dataOf(ofType(events, EVENT_TYPES.budgetExceeded)[0]);
+  assert.equal(exceeded.measured, 2);
+  assert.deepEqual(exceeded.usage, {
+    costUsd: 0,
+    tokens: 0,
+    actions: 0,
+    modelCalls: 0,
+    modelCallsStarted: 2,
+  });
+});
+
 test("nonsense budgets are rejected before anything is journaled", async () => {
   for (const budget of [
     { maxCostUsd: -1 },
@@ -977,6 +1179,9 @@ test("nonsense budgets are rejected before anything is journaled", async () => {
     { maxTokens: 1.5 },
     { maxTokens: Number.POSITIVE_INFINITY },
     { maxActions: -3 },
+    { maxModelCalls: -1 },
+    { maxModelCalls: 2.5 },
+    { maxModelCalls: "10" },
     { scope: "turn" },
     { priceModelCall: 0.01 },
     null,
@@ -1577,6 +1782,7 @@ test("a rejected response keeps its real telemetry for the budget", async () => 
     tokens: 100,
     actions: 0,
     modelCalls: 1,
+    modelCallsStarted: 1,
     unpriced: [],
   });
   // The spend is enforced on the next invocation.

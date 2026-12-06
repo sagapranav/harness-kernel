@@ -309,7 +309,11 @@ rather than count an unpriced call as free, including a call lost to a crash.
 prompt prefix changed. A fifth option, `completeOnReceipt`, lets a tool end
 the run: when every call of a turn succeeded and a receipt is marked
 `completesRun: true`, the loop appends the tool results and returns
-`completed` without paying for one more model call. Read
+`completed` without paying for one more model call.
+
+`maxTurns` bounds one invocation of the loop and starts again on every
+call. `budget.maxModelCalls` bounds the model calls of a session or a run,
+counted from the journal across checkpoints and crashes. Read
 [docs/GUARDS.md](docs/GUARDS.md) for the events, the transcript while a call
 is held, and every crash case.
 

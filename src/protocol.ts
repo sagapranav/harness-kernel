@@ -493,8 +493,15 @@ export interface ContextCompaction {
   model?: ProviderRef;
 }
 
-/** Which bound ended a `limited` run. Absent on outcomes that predate budgets. */
-export type LoopLimitKind = "turns" | "cost" | "tokens" | "actions";
+/**
+ * Which bound ended a `limited` run. Absent on outcomes that predate budgets.
+ *
+ * - `turns`: the loop's `maxTurns`, reported with a `kind` only when a
+ *   `budget` is configured.
+ * - `cost`, `tokens`, `actions`, `model_calls`: a `budget` bound.
+ */
+export type LoopLimitKind =
+  "turns" | "cost" | "tokens" | "actions" | "model_calls";
 
 export type LoopOutcome =
   | {

@@ -74,6 +74,15 @@ export interface LoopBudget {
   /** Total `action.started` events, i.e. side effects begun. */
   maxActions?: number;
   /**
+   * Total `model.call.started` events, i.e. model calls begun: every attempt
+   * of every turn, including one that threw, one whose response was
+   * rejected, and one lost to a crash. Unlike `maxTurns`, which counts the
+   * turns of one `runAgentLoop()` invocation in memory, this is measured
+   * from the journal, so it holds across checkpoints, continuations, and
+   * crashes.
+   */
+  maxModelCalls?: number;
+  /**
    * `session` (default) counts the whole journal. `run` counts events after
    * the most recent `run.completed` whose outcome is not `checkpointed`, so a
    * checkpoint continuation keeps spending the same allowance.
@@ -158,9 +167,9 @@ export interface AgentLoopOptions {
     invocation: ActionInvocation,
   ) => Promise<ActionAuthorization>;
   /**
-   * Stop before a new model call once journaled cost, tokens, or started
-   * actions reach a bound. Appends budget.exceeded and returns a `limited`
-   * outcome naming the bound in `kind`.
+   * Stop before a new model call once journaled cost, tokens, started
+   * actions, or started model calls reach a bound. Appends budget.exceeded
+   * and returns a `limited` outcome naming the bound in `kind`.
    */
   budget?: LoopBudget;
   /**
@@ -1366,12 +1375,25 @@ export interface BudgetUsage {
   actions: number;
   /** `model.call.completed` events, including failed attempts. */
   modelCalls: number;
+  /**
+   * `model.call.started` events: model calls begun, which is what
+   * `maxModelCalls` bounds. It exceeds `modelCalls` by the calls that have
+   * no completion: those lost to a crash.
+   */
+  modelCallsStarted: number;
   /** Model calls whose cost could not be established; never counted as 0. */
   unpriced: Array<{ eventId: string; reason: string }>;
 }
 
 function emptyBudgetUsage(): BudgetUsage {
-  return { costUsd: 0, tokens: 0, actions: 0, modelCalls: 0, unpriced: [] };
+  return {
+    costUsd: 0,
+    tokens: 0,
+    actions: 0,
+    modelCalls: 0,
+    modelCallsStarted: 0,
+    unpriced: [],
+  };
 }
 
 type BudgetPricing = Pick<
@@ -1409,6 +1431,7 @@ class BudgetMeter {
         this.usage.actions += 1;
         return;
       case EVENT_TYPES.modelCallStarted:
+        this.usage.modelCallsStarted += 1;
         this.lastStarted = event;
         this.unaccountedFailureEventId = null;
         return;
@@ -1531,8 +1554,9 @@ class BudgetMeter {
 /**
  * Measures what a journal has spent, the way the loop's budget stop does:
  * tokens and cost from `model.call.completed` telemetry, actions from
- * `action.started`. With `scope: "run"` only events after the most recent
- * `run.completed` whose outcome is not `checkpointed` are counted. A call
+ * `action.started`, model calls begun from `model.call.started`. With
+ * `scope: "run"` only events after the most recent `run.completed` whose
+ * outcome is not `checkpointed` are counted. A call
  * with no `costUsd` is priced by `priceModelCall`, and a call lost to a crash
  * by `priceInterruptedCall`; one that cannot be priced is listed in
  * `unpriced` rather than counted as free.
@@ -1557,7 +1581,7 @@ function assertLoopBudget(budget: unknown): asserts budget is LoopBudget {
       "budget.maxCostUsd must be a non-negative finite number",
     );
   }
-  for (const key of ["maxTokens", "maxActions"]) {
+  for (const key of ["maxTokens", "maxActions", "maxModelCalls"]) {
     if (candidate[key] !== undefined && !tokenCount(candidate[key])) {
       throw new TypeError(`budget.${key} must be a non-negative safe integer`);
     }
@@ -1619,6 +1643,7 @@ async function budgetStop(
     ["cost", budget.maxCostUsd, usage.costUsd],
     ["tokens", budget.maxTokens, usage.tokens],
     ["actions", budget.maxActions, usage.actions],
+    ["model_calls", budget.maxModelCalls, usage.modelCallsStarted],
   ];
   for (const [kind, limit, measured] of bounds) {
     if (limit === undefined || measured < limit) continue;
@@ -1635,6 +1660,11 @@ async function budgetStop(
           tokens: usage.tokens,
           actions: usage.actions,
           modelCalls: usage.modelCalls,
+          // Added only with the bound that reads it, so the event a budget
+          // without `maxModelCalls` journals is what it was.
+          ...(budget.maxModelCalls === undefined
+            ? {}
+            : { modelCallsStarted: usage.modelCallsStarted }),
         },
       },
     });

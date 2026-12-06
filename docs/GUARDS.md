@@ -271,6 +271,7 @@ budget?: {
   maxCostUsd?: number;
   maxTokens?: number;
   maxActions?: number;
+  maxModelCalls?: number;
   scope?: "session" | "run";
   priceModelCall?: (telemetry: ModelTelemetry) => number;
   priceInterruptedCall?: (call: {
@@ -291,6 +292,10 @@ crashes and continuations:
   does and does not contain.
 - **actions** — the number of `action.started` events, that is, side effects
   begun. Denied and held calls do not count.
+- **model calls** — the number of `model.call.started` events, that is,
+  model calls begun. Every attempt counts: one that threw and was retried,
+  one whose response was rejected, and one lost to a crash. See
+  [`maxTurns` and `maxModelCalls`](#maxturns-and-maxmodelcalls).
 
 `scope: "session"` (the default) counts the whole journal. `scope: "run"`
 counts events after the most recent `run.completed` whose outcome is not
@@ -315,10 +320,10 @@ the amount that may be used: when measured usage **reaches** it
 (`measured >= limit`), no further model call starts. The loop appends
 `budget.exceeded` and returns
 `{ status: "limited", turns, limit, kind }` where `kind` is `"cost"`,
-`"tokens"` or `"actions"`. If several bounds are reached at once the first
-in that order is reported. `maxTurns` behaves as before; when a `budget` is
-configured its `limited` outcome also carries `kind: "turns"`, and otherwise
-it has no `kind`, so read a missing `kind` as turns.
+`"tokens"`, `"actions"` or `"model_calls"`. If several bounds are reached at
+once the first in that order is reported. `maxTurns` behaves as before; when
+a `budget` is configured its `limited` outcome also carries `kind: "turns"`,
+and otherwise it has no `kind`, so read a missing `kind` as turns.
 
 The stop is a boundary check, not a meter inside a turn. The call that
 crosses a bound completes, and its tool calls run, before the next boundary
@@ -335,11 +340,62 @@ failed gate), the budget is not measured in that invocation at all.
 
 | Field      | Meaning                                                            |
 | ---------- | ------------------------------------------------------------------ |
-| `kind`     | `"cost"`, `"tokens"` or `"actions"`                                |
+| `kind`     | `"cost"`, `"tokens"`, `"actions"` or `"model_calls"`               |
 | `limit`    | The configured bound                                               |
 | `measured` | The measured value for that bound                                  |
 | `scope`    | `"session"` or `"run"`                                             |
 | `usage`    | `{ costUsd, tokens, actions, modelCalls }` at the time of the stop |
+
+When `maxModelCalls` is configured, `usage` also carries `modelCallsStarted`,
+the figure that bound reads. A budget without `maxModelCalls` journals the
+four fields above and nothing else, as it did before the bound existed.
+
+### `maxTurns` and `maxModelCalls`
+
+Both stop a loop that keeps calling the model. They count different things
+over different spans, and neither replaces the other.
+
+|                                  | `maxTurns` (loop option)                                                    | `budget.maxModelCalls`                                                              |
+| -------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Counts                           | Turns: iterations of the loop that reach a model call                       | `model.call.started` events                                                         |
+| Kept in                          | Process memory, starting at 0 on every `runAgentLoop()` call                | Nothing: re-measured from the journal at every turn boundary                        |
+| Span                             | One invocation of `runAgentLoop()`                                          | The session, or with `scope: "run"` the current run                                 |
+| After a checkpoint is continued  | A fresh allowance                                                           | The same allowance: a checkpoint does not close a run                               |
+| After a crash                    | A fresh allowance                                                           | The same allowance                                                                  |
+| A thrown call that is retried    | Still one turn                                                              | One per attempt                                                                     |
+| A response rejected as malformed | One turn                                                                    | One                                                                                 |
+| A call lost to a crash           | Not counted: the invocation that made it is gone                            | One: `model.call.started` is journaled before the request is sent                   |
+| A turn recovery settles          | Not counted: outcomes recovery produces have `turns: 0`                     | Not counted: recovery writes no `model.call.started`                                |
+| Default                          | 100                                                                         | None                                                                                |
+| Outcome                          | `{ status: "limited", limit }`, with `kind: "turns"` only if a `budget` set | `{ status: "limited", limit, kind: "model_calls" }` after a `budget.exceeded` event |
+
+`maxTurns` bounds one slice of work: how long a single invocation may run
+before it hands control back. A host that resumes after every checkpoint
+gives each slice the full `maxTurns` again, so it does not bound the run.
+`maxModelCalls` with `scope: "run"` is the bound for "this run may call the
+model at most N times, however many invocations and crashes that takes";
+with `scope: "session"` it bounds the whole journal.
+
+Three details follow from the definitions:
+
+- **Retries count, and are not interrupted.** `maxModelCalls` is consulted
+  at a turn boundary, like every other bound. A turn whose first call
+  throws and is retried under `modelRetryDelayMs` makes all its attempts
+  before the next boundary, so the count can pass the bound by the retries
+  of that one turn. Bound those in the retry policy.
+- **`modelCallsStarted` and `modelCalls` differ only by calls with no
+  completion.** `measureBudgetUsage()` reports both. `modelCalls` counts
+  `model.call.completed` events and is unchanged; `modelCallsStarted` is
+  larger by the calls a crash took before they completed. The bound reads
+  the larger figure, because a process that dies during every model call
+  would otherwise never spend its allowance.
+- **When both are reached at the same boundary, `maxTurns` is reported.**
+  The loop checks its own turn count before it measures the budget, and
+  appends no `budget.exceeded`.
+
+`turns` in an outcome is always the `maxTurns` count: the turns of the
+invocation that returned it. It is not a count of model calls and it does
+not add up across invocations; `measureBudgetUsage()` does.
 
 ### Tokens and prompt caching
 
@@ -440,8 +496,8 @@ and a budget with `scope: "run"` counts only the current run.
 [CACHING.md](CACHING.md#cost-figures) has the event-by-event table.
 
 Nonsense options throw `TypeError` before anything is journaled: a negative
-or non-finite `maxCostUsd`, a non-integer or negative `maxTokens` or
-`maxActions`, an unknown `scope`, a `priceModelCall` or
+or non-finite `maxCostUsd`, a non-integer or negative `maxTokens`,
+`maxActions` or `maxModelCalls`, an unknown `scope`, a `priceModelCall` or
 `priceInterruptedCall` that is not a function.
 
 ### Crash cases
@@ -463,8 +519,9 @@ store honors `afterSequence` and `throughSequence`.
 Price tables, currency, per-tenant quotas, and what to do after a `limited`
 outcome (raise the limit, summarize, hand off).
 `measureBudgetUsage(events, { scope, priceModelCall, priceInterruptedCall })`
-exposes the same measurement for dashboards and pre-flight checks; calls it
-could not price are listed in `unpriced`.
+exposes the same measurement for dashboards and pre-flight checks: `costUsd`,
+`tokens`, `actions`, `modelCalls` and `modelCallsStarted`. Calls it could not
+price are listed in `unpriced`.
 
 ```ts
 const outcome = await runAgentLoop({
@@ -472,6 +529,7 @@ const outcome = await runAgentLoop({
   budget: {
     maxCostUsd: 2,
     maxActions: 50,
+    maxModelCalls: 40,
     scope: "run",
     priceModelCall: (t) =>
       (t.usage.inputTokens * 3 + t.usage.outputTokens * 15) / 1_000_000,
@@ -788,6 +846,8 @@ lives (the call's input, the receipt, an artifact) is the host's design.
 - 0.3.1, run completion by a tool: `AgentLoopOptions.completeOnReceipt`,
   `ActionReceipt.completesRun`, and `completedByCallIds` on `LoopOutcome`'s
   `completed` variant.
+- 0.3.2, model-call bound: `LoopBudget.maxModelCalls`,
+  `BudgetUsage.modelCallsStarted`, and the `model_calls` `LoopLimitKind`.
 - `fingerprint` (also the `/fingerprint` subpath): `fingerprintContext`,
   `compareFingerprints`, `messageChainHash`, `isContextFingerprint`,
   `ContextFingerprint`, `FingerprintLayer`, `FingerprintComparison`.

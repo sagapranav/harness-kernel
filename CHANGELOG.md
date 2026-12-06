@@ -4,6 +4,36 @@ The kernel changes by addition. Unless an entry says otherwise, existing
 events, fields, and default behavior are unchanged, and journals written by an
 earlier version read the same.
 
+## 0.3.2 — 2026-12-06
+
+Additions found by running fleets of agents on 0.3.1. Each is opt-in: with
+no new option set, the loop appends the events it did in 0.3.1, a budget
+journals the `budget.exceeded` data it did, and every encoder's output is
+the same.
+
+### Added
+
+- **`budget.maxModelCalls`**
+  ([docs/GUARDS.md](docs/GUARDS.md#maxturns-and-maxmodelcalls)). `maxTurns`
+  counts the turns of one `runAgentLoop()` invocation in memory, so a host
+  that resumes after checkpoints gets a fresh allowance each time. The new
+  budget bound counts `model.call.started` events in the journal, with the
+  budget's `scope`, across invocations and crashes: every attempt, including
+  one that threw, one that was rejected, and one lost to a crash. Reaching
+  it appends `budget.exceeded` and ends the run `limited` with
+  `kind: "model_calls"`. `measureBudgetUsage()` reports the figure as the
+  new `BudgetUsage.modelCallsStarted`, and `budget.exceeded.usage` carries
+  it when the bound is configured. `maxTurns` is unchanged.
+
+### Changed
+
+- `LoopLimitKind` gains `model_calls`. A `switch` over the kinds that is
+  checked for exhaustiveness needs the new case.
+- `BudgetUsage` has a new required field, `modelCallsStarted`. Code that
+  only reads the value `measureBudgetUsage()` returns is unaffected; code
+  that builds a `BudgetUsage` itself must supply it. `modelCalls` still
+  counts `model.call.completed` events.
+
 ## 0.3.1 — 2026-12-05
 
 Follow-ups from the first agent runs built on 0.3.0. Every loop and encoder

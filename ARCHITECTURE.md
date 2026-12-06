@@ -122,8 +122,11 @@ journaled facts, and with none set the sequence above is unchanged, event for
 event:
 
 - `budget` is checked at each turn boundary, before step 2. It measures cost,
-  tokens, and started actions from the journal and, once a bound is reached,
-  appends `budget.exceeded` and returns a `limited` outcome. Under a cost
+  tokens, started actions, and started model calls from the journal and,
+  once a bound is reached, appends `budget.exceeded` and returns a `limited`
+  outcome. `maxTurns` is the loop's own count of the turns of one
+  invocation; the budget's `maxModelCalls` is the bound that survives a
+  checkpoint or a crash. Under a cost
   bound, a call whose cost is unknown fails the run instead of counting as
   free. A call lost to a crash and a response the loop rejected are not
   assumed free either: the provider may have billed both.
