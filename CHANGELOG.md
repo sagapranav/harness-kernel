@@ -37,9 +37,21 @@ did in 0.3.0 and every encoder's output is the same.
   earlier behavior: the encode throws. `ToolResultImageMode` is exported.
   docs/PROVIDERS.md now states, per API and with sources, where an image
   may appear inside a tool result.
+- **Run completion by a tool**
+  ([docs/GUARDS.md](docs/GUARDS.md#5-run-completion-by-a-tool)). A new loop
+  option, `completeOnReceipt`, lets a `succeeded` receipt marked with the
+  new `ActionReceipt.completesRun` end the run: the loop appends the tool
+  results as usual and returns `completed` with `completedByCallIds`,
+  without another model call. The run is not completed past a call of the
+  same turn that failed, was denied, is pending or unknown, or is held for
+  authorization. Crash recovery applies the same rule from the journal, so
+  a crash after the receipt and before `run.completed` resumes without a
+  model call. Without the option the flag is journaled and ignored.
 
 ### Changed
 
+- `LoopOutcome`'s `completed` variant has an optional `completedByCallIds`,
+  present only when a tool result ended the run.
 - `telemetryProjection` is version 3, and its cost figures now mean what
   the loop's budget means
   ([docs/CACHING.md](docs/CACHING.md#cost-figures)). This is the one change

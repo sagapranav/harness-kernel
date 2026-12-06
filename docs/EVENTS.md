@@ -52,8 +52,9 @@ ignored by projections that do not understand them.
 
 The loop writes the three guard events (`authorization.decided`,
 `authorization.requested`, `budget.exceeded`) only when the matching
-`runAgentLoop()` option is set; see [Loop guards](#loop-guards). The other
-two guards add fields to `model.call.started` instead of events. The loop
+`runAgentLoop()` option is set; see [Loop guards](#loop-guards). Two more
+guards add fields to `model.call.started` instead of events, and
+`completeOnReceipt` adds a field to the `run.completed` outcome. The loop
 never writes the four run-record events; a host appends them with the
 builders in [Run record](#run-record). None of the seven is context-visible,
 so `projectContext()` and readers that predate them are unaffected.
@@ -118,6 +119,10 @@ At loop startup, the kernel inspects raw events before calling the model
   turn is re-invoked — the response was lost before it became durable.
 - A finished no-tool-call turn whose `run.completed` append was lost is
   replayed from the recorded stop reason without re-invoking the model.
+- With `completeOnReceipt`, a tool turn that settled with a receipt marked
+  `completesRun`, and whose `run.completed` append was lost, is completed
+  from the journaled receipts without re-invoking the model
+  ([GUARDS.md](GUARDS.md#crash-cases-for-run-completion)).
 
 When a reconciled receipt supersedes an earlier `pending` result, the raw
 journal keeps both receipts, but `projectContext()` keeps only the latest
@@ -251,8 +256,17 @@ are optional and are written by `fromOpenAIChatCompletion()` only when the
 response reports them ([PROVIDERS.md](PROVIDERS.md#normalization)). The loop
 rejects a response whose `upstreamProvider` is present and not a string.
 
+`action.completed`, from 0.3.1: `receipt` may carry `completesRun: true`, an
+executor's statement that this result ends the run. It is journaled with the
+receipt whatever the loop's options are, and acted on only under
+`completeOnReceipt` ([GUARDS.md](GUARDS.md#5-run-completion-by-a-tool)).
+
 `run.completed`:
 
+- A `completed` outcome gains `completedByCallIds` (the tool call IDs whose
+  receipts were marked `completesRun`, in source order) when a tool result
+  ended the run under `completeOnReceipt`. A `completed` outcome without it
+  was ended by a model turn with no tool calls.
 - A `checkpointed` outcome gains `awaiting: "authorization"` and
   `heldCallIds` (the held tool call IDs) when the gate is holding calls.
 - A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`, or

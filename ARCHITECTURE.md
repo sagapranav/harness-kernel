@@ -152,6 +152,16 @@ event:
 A hook that throws or returns a malformed decision ends the run `failed`. It
 is never read as permission. See [docs/GUARDS.md](docs/GUARDS.md).
 
+One more opt-in option changes where step 9 can return. By default only a
+model turn without tool calls ends a run. With `completeOnReceipt`, a turn
+in which every tool call succeeded and at least one receipt is marked
+`completesRun` ends the run `completed` after step 8, without another model
+call. Which tool may do that is the executor's decision; the loop only
+applies the rule, records the calls in the outcome, and applies the same
+rule to the journal during step 1, so a crash between the receipt and
+`run.completed` does not cost a model call either. A turn with a failed,
+denied, pending, unknown, or held call is never completed this way.
+
 Every append the loop makes is an expected-head compare-and-append serialized
 behind the head it last observed. A concurrent foreign writer therefore
 surfaces as a `JournalConflictError` instead of an interleaved transcript,

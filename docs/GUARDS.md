@@ -1,10 +1,10 @@
 # Loop guards
 
-Four opt-in additions to `runAgentLoop()`: an authorization gate, a budget
-stop, a config change marker, and a context fingerprint. Each one is a host
-hook or flag plus journaled facts. The kernel records what was decided and
-measured; the host still owns the policy, the approval experience, and the
-price list.
+Five opt-in additions to `runAgentLoop()`: an authorization gate, a budget
+stop, a config change marker, a context fingerprint, and run completion by a
+tool. Each one is a host hook or flag plus journaled facts. The kernel
+records what was decided and measured; the host still owns the policy, the
+approval experience, the price list, and which tool is allowed to finish.
 
 With none of these options set, the loop appends exactly the events it did
 before they existed. `test/loop-guards.test.ts` pins that with a digest of a
@@ -18,6 +18,7 @@ a budget end to end.
 | `budget`             | `budget.exceeded`                                  | `limited` with `kind`; `failed` on unknown cost     |
 | `markConfigChanges`  | none (adds a field to `model.call.started`)        | nothing                                             |
 | `fingerprintContext` | none (adds fields to `model.call.started`)         | nothing                                             |
+| `completeOnReceipt`  | none (adds a field to the `completed` outcome)     | `completed` when a marked receipt settles the turn  |
 
 All new event types are in `EVENT_TYPES`. None of them is context-visible, so
 `projectContext()` and any reader that predates them ignore them.
@@ -622,6 +623,153 @@ for (const event of await journal.read(sessionId)) {
 }
 ```
 
+## 5. Run completion by a tool
+
+```ts
+completeOnReceipt?: boolean;            // AgentLoopOptions
+completesRun?: boolean;                 // ActionReceipt
+completedByCallIds?: string[];          // LoopOutcome, status "completed"
+```
+
+By default only the model ends a run: a turn with no tool calls. A harness
+whose model signals "done" by calling a tool (`finish`, `submit_answer`)
+therefore pays for one more model call, whose only job is to say nothing
+further. With `completeOnReceipt: true` the tool's own result can end the
+run.
+
+The executor marks the receipt. The loop option decides whether the mark
+means anything:
+
+```ts
+const actions: ActionExecutor = {
+  async execute(invocation) {
+    if (invocation.call.name === "finish") {
+      return {
+        invocationId: invocation.invocationId,
+        status: "succeeded",
+        content: [{ type: "text", text: "Answer recorded." }],
+        completesRun: true,
+      };
+    }
+    return runOtherTool(invocation);
+  },
+};
+
+const outcome = await runAgentLoop({
+  ...options,
+  actions,
+  completeOnReceipt: true,
+});
+// { status: "completed", turns: 3, completedByCallIds: ["call_9"] }
+```
+
+### The rule
+
+After the tool results of a turn are journaled, the run ends `completed`,
+with no further model call, when all of these hold:
+
+1. `completeOnReceipt` is `true` for this invocation of the loop.
+2. **Every** tool call of the turn has a receipt with `status: "succeeded"`.
+3. At least one of those receipts has `completesRun: true`.
+
+The events are the ones the loop always writes for a tool turn, followed by
+`run.completed`: the receipt is in `action.completed`, the tool result
+message is appended in source order with its usual metadata, and the
+transcript stays paired. The outcome names the marking calls in
+`completedByCallIds`, in source order, so a reader can tell a run a tool
+ended from one the model ended. Nothing else is added to the journal.
+
+Rule 2 is what keeps a run from completing past something unfinished or
+unseen:
+
+| Another call of the same turn is       | What happens                                                                        |
+| -------------------------------------- | ----------------------------------------------------------------------------------- |
+| `failed` (including a tool that threw) | The run goes on. The next model call sees both results                              |
+| denied by the gate                     | The run goes on. The next model call sees the denial                                |
+| `pending` or `unknown`                 | The run checkpoints for reconciliation, as it does without the option               |
+| held by the gate (`ask`)               | The run checkpoints with `awaiting: "authorization"`, as it does without the option |
+
+When a checkpointed turn settles later, the same rule is applied to the
+journal (see
+[Crash cases for run completion](#crash-cases-for-run-completion)): if the
+pending call is reconciled as `succeeded`, or the held call is allowed and
+succeeds, the run ends `completed` on that invocation without a model call.
+If it is reconciled as `failed`, or denied, the model is called and sees it.
+
+The mark is read from the latest receipt of the call. A `pending` receipt
+marked `completesRun` ends nothing; the terminal receipt that replaces it
+(from `reconcileAction` or `appendActionReconciliation()`) must carry the
+mark itself. On a receipt that is not `succeeded` the mark is journaled and
+has no effect.
+
+Mail is treated as it is for a final answer. If the session's mailbox
+delivers a message after the last tool result, the model has an observation
+it has not seen, so the loop takes another turn instead of completing.
+
+Unset, the option changes nothing: `completesRun` is journaled as part of
+the receipt and ignored, and the model gets its usual turn. Set, with no
+receipt marked, the journal is also unchanged, event for event.
+
+### Failure modes
+
+- `completeOnReceipt` that is not a boolean throws `TypeError` before
+  anything is journaled.
+- With the option set, a receipt whose `completesRun` is present and not a
+  boolean is a malformed receipt. Like any malformed receipt it becomes a
+  `failed` receipt whose text names the problem, so the model sees it and
+  the run does not complete. Without the option the field is not inspected.
+
+### Crash cases for run completion
+
+The decision is re-derived from the journal on every start, after the
+action repairs that already existed, so no state has to survive the
+process. Recovery completes the run only when the finishing turn is the
+last thing that happened in the current run: it is the run's last assistant
+message, no `model.call.started` follows it, and nothing context-visible
+follows it except its own tool results. The current run is the journal after
+the most recent `run.completed` whose outcome is not `checkpointed`.
+
+| The journal ends after                                            | Next run with `completeOnReceipt`                                                                                       | Next run without it                   |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| the assistant message, no `action.started`                        | Executes the calls (through the gate, if set), appends the results, then applies the rule                               | Executes them, then calls the model   |
+| `action.started` for a call, no `action.completed`                | `reconcileAction` decides; no hook or `null` checkpoints. A terminal receipt is appended with its result, then the rule | The same, then calls the model        |
+| `action.completed` for the marked call, its tool result missing   | Appends the missing result from the receipt, then applies the rule                                                      | Appends it, then calls the model      |
+| every tool result, no `run.completed`                             | Applies the rule: `completed` with `turns: 0` and no model call                                                         | Calls the model                       |
+| a `checkpointed` outcome for a pending or held sibling            | Reconciles or consults the gate; once every call succeeded, `completed` with no model call                              | Calls the model once the turn settles |
+| `run.completed` with `status: "completed"`                        | A new run: the model is called, as for any completed session. The old turn does not end the new run                     | The same                              |
+| a later `model.call.started`, or a message after the tool results | The turn is no longer last. The model is called (after `model.call.interrupted` for a dangling start)                   | The same                              |
+
+"Applies the rule" means the three conditions above, read from the journal:
+every call of the turn has exactly one invocation whose latest receipt is
+`succeeded` and whose succeeded result is what the transcript shows, and at
+least one of those receipts is marked. An outcome produced by recovery has
+`turns: 0`, like the other outcomes recovery replays.
+`test/loop-guards.test.ts` kills the loop before each of the ten appends of
+a two-call finishing turn and checks that the resumed run completes, that no
+action ran twice, and that the model is not called again once its assistant
+message is durable.
+
+Two consequences worth knowing:
+
+- The option is read at the time of the decision. A turn that settled while
+  the option was off, and whose run then checkpointed before another model
+  call started, is completed by a later invocation that sets the option. A
+  turn the loop already moved on from is not.
+- If a host appends a message to a crashed session before resuming it, that
+  message is answered: the finished turn no longer ends the run.
+- Only a checkpoint keeps a turn open. If the run that contains the turn
+  ended any other way before its calls ran (for example `failed` because
+  the gate threw), the calls are still executed on the next start, as
+  before, but they belong to a closed run and the model is called.
+
+### What stays with the host
+
+Which tool may finish a run, and when. The kernel does not look at tool
+names. A finishing tool that should be approved first goes through
+`authorizeAction` like any other call. The receipt's `content` is the
+finishing tool's result as the transcript records it; where the final answer
+lives (the call's input, the receipt, an artifact) is the host's design.
+
 ## Exports added
 
 - `protocol`: `ActionAuthorization`, `LoopLimitKind`; `LoopOutcome`'s
@@ -633,6 +781,9 @@ for (const event of await journal.read(sessionId)) {
   `measureBudgetUsage`; four `AgentLoopOptions` fields; two
   `ActionStateInspection` fields.
 - `conformance`: `checkJournalStore()` gains "reads honor sequence bounds".
+- 0.3.1, run completion by a tool: `AgentLoopOptions.completeOnReceipt`,
+  `ActionReceipt.completesRun`, and `completedByCallIds` on `LoopOutcome`'s
+  `completed` variant.
 - `fingerprint` (also the `/fingerprint` subpath): `fingerprintContext`,
   `compareFingerprints`, `messageChainHash`, `isContextFingerprint`,
   `ContextFingerprint`, `FingerprintLayer`, `FingerprintComparison`.

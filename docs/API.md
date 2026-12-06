@@ -16,12 +16,12 @@ the guide that specifies the behavior.
 - `InputTokenAccounting`, `CacheWriteDetail` — whether `TokenUsage.inputTokens` contains cached tokens (`cache_inclusive` | `cache_exclusive`), and one cache write by lifetime; `TokenUsage` carries them as optional `inputAccounting` and `cacheWrites` (docs/CACHING.md).
 - `ModelStreamEvent` — incremental model output deltas for live projections (text, reasoning, tool-call deltas, completion).
 - `JournalEvent`, `AppendEventInput`, `EventCategory` — event envelope.
-- `ActionInvocation`, `ActionReceipt`, `ActionStatus` — tool-effect intent and receipt.
+- `ActionInvocation`, `ActionReceipt`, `ActionStatus` — tool-effect intent and receipt; `ActionReceipt.completesRun` marks a result that ends the run, honoured only under the loop's `completeOnReceipt` (docs/GUARDS.md).
 - `ActionAuthorization` — the `authorizeAction` hook's decision: `allow` (optional `grant`), `deny` (required `reason`), or `ask` (optional `request`) (docs/GUARDS.md).
 - `EvidenceClaim` — verifiable claim with evidence references.
 - `SessionDescriptor`, `ChildResult` — session identity and child conclusions (`noneFound` supported).
 - `ContextProjection`, `ContextCompaction` — model-facing context shapes.
-- `LoopOutcome` — `completed` | `checkpointed` | `failed` | `cancelled` | `limited`; `limited` carries an optional `kind`, and `checkpointed` carries `awaiting: "authorization"` and `heldCallIds` when the gate is holding calls.
+- `LoopOutcome` — `completed` | `checkpointed` | `failed` | `cancelled` | `limited`; `limited` carries an optional `kind`, `checkpointed` carries `awaiting: "authorization"` and `heldCallIds` when the gate is holding calls, and `completed` carries `completedByCallIds` when a tool result ended the run.
 - `LoopLimitKind` — which bound ended a `limited` run: `turns` | `cost` | `tokens` | `actions`; absent `kind` means turns.
 - `RecordTarget` — what a feedback or evaluation record is about: a session, optionally one event or turn (docs/RECORD.md).
 - `FeedbackRecord`, `FeedbackAuthor`, `FeedbackKind`, `FeedbackValue` — data of `feedback.recorded`: a rating, label, comment, or correction from a human, model, or code.
@@ -110,6 +110,7 @@ the guide that specifies the behavior.
 - Mailbox loop options: `mailbox`, `maxMailboxMessagesPerTurn` (default 100); messages enter through the loop writer at turn boundaries.
 - `AgentLoopOptions` — `sessionId`, `config`, `journal`, `model`, `actions`, plus hooks: `maxTurns` (default 100), `signal`, `beforeTurn`, `shouldCheckpoint`, `project`, `runtime`, `reconcileAction`, `modelRetryDelayMs`, `onModelStream`.
 - Guard loop options, all opt-in (docs/GUARDS.md): `authorizeAction` (gate each tool call before `action.started`; the hook gets a copy of the invocation), `budget`, `markConfigChanges` (a `configChange` field on `model.call.started`), `fingerprintContext` (fingerprint fields on `model.call.started`; never fails the run). With none set the event sequence is unchanged.
+- `completeOnReceipt` loop option, opt-in (docs/GUARDS.md): when every tool call of a turn succeeded and a receipt is marked `completesRun`, the run ends `completed` with `completedByCallIds` and no further model call; crash recovery applies the same rule from the journal.
 - `LoopBudget` — `maxCostUsd`, `maxTokens`, `maxActions`, `scope` (`"session"` default | `"run"`), `priceModelCall` (calls with no `costUsd`), `priceInterruptedCall` (calls lost to a crash); checked before each model call.
 - `measureBudgetUsage(events, options?)` / `BudgetUsage` — the budget's own measurement of a journal (`costUsd`, `tokens`, `actions`, `modelCalls`); calls it could not price are listed in `unpriced`, never counted as free.
 - `ModelInvoker`, `ModelRequest`, `ActionExecutor` — the injected policy and action surfaces; `ModelRequest.onStream` is the sink a streaming invoker forwards deltas to.

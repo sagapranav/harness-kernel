@@ -306,8 +306,12 @@ next model call with a `limited` outcome that names the bound, and fails
 rather than count an unpriced call as free, including a call lost to a crash.
 `markConfigChanges` and `fingerprintContext` add fields to
 `model.call.started` that record a changed config and which layer of the
-prompt prefix changed. Read [docs/GUARDS.md](docs/GUARDS.md) for the events, the
-transcript while a call is held, and every crash case.
+prompt prefix changed. A fifth option, `completeOnReceipt`, lets a tool end
+the run: when every call of a turn succeeded and a receipt is marked
+`completesRun: true`, the loop appends the tool results and returns
+`completed` without paying for one more model call. Read
+[docs/GUARDS.md](docs/GUARDS.md) for the events, the transcript while a call
+is held, and every crash case.
 
 ## Prompt caching
 

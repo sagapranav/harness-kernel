@@ -178,6 +178,18 @@ export interface AgentLoopOptions {
    * journaled with `fingerprintError` instead.
    */
   fingerprintContext?: boolean;
+  /**
+   * Let a tool end the run. When every tool call of a turn has a `succeeded`
+   * receipt and at least one of them carries `completesRun: true`, the loop
+   * appends the tool results as usual and then ends the run `completed`,
+   * naming those calls in `completedByCallIds`, without another model call.
+   * A turn with a failed, denied, pending, unknown, or held call is not
+   * completed this way: the loop goes on, or checkpoints, exactly as it
+   * would without the option. Crash recovery applies the same rule to the
+   * journal, so a crash after the receipt and before run.completed does not
+   * cost a model call either. Unset, `completesRun` is ignored.
+   */
+  completeOnReceipt?: boolean;
 }
 
 /** Reads through a function call so control flow narrowing cannot cache it. */
@@ -707,7 +719,17 @@ function modelProtocolError(response: NormalizedModelResponse): string | null {
 function receiptProtocolError(
   invocation: ActionInvocation,
   receipt: ActionReceipt,
+  options: Pick<AgentLoopOptions, "completeOnReceipt"> = {},
 ): string | null {
+  // Checked only when the loop acts on the flag, so a receipt that carried
+  // some other value under this name is still accepted without the option.
+  if (
+    options.completeOnReceipt === true &&
+    record(receipt)?.completesRun !== undefined &&
+    typeof receipt.completesRun !== "boolean"
+  ) {
+    return "action receipt completesRun must be a boolean";
+  }
   if (receipt.invocationId !== invocation.invocationId) {
     return `receipt correlation mismatch: expected ${invocation.invocationId}, got ${receipt.invocationId}`;
   }
@@ -821,7 +843,7 @@ async function executeInvocation(
   let receipt: ActionReceipt;
   try {
     receipt = await options.actions.execute(invocation, options.signal);
-    const receiptError = receiptProtocolError(invocation, receipt);
+    const receiptError = receiptProtocolError(invocation, receipt, options);
     if (receiptError !== null) throw new Error(receiptError);
   } catch (error) {
     receipt = {
@@ -1108,6 +1130,141 @@ function actionCheckpoint(
       ? { awaiting: "authorization" as const, heldCallIds }
       : {}),
   };
+}
+
+/**
+ * The calls whose receipts end the run, in source order, or null when the
+ * turn does not end it. A receipt can end a run only when every call of its
+ * turn succeeded: a failed or denied sibling is something the model has not
+ * seen yet, and a pending, unknown, or held one is not settled.
+ */
+function completingCallIds(
+  calls: ToolCallBlock[],
+  receipts: Map<string, ActionReceipt>,
+): string[] | null {
+  const completing: string[] = [];
+  for (const call of calls) {
+    const receipt = receipts.get(call.id);
+    if (receipt === undefined || receipt.status !== "succeeded") return null;
+    if (receipt.completesRun === true) completing.push(call.id);
+  }
+  return completing.length > 0 ? completing : null;
+}
+
+/**
+ * `completingCallIds` for a journal: whether the session's last tool turn
+ * settled in a way that ends the run. Used by crash recovery, after action
+ * repairs, so the answer never depends on process memory.
+ *
+ * The turn must be the last thing that happened in the current run: no model
+ * call may have started after it, and nothing context-visible may follow it
+ * except its own tool results. Anything else (a user message, mail, a child
+ * result, a compaction) is an observation the model has not answered. The
+ * current run is the part of the journal after the most recent run.completed
+ * whose outcome is not `checkpointed`; a turn that an earlier run already
+ * closed does not end a later one.
+ */
+function journaledReceiptCompletion(events: JournalEvent[]): string[] | null {
+  let runStart = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (
+      event.type === EVENT_TYPES.runCompleted &&
+      record(eventRecord(event).outcome)?.status !== "checkpointed"
+    ) {
+      runStart = index + 1;
+      break;
+    }
+  }
+  const messageOf = (event: JournalEvent): CanonicalMessage | null => {
+    const message = record(eventRecord(event).message);
+    return event.type === EVENT_TYPES.messageAppended && message !== null
+      ? (message as unknown as CanonicalMessage)
+      : null;
+  };
+  let turnIndex = -1;
+  let calls: ToolCallBlock[] = [];
+  for (let index = events.length - 1; index >= runStart; index -= 1) {
+    const message = messageOf(events[index]!);
+    if (message?.role !== "assistant") continue;
+    calls = toolCalls(message);
+    if (calls.length > 0) turnIndex = index;
+    // The last assistant message decides: if it made no calls, a model turn
+    // ended the run, not a receipt.
+    break;
+  }
+  if (turnIndex < 0) return null;
+
+  const callIds = new Set(calls.map((call) => call.id));
+  const invocations = new Map<string, string>();
+  const receipts = new Map<string, ActionReceipt>();
+  const shown = new Map<string, { invocationId: unknown; status: unknown }>();
+  for (const event of events.slice(turnIndex + 1)) {
+    if (event.type === EVENT_TYPES.modelCallStarted) return null;
+    const data = eventRecord(event);
+    if (
+      event.type === EVENT_TYPES.actionStarted ||
+      event.type === EVENT_TYPES.actionCompleted
+    ) {
+      const invocation = data.invocation as ActionInvocation | undefined;
+      const callId = invocation?.call?.id;
+      if (typeof callId !== "string" || !callIds.has(callId)) continue;
+      // A call has one invocation; a second would be a second side effect
+      // whose receipt this rule cannot weigh against the first.
+      const known = invocations.get(callId);
+      if (known !== undefined && known !== invocation!.invocationId)
+        return null;
+      invocations.set(callId, invocation!.invocationId);
+      const receipt = data.receipt as ActionReceipt | undefined;
+      // The latest receipt stands, as it does for the projected context.
+      if (
+        event.type === EVENT_TYPES.actionCompleted &&
+        receipt?.invocationId === invocation!.invocationId
+      ) {
+        receipts.set(callId, receipt);
+      }
+      continue;
+    }
+    if (!event.affectsContext) continue;
+    const message = messageOf(event);
+    if (
+      message?.role !== "tool" ||
+      !Array.isArray(message.content) ||
+      message.content.length === 0
+    ) {
+      return null;
+    }
+    const metadata = record(message.metadata);
+    for (const candidate of message.content) {
+      const block = record(candidate);
+      if (
+        block?.type !== "tool_result" ||
+        typeof block.toolCallId !== "string" ||
+        !callIds.has(block.toolCallId)
+      ) {
+        return null;
+      }
+      shown.set(block.toolCallId, {
+        invocationId: metadata?.invocationId,
+        status: metadata?.status,
+      });
+    }
+  }
+  // The transcript must show, for every call, the succeeded result of the
+  // invocation that ran. A denial, a placeholder for a held call, or a
+  // pending result the reconciled receipt has not replaced is not that.
+  for (const call of calls) {
+    const invocationId = invocations.get(call.id);
+    const result = shown.get(call.id);
+    if (
+      invocationId === undefined ||
+      result?.invocationId !== invocationId ||
+      result.status !== "succeeded"
+    ) {
+      return null;
+    }
+  }
+  return completingCallIds(calls, receipts);
 }
 
 export interface BudgetUsage {
@@ -1679,7 +1836,11 @@ async function recoverCrashBoundary(
       unreconciled.push(item);
       continue;
     }
-    const receiptError = receiptProtocolError(item.invocation, receipt);
+    const receiptError = receiptProtocolError(
+      item.invocation,
+      receipt,
+      options,
+    );
     if (receiptError !== null) {
       throw new TypeError(`reconciled receipt is invalid: ${receiptError}`);
     }
@@ -1814,6 +1975,21 @@ async function recoverCrashBoundary(
     );
   }
 
+  if (options.completeOnReceipt === true) {
+    // The repairs above may have settled the turn, or it settled before the
+    // crash and only run.completed was lost. Either way the journal decides.
+    const completedByCallIds = journaledReceiptCompletion(
+      await options.journal.read(options.sessionId),
+    );
+    if (completedByCallIds !== null) {
+      return appendOutcome(appender, {
+        status: "completed",
+        turns: 0,
+        completedByCallIds,
+      });
+    }
+  }
+
   const modelState = inspectModelCallState(openRunSegment(events));
   if (modelState.danglingStartEventId !== null) {
     // The response was never journaled; a fresh call is the only way forward.
@@ -1880,7 +2056,9 @@ async function recoverCrashBoundary(
  * - Guards are opt-in and leave the default event sequence untouched:
  *   `authorizeAction` gates each call before action.started, `budget` stops
  *   before a model call, and `markConfigChanges` / `fingerprintContext`
- *   record config and prompt-prefix drift. See docs/GUARDS.md.
+ *   record config and prompt-prefix drift. `completeOnReceipt` lets a
+ *   succeeded receipt marked `completesRun` end the run without another
+ *   model call. See docs/GUARDS.md.
  */
 export async function runAgentLoop(
   options: AgentLoopOptions,
@@ -1900,6 +2078,12 @@ export async function runAgentLoop(
     );
   }
   if (options.budget !== undefined) assertLoopBudget(options.budget);
+  if (
+    options.completeOnReceipt !== undefined &&
+    typeof options.completeOnReceipt !== "boolean"
+  ) {
+    throw new TypeError("completeOnReceipt must be a boolean");
+  }
   if (
     options.authorizeAction !== undefined &&
     typeof options.authorizeAction !== "function"
@@ -2244,6 +2428,27 @@ export async function runAgentLoop(
         appender,
         actionCheckpoint(turns, pending, heldCallIds),
       );
+    }
+    if (options.completeOnReceipt === true) {
+      const completedByCallIds = completingCallIds(
+        calls,
+        new Map(
+          executions.map(({ invocation, receipt }) => [
+            invocation.call.id,
+            receipt,
+          ]),
+        ),
+      );
+      if (completedByCallIds !== null) {
+        // As with a final answer, mail that raced the last result is an
+        // observation the model has not seen; it gets its turn first.
+        if ((await receive()) > 0) continue;
+        return appendOutcome(appender, {
+          status: "completed",
+          turns,
+          completedByCallIds,
+        });
+      }
     }
   }
 
