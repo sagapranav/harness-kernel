@@ -60,7 +60,18 @@ export interface TelemetrySummary {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   reasoningTokens: number;
+  /**
+   * Sum of the `costUsd` figures that were journaled. A call with none adds
+   * nothing, so this is a lower bound whenever `unpricedModelCalls` is above
+   * zero, and `0` alone does not mean the session was free.
+   */
   costUsd: number;
+  /**
+   * `model.call.completed` events whose telemetry carries no `costUsd`. This
+   * includes failed attempts, which are journaled with placeholder telemetry.
+   * Zero means every completed call contributed a cost to `costUsd`.
+   */
+  unpricedModelCalls: number;
   latencyMs: number;
   stopReasons: Record<string, number>;
   cache: CacheHealthSummary;
@@ -216,9 +227,9 @@ function foldCache(
 }
 
 /**
- * Version 2 adds the `cache` section. Snapshots are keyed by version, so a
- * stored version 1 view is rebuilt from the journal instead of being extended
- * with figures that would miss its earlier calls.
+ * Version 2 adds the `cache` section and `unpricedModelCalls`. Snapshots are
+ * keyed by version, so a stored version 1 view is rebuilt from the journal
+ * instead of being extended with figures that would miss its earlier calls.
  */
 export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
   name: "telemetry",
@@ -233,6 +244,7 @@ export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
     cacheWriteTokens: 0,
     reasoningTokens: 0,
     costUsd: 0,
+    unpricedModelCalls: 0,
     latencyMs: 0,
     stopReasons: {},
     cache: {
@@ -264,6 +276,8 @@ export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
         reasoningTokens:
           state.reasoningTokens + (telemetry.usage.reasoningTokens ?? 0),
         costUsd: state.costUsd + (telemetry.costUsd ?? 0),
+        unpricedModelCalls:
+          state.unpricedModelCalls + (telemetry.costUsd == null ? 1 : 0),
         latencyMs: state.latencyMs + telemetry.latencyMs,
         stopReasons: {
           ...state.stopReasons,

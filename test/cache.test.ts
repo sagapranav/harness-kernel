@@ -369,6 +369,68 @@ test("telemetry projection folds session cache health across providers", async (
   assert.equal(telemetryProjection.initial().cache.hitRatio, null);
 });
 
+test("telemetry projection counts the calls that reported no cost", async () => {
+  const journal = new MemoryJournalStore();
+  const completed = (costUsd?: number, error?: string) => ({
+    category: "trace" as const,
+    type: "model.call.completed",
+    data: {
+      ...(error === undefined ? {} : { error }),
+      telemetry: {
+        provider: "openai-chat",
+        model: "gpt",
+        latencyMs: 1,
+        stopReason: error === undefined ? "end" : "error",
+        usage: { inputTokens: 10, outputTokens: 1 },
+        ...(costUsd === undefined ? {} : { costUsd }),
+      },
+    },
+  });
+  const fold = async (sessionId: string) =>
+    foldProjection(
+      sessionId,
+      await journal.read(sessionId),
+      telemetryProjection,
+    ).state;
+
+  // Nothing reported a cost: the zero is unknown, not free.
+  await journal.append("unpriced", completed());
+  await journal.append("unpriced", completed());
+  const unknown = await fold("unpriced");
+  assert.equal(unknown.costUsd, 0);
+  assert.equal(unknown.unpricedModelCalls, 2);
+  assert.equal(unknown.modelCalls, 2);
+
+  // Every call reported a cost, one of them a real zero: the sum is complete.
+  await journal.append("priced", completed(0));
+  await journal.append("priced", completed(0.25));
+  const known = await fold("priced");
+  assert.equal(known.costUsd, 0.25);
+  assert.equal(known.unpricedModelCalls, 0);
+
+  // A mixed session, with a failed attempt journaled without a cost: the sum
+  // is a lower bound and the count says how many calls it leaves out.
+  await journal.append("mixed", completed(0.5));
+  await journal.append("mixed", completed());
+  await journal.append("mixed", completed(undefined, "connection reset"));
+  const mixed = await fold("mixed");
+  assert.equal(mixed.costUsd, 0.5);
+  assert.equal(mixed.unpricedModelCalls, 2);
+
+  // The count folds incrementally like every other figure.
+  const events = await journal.read("mixed");
+  const prefix = foldProjection(
+    "mixed",
+    events.slice(0, 1),
+    telemetryProjection,
+  );
+  assert.deepEqual(
+    foldProjection("mixed", events, telemetryProjection, prefix).state,
+    mixed,
+  );
+  assert.equal(telemetryProjection.initial().unpricedModelCalls, 0);
+});
+
 test("encoders without cache hints produce exactly the output they always did", () => {
   const anthropic = {
     system: "You are careful.",
