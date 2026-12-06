@@ -182,6 +182,10 @@ function foldCache(
   state: CacheHealthSummary,
   telemetry: ModelTelemetry,
 ): CacheHealthSummary {
+  const usage = telemetryCacheUsage(telemetry);
+  if (usage === null) {
+    return { ...state, unattributedCalls: state.unattributedCalls + 1 };
+  }
   let byTtl = state.cacheWriteTokensByTtl;
   const writes = record(telemetry.usage).cacheWrites;
   if (Array.isArray(writes)) {
@@ -198,14 +202,6 @@ function foldCache(
       const prior = Object.hasOwn(byTtl, detail.ttl) ? byTtl[detail.ttl]! : 0;
       byTtl = { ...byTtl, [detail.ttl]: prior + tokens };
     }
-  }
-  const usage = telemetryCacheUsage(telemetry);
-  if (usage === null) {
-    return {
-      ...state,
-      unattributedCalls: state.unattributedCalls + 1,
-      cacheWriteTokensByTtl: byTtl,
-    };
   }
   const totalInputTokens = state.totalInputTokens + usage.totalInputTokens;
   const cacheReadTokens = state.cacheReadTokens + usage.cacheReadTokens;

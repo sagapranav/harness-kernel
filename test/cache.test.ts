@@ -17,6 +17,7 @@ import {
   toOpenAIChatInput,
   toOpenAIChatTools,
   toOpenAIInput,
+  type AnthropicEncodeOptions,
   type CanonicalMessage,
   type ContentBlock,
   type ModelTelemetry,
@@ -316,7 +317,13 @@ test("telemetry projection folds session cache health across providers", async (
       model: "x",
       latencyMs: 10,
       stopReason: "end",
-      usage: { inputTokens: 10, outputTokens: 1, cacheReadTokens: 400 },
+      usage: {
+        inputTokens: 10,
+        outputTokens: 1,
+        cacheReadTokens: 400,
+        cacheWriteTokens: 70,
+        cacheWrites: [{ ttl: "5m", tokens: 70 }],
+      },
     },
     // A thrown model call is journaled with zero usage and any provider name.
     {
@@ -342,7 +349,9 @@ test("telemetry projection folds session cache health across providers", async (
   assert.equal(summary.state.modelCalls, 5);
   assert.equal(summary.state.inputTokens, 1080);
   assert.equal(summary.state.cacheReadTokens, 2150);
-  assert.equal(summary.state.cacheWriteTokens, 980);
+  assert.equal(summary.state.cacheWriteTokens, 1050);
+  // The unattributed call is excluded from every cache figure, including
+  // the split by lifetime: its 70 five-minute tokens are not in the 80.
   assert.deepEqual(summary.state.cache, {
     attributedCalls: 4,
     unattributedCalls: 1,
@@ -835,4 +844,89 @@ test("the Responses encoder refuses cache hints instead of ignoring them", () =>
     () => toOpenAIInput(transcript, { cache: { tail: "short" } } as never),
     /toOpenAIInput does not place cache breakpoints/,
   );
+});
+
+test("lifetime order is checked across hints and markers already on blocks", () => {
+  const marked = (
+    id: string,
+    control: Record<string, unknown>,
+  ): CanonicalMessage =>
+    message(id, "user", [
+      {
+        type: "text",
+        text: `block ${id}`,
+        providerMetadata: { raw: { type: "text", cache_control: control } },
+      },
+    ]);
+  const system = transcript[0]!;
+  const reply = message("a", "assistant", [{ type: "text", text: "ok" }]);
+  const last = message("u9", "user", [{ type: "text", text: "next" }]);
+  const outOfOrder = (error: unknown): boolean =>
+    error instanceof ProviderEncodingError &&
+    /one-hour cache breakpoint would follow a five-minute one/.test(
+      error.message,
+    );
+
+  // A five-minute marker already on a block, then a one-hour tail.
+  assert.throws(
+    () =>
+      toAnthropicInput([marked("u1", { type: "ephemeral" }), reply, last], {
+        cache: { tail: "long" },
+      }),
+    outOfOrder,
+  );
+  assert.throws(
+    () =>
+      toAnthropicInput(
+        [marked("u1", { type: "ephemeral", ttl: "5m" }), reply, last],
+        { cache: { tail: "long" } },
+      ),
+    outOfOrder,
+  );
+  // A five-minute system or tools hint, then a one-hour marker on a block.
+  const oneHour = marked("u1", { type: "ephemeral", ttl: "1h" });
+  assert.throws(
+    () => toAnthropicInput([system, oneHour], { cache: { system: "short" } }),
+    outOfOrder,
+  );
+  assert.throws(
+    () => toAnthropicInput([oneHour], { cache: { tools: "short" } }),
+    outOfOrder,
+  );
+
+  // Longer first is accepted, whoever placed the markers.
+  assert.doesNotThrow(() =>
+    toAnthropicInput([system, oneHour, reply, last], {
+      cache: { tools: "long", system: "long", tail: "short" },
+    }),
+  );
+  assert.doesNotThrow(() =>
+    toAnthropicInput([system, oneHour, reply, last], {
+      cache: { tail: "long" },
+    }),
+  );
+  // Without hints the encoder still does not inspect markers.
+  assert.doesNotThrow(() =>
+    toAnthropicInput([marked("u1", { type: "ephemeral" }), reply, oneHour]),
+  );
+});
+
+test("toAnthropicInput accepts an options variable that may be undefined", () => {
+  // A compile-time regression: this call must type-check.
+  const encode = (options: AnthropicEncodeOptions | undefined) =>
+    toAnthropicInput(transcript, options);
+  assert.equal(encode(undefined).system, "You are careful.");
+  assert.deepEqual(encode({ cache: { system: "short" } }).system, [
+    {
+      type: "text",
+      text: "You are careful.",
+      cache_control: { type: "ephemeral" },
+    },
+  ]);
+  // Calls without cache hints keep the narrow string-typed result.
+  const plain: string | undefined = toAnthropicInput(transcript).system;
+  const described: string | undefined = toAnthropicInput(transcript, {
+    unencodable: "describe",
+  }).system;
+  assert.equal(plain, described);
 });

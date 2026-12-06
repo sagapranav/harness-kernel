@@ -1388,21 +1388,51 @@ function placeAnthropicTail(
   }
 }
 
+/**
+ * The lifetime of every breakpoint in the encoded messages, in prefix order,
+ * whether a hint placed it or the block already carried it. Content nested in
+ * a tool result precedes the tool result's own marker.
+ */
 function anthropicBreakpoints(
   messages: Array<{ role: string; content: UnknownRecord[] }>,
-): number {
-  let count = 0;
+): CacheTtl[] {
+  const lifetimes: CacheTtl[] = [];
+  const read = (block: UnknownRecord): void => {
+    if (block.cache_control === undefined) return;
+    lifetimes.push(record(block.cache_control).ttl === "1h" ? "long" : "short");
+  };
   for (const message of messages) {
     for (const block of message.content) {
-      if (block.cache_control !== undefined) count += 1;
       if (block.type === "tool_result" && Array.isArray(block.content)) {
-        for (const nested of block.content) {
-          if (record(nested).cache_control !== undefined) count += 1;
-        }
+        for (const nested of block.content) read(record(nested));
       }
+      read(block);
     }
   }
-  return count;
+  return lifetimes;
+}
+
+/**
+ * Hints are checked against each other when they are read, but a block can
+ * also arrive with its own marker. The provider sees one sequence, so the
+ * limit and the longer-lifetimes-first rule are checked on all of it.
+ */
+function assertBreakpointPlan(provider: string, lifetimes: CacheTtl[]): void {
+  if (lifetimes.length > MAX_CACHE_BREAKPOINTS) {
+    throw new ProviderEncodingError(
+      provider,
+      "cache_control",
+      `request would carry ${lifetimes.length} cache breakpoints; Anthropic accepts at most ${MAX_CACHE_BREAKPOINTS}`,
+    );
+  }
+  const firstShort = lifetimes.indexOf("short");
+  if (firstShort >= 0 && lifetimes.lastIndexOf("long") > firstShort) {
+    throw new ProviderEncodingError(
+      provider,
+      "cache_control",
+      "a one-hour cache breakpoint would follow a five-minute one; longer lifetimes must come first (tools, system, messages)",
+    );
+  }
 }
 
 /**
@@ -1417,6 +1447,10 @@ export function toAnthropicInput(
 export function toAnthropicInput(
   messages: CanonicalMessage[],
   options: AnthropicEncodeOptions,
+): AnthropicCachedInput;
+export function toAnthropicInput(
+  messages: CanonicalMessage[],
+  options?: AnthropicEncodeOptions,
 ): AnthropicCachedInput;
 export function toAnthropicInput(
   messages: CanonicalMessage[],
@@ -1610,17 +1644,11 @@ export function toAnthropicInput(
   if (hints.tail !== undefined) {
     placeAnthropicTail(encoded, cacheControl(hints.tail));
   }
-  const breakpoints =
-    anthropicBreakpoints(encoded) +
-    (systemBreakpoint ? 1 : 0) +
-    (hints.tools === undefined ? 0 : 1);
-  if (breakpoints > MAX_CACHE_BREAKPOINTS) {
-    throw new ProviderEncodingError(
-      "anthropic",
-      "cache_control",
-      `request would carry ${breakpoints} cache breakpoints; Anthropic accepts at most ${MAX_CACHE_BREAKPOINTS}`,
-    );
-  }
+  assertBreakpointPlan("anthropic", [
+    ...(hints.tools === undefined ? [] : [hints.tools]),
+    ...(systemBreakpoint ? [hints.system!] : []),
+    ...anthropicBreakpoints(encoded),
+  ]);
   return {
     ...(systemParts.length === 0
       ? {}

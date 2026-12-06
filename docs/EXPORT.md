@@ -64,25 +64,27 @@ carry the RFC's `context_management` object.
 
 ### Root and agent
 
-| ATIF field                    | Source                                                                                                                                                                           |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version`              | `"ATIF-v1.8"`                                                                                                                                                                    |
-| `session_id`                  | `session.id`                                                                                                                                                                     |
-| `trajectory_id`               | `session.id` (unique per kernel session, so it can be embedded as a sub-agent)                                                                                                   |
-| `agent.name`, `agent.version` | `agent` input, else the first recorded `environment.harness`                                                                                                                     |
-| `agent.model_name`            | `config.provider.model` (the requested model)                                                                                                                                    |
-| `agent.tool_definitions`      | `config.tools` in OpenAI function-calling form (`toOpenAIChatTools()`); `[]` for no tools                                                                                        |
-| `agent.extra.harness_kernel`  | `config_id`, `config_version`, `provider`, and when set `endpoint`, `max_output_tokens`, `temperature`                                                                           |
-| `steps`                       | See the next sections                                                                                                                                                            |
-| `notes`                       | `notes` input                                                                                                                                                                    |
-| `final_metrics`               | See [Metrics](#metrics)                                                                                                                                                          |
-| `extra.harness_kernel`        | `session` (ID, config ID, creation time, parent and fork event, purpose), `journal` (event count and head event ID), `run_outcomes`, `omitted_events`, `unlinked_child_sessions` |
-| `subagent_trajectories`       | Embedded child trajectories from `children`                                                                                                                                      |
-| `continued_trajectory_ref`    | Never written; one session is one trajectory                                                                                                                                     |
+| ATIF field                    | Source                                                                                                                                                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version`              | `"ATIF-v1.8"`                                                                                                                                                                                              |
+| `session_id`                  | `session.id`                                                                                                                                                                                               |
+| `trajectory_id`               | `session.id` (unique per kernel session, so it can be embedded as a sub-agent)                                                                                                                             |
+| `agent.name`, `agent.version` | `agent` input, else the first recorded `environment.harness`                                                                                                                                               |
+| `agent.model_name`            | `config.provider.model` (the requested model)                                                                                                                                                              |
+| `agent.tool_definitions`      | `config.tools` in OpenAI function-calling form (`toOpenAIChatTools()`); `[]` for no tools                                                                                                                  |
+| `agent.extra.harness_kernel`  | `config_id`, `config_version`, `provider`, and when set `endpoint`, `max_output_tokens`, `temperature`                                                                                                     |
+| `steps`                       | See the next sections                                                                                                                                                                                      |
+| `notes`                       | `notes` input                                                                                                                                                                                              |
+| `final_metrics`               | See [Metrics](#metrics)                                                                                                                                                                                    |
+| `extra.harness_kernel`        | `session` (ID, config ID, creation time, parent and fork event, purpose), `journal` (event count and head event ID), `run_outcomes`, `omitted_events`, `superseded_compactions`, `unlinked_child_sessions` |
+| `subagent_trajectories`       | Embedded child trajectories from `children`                                                                                                                                                                |
+| `continued_trajectory_ref`    | Never written; one session is one trajectory                                                                                                                                                               |
 
 ### Steps
 
-Steps follow journal order and are numbered from 1.
+Steps follow journal order and are numbered from 1. ATIF requires at least
+one step, so a session with no system prompt and no context-visible message
+throws instead of exporting `steps: []`.
 
 | Journal content                                    | ATIF step                                                                   |
 | -------------------------------------------------- | --------------------------------------------------------------------------- |
@@ -148,6 +150,15 @@ Details that needed a decision:
   trajectory cannot use `source_call_id`, which must name a call of the same
   step. It becomes a `system` step with an observation and the ID in
   `extra.harness_kernel.tool_call_id`.
+- **A child's own result for an inherited call.** When `inherited` context
+  ends in an open tool call and the child's journal holds its result, the
+  result is not attached to the copied step: consumers filter copied steps
+  out, and the result is the child's own work. It becomes the child's own
+  `system` step in the same form, marked
+  `extra.harness_kernel.answers_copied_tool_call`.
+- **Malformed content.** A content entry that is not a block, which
+  `projectContext()` tolerates, becomes the text
+  `[unencodable malformed block]`.
 - **Opaque reasoning.** Redacted or signature-only reasoning has no text.
   The step records how many such blocks there were in
   `extra.harness_kernel.opaque_reasoning_blocks`.
@@ -198,7 +209,7 @@ Per agent step, from the turn's model calls:
 | ATIF field                                  | Source                                                                         |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `metrics.prompt_tokens`                     | Whole-prompt tokens, cached included: `telemetryCacheUsage().totalInputTokens` |
-| `metrics.cached_tokens`                     | `usage.cacheReadTokens`, when reported                                         |
+| `metrics.cached_tokens`                     | `usage.cacheReadTokens`, when reported and `prompt_tokens` is present          |
 | `metrics.completion_tokens`                 | `usage.outputTokens`                                                           |
 | `metrics.cost_usd`                          | `telemetry.costUsd`, when the provider reported a cost                         |
 | `metrics.extra.cache_creation_input_tokens` | `usage.cacheWriteTokens`, when reported                                        |
@@ -213,8 +224,10 @@ subset of it. Providers disagree on what their input count contains, so the
 export derives it through the cross-provider helper described in
 [CACHING.md](CACHING.md): Anthropic's `input + cache read + cache creation`,
 OpenAI's `prompt_tokens` as it is. When a call reports cache tokens and its
-accounting is unknown, `prompt_tokens` is omitted and the raw figure is given
-as `metrics.extra.reported_input_tokens`.
+accounting is unknown, `prompt_tokens` is omitted. `cached_tokens` is then
+omitted too, since it is defined only as a part of `prompt_tokens`. The raw
+figures are given as `metrics.extra.reported_input_tokens` and
+`metrics.extra.reported_cache_read_tokens`.
 
 When a turn took several model calls (a failed attempt and its retry), the
 token, cost, and latency figures are sums, and `llm_call_count` says how many
@@ -222,13 +235,13 @@ calls they cover, as the RFC specifies for aggregated steps.
 
 `final_metrics`:
 
-| ATIF field                                                                | Rule                                                                  |
-| ------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `total_steps`                                                             | Always the number of steps                                            |
-| `total_prompt_tokens`, `total_completion_tokens`                          | Sum over steps; omitted unless every step with metrics has the figure |
-| `total_cost_usd`                                                          | Sum over steps; omitted unless every step with metrics has a cost     |
-| `total_cached_tokens`                                                     | Sum over the steps that report it; omitted when none does             |
-| `extra.total_cache_creation_input_tokens`, `extra.total_reasoning_tokens` | Sum over the steps that report it                                     |
+| ATIF field                                                                | Rule                                                                                                |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `total_steps`                                                             | Always the number of steps                                                                          |
+| `total_prompt_tokens`, `total_completion_tokens`                          | Sum over steps; omitted unless every step with metrics has the figure                               |
+| `total_cost_usd`                                                          | Sum over steps; omitted unless every step with metrics has a cost                                   |
+| `total_cached_tokens`                                                     | Sum over the steps that report it; omitted when none does, or when `total_prompt_tokens` is omitted |
+| `extra.total_cache_creation_input_tokens`, `extra.total_reasoning_tokens` | Sum over the steps that report it                                                                   |
 
 A partial sum presented as a total would be a wrong number, so totals that
 cannot cover every model call are left out. The totals cover exported steps.
@@ -266,19 +279,41 @@ summarizes through an earlier event and keeps every message after that
 event, including ones journaled before the compaction itself. The step is
 therefore placed **directly after the step of the event it summarizes
 through**, not at the compaction's own position. A consumer applying the
-RFC's rule then rebuilds the context the model had. When that placement
-moves the step ahead of later-journaled steps, its `timestamp` is omitted so
-step timestamps still read forward; the real time is always in
-`recorded_at`.
+RFC's rule then rebuilds the context of every model call made **after the
+compaction was recorded**, which is what `projectContext()` returns. When
+that placement moves the step ahead of later-journaled steps, its
+`timestamp` is omitted so step timestamps still read forward; the real time
+is always in `recorded_at`.
 
 Earlier steps stay in the trajectory, as the RFC requires. A compaction that
 `projectContext()` ignores (a missing or unsafe boundary) never changed the
 context, so it gets no step and is counted under `omitted_events`.
 
-One mismatch remains: with `scope: "local"` in a child session, the kernel
-keeps the inherited parent context in front of the summary, while ATIF's
-`"replace"` rule discards every earlier step, copied ones included. The
-`scope` is exported so a consumer can tell.
+`projectContext()` applies the compaction journaled last. If that one
+summarizes through an **earlier** event than a previous compaction did, its
+step would sit before the previous one's, and a consumer reading `"replace"`
+boundaries in step order would end on the wrong summary. A compaction
+overridden this way therefore gets no step. It is listed under
+`extra.harness_kernel.superseded_compactions` with its `event_id`,
+`recorded_at`, `summarizes_through_event_id`, `scope`, `summary`, and
+`superseded_by_event_id`. Compactions whose boundaries move forward, the
+usual case, each keep their own step.
+
+Three mismatches remain, because one static list of steps cannot show a
+context that changed over time:
+
+- An agent step that sits between the boundary step and the compaction's
+  `recorded_at` ran **before** the compaction existed. The model saw the
+  context as it stood before this compaction, not the summary the `"replace"`
+  rule yields. A
+  step without a `timestamp` whose `recorded_at` is later than the steps
+  after it marks this case.
+- While an overridden compaction was the latest, model calls saw its summary.
+  The export describes the final projection only.
+- With `scope: "local"` in a child session, the kernel keeps the inherited
+  parent context in front of the summary, while ATIF's `"replace"` rule
+  discards every earlier step, copied ones included. The `scope` is exported
+  so a consumer can tell.
 
 ### Sub-agents
 
@@ -329,9 +364,11 @@ Where the reference appears:
   content-less result if the call has no result yet.
 
 When no reference is supplied for a child, no ref is written, because one
-that cannot be resolved is invalid ATIF. The child's ID stays in the step's
-`extra.harness_kernel.child_session_id`. A reference that matches nothing in
-the journal is listed under `extra.harness_kernel.unlinked_child_sessions`.
+that cannot be resolved is invalid ATIF. The step is still written, for a
+running child as well as a completed one, and the child's ID stays in its
+`extra.harness_kernel.child_session_id`; a running child's step then has no
+observation. A reference that matches nothing in the journal is listed under
+`extra.harness_kernel.unlinked_child_sessions`.
 
 ### Inherited context
 
@@ -383,6 +420,7 @@ row says otherwise.
 | Action receipts (`action.started`, `action.completed`)                                           | Lost, except `status` and `invocation_id` on the observation result                 |
 | Authority grants, idempotency keys, expected and observed postconditions, external operation IDs | Lost                                                                                |
 | Evidence references on receipts, child results, and compactions                                  | Lost                                                                                |
+| Compactions overridden by a later one with an earlier boundary                                   | No step; listed with their summary under `superseded_compactions`                   |
 | Superseded `pending` or `unknown` tool results, and answered authorization placeholders          | Lost; the latest result per call is kept                                            |
 | Authorization decisions and requests, budget stops                                               | Lost; counted in `omitted_events`. A denial survives as its tool result             |
 | Config-change markers and context fingerprints on `model.call.started`                           | Lost                                                                                |

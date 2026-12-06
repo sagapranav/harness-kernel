@@ -4,6 +4,7 @@ import {
   ATIF_SCHEMA_VERSION,
   compactionEvent,
   defaultRuntime,
+  projectContext,
   environmentEvent,
   feedbackEvent,
   MemoryJournalStore,
@@ -974,11 +975,16 @@ test("ATIF export omits what cannot be derived instead of inventing it", async (
   ]);
   assert.deepEqual(kernel(user).artifacts, [screenshot, sound, vector]);
 
-  // Unknown accounting: no prompt_tokens, and the raw figure says why.
+  // Unknown accounting: no prompt_tokens, and so no cached_tokens either,
+  // which ATIF defines as a subset of it. The raw figures say why.
   assert.deepEqual(agentStep?.metrics, {
     completion_tokens: 9,
-    cached_tokens: 500,
-    extra: { reported_input_tokens: 70, latency_ms: 5, stop_reason: "end" },
+    extra: {
+      reported_input_tokens: 70,
+      reported_cache_read_tokens: 500,
+      latency_ms: 5,
+      stop_reason: "end",
+    },
   });
   assert.equal(agentStep?.model_name, "m");
   assert.equal("reasoning_content" in (agentStep ?? {}), false);
@@ -986,7 +992,6 @@ test("ATIF export omits what cannot be derived instead of inventing it", async (
   assert.equal("observation" in (agentStep ?? {}), false);
   assert.deepEqual(trajectory.final_metrics, {
     total_completion_tokens: 9,
-    total_cached_tokens: 500,
     total_steps: 3,
   });
 
@@ -1051,4 +1056,250 @@ test("ATIF export marks inherited context as copied", async () => {
     harness_kernel: { message_id: inherited[0]?.id },
   });
   assert.equal(trajectory.steps[0]?.timestamp, inherited[0]?.createdAt);
+});
+
+test("ATIF export emits one replace boundary when a later compaction reaches further back", async () => {
+  const { journal, sessions, say } = fixture();
+  const session = await sessions.create(childConfig);
+  const id = session.id;
+  const text = (role: CanonicalMessage["role"], value: string) =>
+    journal.append(
+      id,
+      messageEvent(say(role, [{ type: "text", text: value }])),
+    );
+  const compact = (through: JournalEvent, summary: string) =>
+    journal.append(
+      id,
+      compactionEvent({
+        summarizesThroughEventId: through.id,
+        summary: say("user", [{ type: "text", text: summary }]),
+        evidenceRefs: [],
+        scope: "local",
+        projectorVersion: 1,
+      }),
+    );
+  const exported = async () => {
+    const events = await journal.read(id);
+    const trajectory = toAtifTrajectory({
+      session,
+      events,
+      config: childConfig,
+      agent: { name: "h", version: "1" },
+    });
+    // The RFC rule: the last "replace" step's observation, then later steps.
+    const boundary = trajectory.steps
+      .map(
+        (step) =>
+          (step.extra?.context_management as { boundary?: string } | undefined)
+            ?.boundary,
+      )
+      .lastIndexOf("replace");
+    const rebuilt = [
+      trajectory.steps[boundary]?.observation?.results[0]?.content,
+      ...trajectory.steps.slice(boundary + 1).map((step) => step.message),
+    ];
+    const projected = projectContext(id, events).messages.map(
+      (message) => (message.content[0] as { text: string }).text,
+    );
+    return { trajectory, rebuilt, projected };
+  };
+
+  const first = await text("user", "one");
+  await text("assistant", "two");
+  const third = await text("user", "three");
+  const earlier = await compact(third, "summary through three");
+  const fourth = await text("assistant", "four");
+  // Journaled later, but it summarizes through an EARLIER event.
+  const later = await compact(first, "summary through one");
+
+  let { trajectory, rebuilt, projected } = await exported();
+  assert.deepEqual(projected, ["summary through one", "two", "three", "four"]);
+  assert.deepEqual(rebuilt, projected);
+  assert.deepEqual(
+    trajectory.steps.map((step) => [
+      step.source,
+      step.message,
+      kernel(step).event_id,
+    ]),
+    [
+      ["user", "one", first.id],
+      ["system", "", later.id],
+      ["agent", "two", kernel(trajectory.steps[2]).event_id],
+      ["user", "three", third.id],
+      ["agent", "four", fourth.id],
+    ],
+  );
+  // The overridden compaction has no step; it is recorded, not dropped.
+  assert.deepEqual(
+    (trajectory.extra as { harness_kernel: Record<string, unknown> })
+      .harness_kernel.superseded_compactions,
+    [
+      {
+        event_id: earlier.id,
+        recorded_at: earlier.timestamp,
+        summarizes_through_event_id: third.id,
+        scope: "local",
+        superseded_by_event_id: later.id,
+        summary: "summary through three",
+      },
+    ],
+  );
+  assert.deepEqual(
+    (trajectory.extra as { harness_kernel: Record<string, unknown> })
+      .harness_kernel.omitted_events,
+    { "session.started": 1 },
+  );
+
+  // A compaction that reaches further forward is an ordinary second boundary.
+  await compact(fourth, "summary through four");
+  ({ trajectory, rebuilt, projected } = await exported());
+  assert.deepEqual(projected, ["summary through four"]);
+  assert.deepEqual(rebuilt, projected);
+  assert.equal(
+    trajectory.steps.filter(
+      (step) => step.extra?.context_management !== undefined,
+    ).length,
+    2,
+  );
+});
+
+test("ATIF export refuses to write a trajectory with no steps", async () => {
+  const { journal, sessions } = fixture();
+  const session = await sessions.create(childConfig);
+  const journalEvents = await journal.read(session.id);
+  assert.equal(journalEvents.length, 1);
+  assert.throws(
+    () =>
+      toAtifTrajectory({
+        session,
+        events: [],
+        config: childConfig,
+        agent: { name: "h", version: "1" },
+      }),
+    /ATIF requires at least one step/,
+  );
+  // Events alone are not steps: this journal holds only session.started.
+  assert.throws(
+    () =>
+      toAtifTrajectory({
+        session,
+        events: journalEvents,
+        config: childConfig,
+        agent: { name: "h", version: "1" },
+      }),
+    /ATIF requires at least one step: session .* has no system prompt/,
+  );
+});
+
+test("a child's own result for an inherited tool call is the child's own step", async () => {
+  const { journal, sessions, say } = fixture();
+  const parent = await sessions.create(config);
+  const child = await sessions.fork(parent.id, childConfig);
+  // The parent context at the fork: one answered call and one still open,
+  // as when a child is spawned from inside a tool.
+  const inherited = [
+    say("user", [{ type: "text", text: "Parent task." }]),
+    say("assistant", [
+      { type: "tool_call", id: "call_done", name: "read", input: {} },
+      { type: "tool_call", id: "call_open", name: "spawn", input: {} },
+    ]),
+    say("tool", [
+      {
+        type: "tool_result",
+        toolCallId: "call_done",
+        isError: false,
+        content: [{ type: "text", text: "inherited result" }],
+      },
+    ]),
+  ];
+  const own = await journal.append(
+    child.id,
+    messageEvent(
+      say("tool", [
+        {
+          type: "tool_result",
+          toolCallId: "call_open",
+          isError: false,
+          content: [{ type: "text", text: "the child's own result" }],
+        },
+      ]),
+    ),
+  );
+  const trajectory = toAtifTrajectory({
+    session: child,
+    events: await journal.read(child.id),
+    config: childConfig,
+    agent: { name: "h", version: "1" },
+    inherited,
+  });
+  const [, copiedAgent, ownStep] = trajectory.steps;
+  assert.deepEqual(
+    trajectory.steps.map((step) => [step.source, step.is_copied_context]),
+    [
+      ["user", true],
+      ["agent", true],
+      ["system", undefined],
+    ],
+  );
+  // The copied step holds only what was inherited.
+  assert.deepEqual(
+    copiedAgent?.observation?.results.map((result) => [
+      result.source_call_id,
+      result.content,
+    ]),
+    [["call_done", "inherited result"]],
+  );
+  // The child's own work survives a consumer that filters copied steps.
+  assert.deepEqual(ownStep?.observation, {
+    results: [
+      {
+        content: "the child's own result",
+        extra: {
+          harness_kernel: {
+            event_id: own.id,
+            is_error: false,
+            tool_call_id: "call_open",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(kernel(ownStep).answers_copied_tool_call, true);
+  assert.equal(ownStep?.timestamp, own.timestamp);
+});
+
+test("ATIF export tolerates malformed content and keeps an unreferenced running child", async () => {
+  const { journal, sessions, say } = fixture();
+  const parent = await sessions.create(childConfig);
+  const running = await sessions.fork(parent.id, childConfig, {
+    purpose: "look around",
+  });
+  // projectContext() accepts a non-block content entry; so must the export.
+  await journal.append(
+    parent.id,
+    messageEvent({
+      ...say("user", []),
+      content: [null, { type: "text", text: "hello" }] as never,
+    }),
+  );
+  const events = await journal.read(parent.id);
+  assert.doesNotThrow(() => projectContext(parent.id, events));
+  const trajectory = toAtifTrajectory({
+    session: parent,
+    events,
+    config: childConfig,
+    agent: { name: "h", version: "1" },
+  });
+  const [started, user] = trajectory.steps;
+  // No reference was supplied, so none is written, but the ID is kept.
+  assert.equal(started?.source, "system");
+  assert.equal(started?.observation, undefined);
+  assert.deepEqual(kernel(started), {
+    event_id: events[1]?.id,
+    event_type: "child.started",
+    child_session_id: running.id,
+    fork_event_id: running.forkEventId,
+    purpose: "look around",
+  });
+  assert.equal(user?.message, "[unencodable malformed block]\nhello");
 });
