@@ -547,8 +547,9 @@ The page is a disposable projection — the raw events remain authoritative. See
     never read as permission.
 16. **Unknown is not zero, and "not evaluated" is not "failed".** A cost
     budget fails the run rather than count an unpriced model call as free,
-    and the telemetry summary counts the calls that reported no cost so its
-    total is not mistaken for a complete one.
+    and the telemetry summary counts the same calls as unpriced, by the
+    budget's own definition, so its total is not mistaken for a complete
+    one.
     Cache figures leave out a call whose accounting is unknown instead of
     guessing. An evaluator that could not reach a verdict records exactly
     that, so one crashed judge cannot drag down an aggregate.
@@ -688,6 +689,16 @@ runtime, implement the small persistence and execution ports. Run
 `checkHarnessStorage()` and `checkOrchestration()` against isolated adapter
 namespaces. Runtime-created IDs, timestamps, and SHA-256 hashing are also
 injectable through `RuntimeServices`.
+
+A catalog can list its sessions, so a viewer or an operator tool does not
+have to know how an adapter lays out its files. `listSessions()` is an
+optional method of the `SessionCatalog` port, implemented by the memory and
+filesystem catalogs, and pages oldest first:
+
+```ts
+const page = await storage.sessions.listSessions?.({ limit: 50 });
+// { sessions: SessionDescriptor[], nextCursor: string | null }
+```
 
 `JsonlJournalStore` remains single-instance. It heals a torn tail line left by
 a crash and caches its tail so appends stay O(1), but multiple writers require

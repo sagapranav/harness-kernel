@@ -65,8 +65,10 @@ did in 0.3.0 and every encoder's output is the same.
     (`model.call.interrupted`, phase `invoke`) and a `model.call.completed`
     event with no telemetry, as the budget does.
   - `costUsd` includes the cost of a rejected response journaled with
-    `responseTelemetry`, as the budget does. Every other journal gives the
-    same `costUsd` as before.
+    `responseTelemetry`, as the budget does, and a `costUsd` that is not a
+    non-negative finite number is left out and counted as unpriced. The
+    loop never journals such a value, so every journal the loop wrote
+    without a rejected response gives the same `costUsd` as before.
   - `lastModelCallThrown` is new fold bookkeeping, not a metric.
   - With no pricing hook, `unpricedModelCalls` equals
     `measureBudgetUsage(events).unpriced.length` and `costUsd` equals
