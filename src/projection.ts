@@ -22,7 +22,6 @@ export const EVENT_TYPES = {
   authorizationDecided: "authorization.decided",
   authorizationRequested: "authorization.requested",
   budgetExceeded: "budget.exceeded",
-  configChanged: "config.changed",
   childStarted: "child.started",
   childCompleted: "child.completed",
   mailboxMessageReceived: "mailbox.message.received",
@@ -249,30 +248,61 @@ export function projectContext(
  * A reconciled action appends a second tool-result message for the same call.
  * Providers reject duplicate tool results, so the projected context keeps only
  * the latest result per call; the raw journal retains every receipt.
+ *
+ * A call the authorization gate held is different in one way: its first
+ * result is a placeholder, and the session is a legal write target while it
+ * waits, so a user message or child result can land before the answer does.
+ * Providers also reject a result that is not adjacent to its call, so the
+ * answer is emitted where the placeholder stood rather than where it was
+ * appended. Results that supersede a real receipt keep their append position.
  */
 function supersedeToolResults(
   messages: CanonicalMessage[],
 ): CanonicalMessage[] {
   const lastResultIndex = new Map<string, number>();
+  const placeholderIndex = new Map<string, number>();
+  const seen = new Set<string>();
   messages.forEach((message, index) => {
     if (message.role !== "tool" || !Array.isArray(message.content)) return;
+    const placeholder =
+      message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
     for (const block of message.content) {
-      if (block.type === "tool_result")
-        lastResultIndex.set(block.toolCallId, index);
+      if (block.type !== "tool_result") continue;
+      if (!seen.has(block.toolCallId)) {
+        seen.add(block.toolCallId);
+        if (placeholder) placeholderIndex.set(block.toolCallId, index);
+      }
+      lastResultIndex.set(block.toolCallId, index);
     }
   });
   return messages.flatMap((message, index) => {
     if (message.role !== "tool" || !Array.isArray(message.content)) {
       return [message];
     }
-    const content = message.content.filter(
-      (block) =>
-        block.type !== "tool_result" ||
-        lastResultIndex.get(block.toolCallId) === index,
-    );
+    const relocated: CanonicalMessage[] = [];
+    const content = message.content.filter((block) => {
+      if (block.type !== "tool_result") return true;
+      const last = lastResultIndex.get(block.toolCallId);
+      const anchor = placeholderIndex.get(block.toolCallId);
+      if (last === index) return anchor === undefined || anchor === index;
+      if (anchor === index && last !== undefined) {
+        const answer = messages[last]!;
+        relocated.push({
+          ...answer,
+          content: answer.content.filter(
+            (candidate) =>
+              candidate.type === "tool_result" &&
+              candidate.toolCallId === block.toolCallId,
+          ),
+        });
+      }
+      return false;
+    });
     if (content.length === message.content.length) return [message];
-    if (content.length === 0) return [];
-    return [{ ...message, content }];
+    return [
+      ...(content.length === 0 ? [] : [{ ...message, content }]),
+      ...relocated,
+    ];
   });
 }
 

@@ -117,8 +117,10 @@ export function isContextFingerprint(
 
 /**
  * Compares the fingerprint of the previous model call with the next one.
- * `nextMessages` must be the list `next` was computed from; its prefix is
- * re-hashed to decide whether the previous history survives intact.
+ * `nextMessages` must be the list `next` was computed from. The whole list
+ * is re-hashed: its prefix decides whether the previous history survives
+ * intact, and its end must reproduce `next.messages.hash`, so a mismatched
+ * list is rejected instead of being reported as a clean extension.
  *
  * `layer` reports the first difference in cache order (tools, system, then
  * history) and `history` is always reported, so a tool change that also
@@ -132,25 +134,24 @@ export async function compareFingerprints(
   nextMessages: CanonicalMessage[],
   runtime: RuntimeServices = defaultRuntime,
 ): Promise<FingerprintComparison> {
-  if (nextMessages.length !== next.messages.count) {
-    throw new TypeError(
-      "nextMessages must be the message list the next fingerprint was computed from",
-    );
+  const mismatch = new TypeError(
+    "nextMessages must be the message list the next fingerprint was computed from",
+  );
+  if (nextMessages.length !== next.messages.count) throw mismatch;
+  // One pass over the chain, noting the link where the previous list ended.
+  let hash = await digest(runtime, CHAIN_SEED);
+  let prefix = previous.messages.count === 0 ? hash : null;
+  for (const [index, message] of nextMessages.entries()) {
+    hash = await digest(runtime, hash + canonicalMessage(message));
+    if (index + 1 === previous.messages.count) prefix = hash;
   }
-  let history: FingerprintComparison["history"];
-  if (next.messages.count < previous.messages.count) {
-    history = "rewritten";
-  } else if (next.messages.count === previous.messages.count) {
-    history =
-      next.messages.hash === previous.messages.hash ? "unchanged" : "rewritten";
-  } else {
-    const prefix = await messageChainHash(
-      nextMessages,
-      runtime,
-      previous.messages.count,
-    );
-    history = prefix === previous.messages.hash ? "extended" : "rewritten";
-  }
+  if (hash !== next.messages.hash) throw mismatch;
+  const history: FingerprintComparison["history"] =
+    prefix !== previous.messages.hash
+      ? "rewritten"
+      : next.messages.count === previous.messages.count
+        ? "unchanged"
+        : "extended";
   const layer: FingerprintLayer =
     next.tools !== previous.tools
       ? "tools"
