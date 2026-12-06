@@ -9,6 +9,7 @@ import {
   MemoryArtifactStore,
   nowIso,
   ProviderEncodingError,
+  REASONING_DETAIL_DELTA_FIELDS,
   sseJsonEvents,
   toAnthropicInput,
   toOpenAIChatInput,
@@ -1044,5 +1045,260 @@ test("streaming accumulates reasoning_details with a trailing signature", () => 
   assert.equal(
     block?.type === "reasoning" ? block.details?.[0]?.signature : null,
     "SIG_FINAL",
+  );
+});
+
+/**
+ * Fixture: one OpenRouter generation from an OpenAI reasoning model, as its
+ * stream chunks and as the non-streaming response for the same output. The
+ * reasoning summary arrives in pieces under `summary`; the encrypted item
+ * arrives whole. `annotations` stands for a field the kernel has no name for.
+ */
+const SUMMARY_DETAILS = [
+  {
+    type: "reasoning.summary",
+    summary: "**Checking the logs**\n\nThe error starts at 09:14.",
+    id: "rs_0a1b",
+    format: "openai-responses-v1",
+    index: 0,
+    annotations: { effort: "medium", parts: 1 },
+  },
+  {
+    type: "reasoning.encrypted",
+    data: "gAAAAABencryptedpayload==",
+    id: "rs_0a1b",
+    format: "openai-responses-v1",
+    index: 1,
+  },
+];
+const SUMMARY_NON_STREAMING = {
+  id: "gen-summary-1",
+  provider: "OpenAI",
+  model: "openai/gpt-5-mini",
+  object: "chat.completion",
+  created: 1780000000,
+  choices: [
+    {
+      index: 0,
+      finish_reason: "stop",
+      native_finish_reason: "completed",
+      logprobs: null,
+      message: {
+        role: "assistant",
+        content: "The deploy at 09:14 broke it.",
+        refusal: null,
+        reasoning: "**Checking the logs**\n\nThe error starts at 09:14.",
+        reasoning_details: SUMMARY_DETAILS,
+      },
+    },
+  ],
+  usage: { prompt_tokens: 40, completion_tokens: 30, total_tokens: 70 },
+};
+function summaryChunk(delta: Record<string, unknown>, finish?: string) {
+  return {
+    id: "gen-summary-1",
+    provider: "OpenAI",
+    model: "openai/gpt-5-mini",
+    object: "chat.completion.chunk",
+    created: 1780000000,
+    choices: [{ index: 0, delta, finish_reason: finish ?? null }],
+  };
+}
+const SUMMARY_STREAM = [
+  summaryChunk({
+    role: "assistant",
+    content: "",
+    reasoning: "**Checking the logs**",
+    reasoning_details: [
+      {
+        type: "reasoning.summary",
+        summary: "**Checking the logs**",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 0,
+      },
+    ],
+  }),
+  summaryChunk({
+    reasoning: "\n\nThe error starts ",
+    reasoning_details: [
+      {
+        type: "reasoning.summary",
+        summary: "\n\nThe error starts ",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 0,
+      },
+    ],
+  }),
+  summaryChunk({
+    reasoning: "at 09:14.",
+    reasoning_details: [
+      {
+        type: "reasoning.summary",
+        summary: "at 09:14.",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 0,
+        annotations: { effort: "medium", parts: 1 },
+      },
+    ],
+  }),
+  summaryChunk({
+    reasoning_details: [
+      {
+        type: "reasoning.encrypted",
+        data: "gAAAAABencryptedpayload==",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 1,
+      },
+    ],
+  }),
+  summaryChunk({ content: "The deploy at 09:14 " }),
+  summaryChunk({ content: "broke it." }),
+  {
+    ...summaryChunk({}, "stop"),
+    usage: { prompt_tokens: 40, completion_tokens: 30, total_tokens: 70 },
+  },
+];
+
+test("a streamed reasoning summary accumulates to the non-streaming response", () => {
+  const accumulator = createChatCompletionStreamAccumulator();
+  const deltas: string[] = [];
+  for (const chunk of SUMMARY_STREAM) {
+    for (const event of accumulator.push(structuredClone(chunk))) {
+      if (event.type === "reasoning_delta") deltas.push(event.text);
+    }
+  }
+  const accumulated = accumulator.response() as typeof SUMMARY_NON_STREAMING;
+  const message = accumulated.choices[0]!.message;
+  // Every field of every detail survives, `summary` joined from its pieces
+  // and the unnamed `annotations` object carried through untouched.
+  assert.deepEqual(message.reasoning_details, SUMMARY_DETAILS);
+  assert.equal(
+    message.reasoning,
+    SUMMARY_NON_STREAMING.choices[0]!.message.reasoning,
+  );
+  assert.equal(
+    message.content,
+    SUMMARY_NON_STREAMING.choices[0]!.message.content,
+  );
+  assert.equal(accumulated.provider, "OpenAI");
+  assert.deepEqual(deltas, [
+    "**Checking the logs**",
+    "\n\nThe error starts ",
+    "at 09:14.",
+  ]);
+
+  // Normalizing either shape gives the same canonical message and usage.
+  let counter = 0;
+  const runtime = {
+    createId: (prefix?: string) => `${prefix ?? "id"}_${(counter += 1)}`,
+    nowIso: () => "2026-01-01T00:00:00.000Z",
+    sha256: async () => "",
+  };
+  const options = { model: "openai/gpt-5-mini", runtime };
+  const fromStream = fromOpenAIChatCompletion(accumulated, options);
+  const direct = fromOpenAIChatCompletion(SUMMARY_NON_STREAMING, options);
+  assert.deepEqual(fromStream.message, direct.message);
+  assert.deepEqual(fromStream.telemetry, direct.telemetry);
+  const reasoning = fromStream.message.content.find(
+    (block) => block.type === "reasoning",
+  );
+  assert.deepEqual(
+    reasoning?.type === "reasoning" ? reasoning.details : null,
+    SUMMARY_DETAILS,
+  );
+  // And the details go back out unchanged on the next request.
+  const [assistant] = toOpenAIChatInput([fromStream.message]);
+  assert.deepEqual(assistant!.reasoning_details, SUMMARY_DETAILS);
+});
+
+test("reasoning detail fragments merge by index and type and never lose a field", () => {
+  const push = (
+    accumulator: ReturnType<typeof createChatCompletionStreamAccumulator>,
+    details: Array<Record<string, unknown>>,
+  ): void => {
+    accumulator.push({
+      id: "g",
+      choices: [{ index: 0, delta: { reasoning_details: details } }],
+    });
+  };
+  const details = (
+    accumulator: ReturnType<typeof createChatCompletionStreamAccumulator>,
+  ): Array<Record<string, unknown>> =>
+    (
+      accumulator.response() as {
+        choices: Array<{
+          message: { reasoning_details: Array<Record<string, unknown>> };
+        }>;
+      }
+    ).choices[0]!.message.reasoning_details;
+
+  // Two details that share an index stay two details: a fragment of another
+  // type does not overwrite the first one's type or fields.
+  const shared = createChatCompletionStreamAccumulator();
+  push(shared, [{ type: "reasoning.summary", summary: "Plan", index: 0 }]);
+  push(shared, [{ type: "reasoning.encrypted", data: "ENC", index: 0 }]);
+  push(shared, [{ type: "reasoning.summary", summary: " B", index: 0 }]);
+  push(shared, [{ type: "reasoning.text", text: "later", index: 1 }]);
+  // A fragment with no type continues the latest detail at its index.
+  push(shared, [{ id: "rs_9", index: 0 }]);
+  assert.deepEqual(details(shared), [
+    { type: "reasoning.summary", summary: "Plan B", index: 0, id: "rs_9" },
+    { type: "reasoning.encrypted", data: "ENC", index: 0 },
+    { type: "reasoning.text", text: "later", index: 1 },
+  ]);
+
+  // A null placeholder is kept until the value arrives and never erases it;
+  // a field that is not a delta field takes the latest whole value.
+  const fields = createChatCompletionStreamAccumulator();
+  push(fields, [
+    {
+      type: "reasoning.text",
+      text: "a",
+      signature: null,
+      id: null,
+      note: "first",
+      index: 0,
+    },
+  ]);
+  push(fields, [
+    { type: "reasoning.text", text: "b", signature: "SIG", note: "second" },
+  ]);
+  push(fields, [{ type: "reasoning.text", signature: null, extra: [1, 2] }]);
+  assert.deepEqual(details(fields), [
+    {
+      type: "reasoning.text",
+      text: "ab",
+      signature: "SIG",
+      id: null,
+      note: "second",
+      extra: [1, 2],
+      index: 0,
+    },
+  ]);
+
+  // A provider that streams another field in pieces is handled by naming it.
+  const custom = createChatCompletionStreamAccumulator({
+    reasoningDetailDeltaFields: ["text", "summary", "data"],
+  });
+  push(custom, [{ type: "reasoning.encrypted", data: "EN", index: 0 }]);
+  push(custom, [{ type: "reasoning.encrypted", data: "C==", index: 0 }]);
+  assert.deepEqual(details(custom), [
+    { type: "reasoning.encrypted", data: "ENC==", index: 0 },
+  ]);
+  const whole = createChatCompletionStreamAccumulator();
+  push(whole, [{ type: "reasoning.encrypted", data: "EN", index: 0 }]);
+  push(whole, [{ type: "reasoning.encrypted", data: "C==", index: 0 }]);
+  assert.equal(details(whole)[0]!.data, "C==");
+  assert.deepEqual(REASONING_DETAIL_DELTA_FIELDS, ["text", "summary"]);
+  assert.throws(
+    () =>
+      createChatCompletionStreamAccumulator({
+        reasoningDetailDeltaFields: "text" as unknown as string[],
+      }),
+    /must be an array of strings/,
   );
 });

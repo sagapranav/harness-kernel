@@ -92,7 +92,8 @@ the guide that specifies the behavior.
 - `AnthropicCachedInput`, `AnthropicSystemBlock` — `toAnthropicInput()` result when cache hints were passed: `system` may be a one-element block array carrying `cache_control`.
 - `inlineArtifactBytes(messages, artifacts)` — resolve image/file `ArtifactRef`s to inline base64 (including images nested in tool results) so the encoders can emit a provider image payload; call it in a `ModelInvoker` before encoding.
 - `sseJsonEvents(byteStream)` — parse an SSE byte stream into JSON chunks (skips heartbeats, ends on `[DONE]`).
-- `createChatCompletionStreamAccumulator()` / `ChatCompletionStreamAccumulator` — fold OpenAI-style stream chunks into the complete response shape while emitting `ModelStreamEvent`s.
+- `createChatCompletionStreamAccumulator(options?)` / `ChatCompletionStreamAccumulator` — fold OpenAI-style stream chunks into the complete response shape while emitting `ModelStreamEvent`s; `reasoning_details` fragments keep every field.
+- `ChatCompletionStreamAccumulatorOptions`, `REASONING_DETAIL_DELTA_FIELDS` — `reasoningDetailDeltaFields` names the `reasoning_details` string fields that arrive as deltas and are concatenated; the default is `["text", "summary"]`.
 - `ProviderEncodeOptions` — `unencodable: "throw" | "describe"` (explicit placeholder downgrade); `imageDetail: "auto" | "low" | "high"` sets OpenAI image fidelity (`"low"` ≈ 3× fewer image tokens; ignored by Anthropic).
 - `ProviderEncodingError` — thrown instead of silently dropping content.
 - `NormalizeProviderOptions`, `AnthropicInput` — option and result shapes.

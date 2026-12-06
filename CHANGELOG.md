@@ -22,6 +22,19 @@ did in 0.3.0 and every encoder's output is the same.
   that has one and otherwise reports a check with the new
   `ConformanceCheck.skipped` and `note` fields instead of passing silently.
 
+### Fixed
+
+- `createChatCompletionStreamAccumulator()` kept only the `type`, `format`,
+  `signature`, `data`, `id`, and `text` of a streamed `reasoning_details`
+  entry and dropped every other field, so a streamed `reasoning.summary`
+  lost its `summary` and the accumulated response differed from the
+  non-streaming one. It now keeps every field. `text` and `summary` are
+  concatenated across fragments; any other field takes the latest whole
+  value. Two details of different `type` that share an `index` stay two
+  details. The new `reasoningDetailDeltaFields` option names further fields
+  a provider streams in pieces; `REASONING_DETAIL_DELTA_FIELDS` is the
+  default.
+
 ## 0.3.0 — 2026-12-05
 
 Everything in this version is opt-in. With no new option set, the loop

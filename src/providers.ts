@@ -1957,6 +1957,27 @@ export async function* sseJsonEvents(
   if (data.length > 0 && data !== "[DONE]") yield JSON.parse(data) as unknown;
 }
 
+/**
+ * The `reasoning_details` fields a provider streams as text deltas, which the
+ * accumulator concatenates: `text` of a `reasoning.text` detail and `summary`
+ * of a `reasoning.summary` detail. Every other field is taken whole.
+ */
+export const REASONING_DETAIL_DELTA_FIELDS: readonly string[] = [
+  "text",
+  "summary",
+];
+
+export interface ChatCompletionStreamAccumulatorOptions {
+  /**
+   * String fields of a `reasoning_details` entry that arrive as deltas and
+   * are concatenated across the fragments of one detail. Defaults to
+   * `REASONING_DETAIL_DELTA_FIELDS`. Every field not named here is kept
+   * whole, the latest fragment's value replacing an earlier one, so name a
+   * field here when a provider streams it in pieces.
+   */
+  reasoningDetailDeltaFields?: readonly string[];
+}
+
 export interface ChatCompletionStreamAccumulator {
   /** Feed one parsed chunk; returns the semantic deltas it contained. */
   push(chunk: unknown): ModelStreamEvent[];
@@ -1979,7 +2000,10 @@ interface StreamChoiceState {
   finishReason: string | null;
   content: string | null;
   reasoning: string | null;
-  reasoningDetails: Map<number, UnknownRecord>;
+  /** Accumulated details per `index`, in the order each first arrived. */
+  reasoningDetails: Map<number, UnknownRecord[]>;
+  /** Per `index`, the detail the latest fragment went to. */
+  openReasoningDetail: Map<number, UnknownRecord>;
   toolCalls: Map<number, StreamToolCallState>;
   completed: boolean;
 }
@@ -1990,7 +2014,20 @@ interface StreamChoiceState {
  * emitting canonical stream events for live projections. The journal should
  * record only the accumulated response, never individual deltas.
  */
-export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAccumulator {
+export function createChatCompletionStreamAccumulator(
+  options: ChatCompletionStreamAccumulatorOptions = {},
+): ChatCompletionStreamAccumulator {
+  const deltaFields = options.reasoningDetailDeltaFields;
+  if (
+    deltaFields !== undefined &&
+    (!Array.isArray(deltaFields) ||
+      deltaFields.some((field) => typeof field !== "string"))
+  ) {
+    throw new TypeError(
+      "reasoningDetailDeltaFields must be an array of strings",
+    );
+  }
+  const concatenated = new Set(deltaFields ?? REASONING_DETAIL_DELTA_FIELDS);
   let envelope: UnknownRecord | null = null;
   let usage: unknown;
   const choices = new Map<number, StreamChoiceState>();
@@ -2003,6 +2040,7 @@ export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAcc
       content: null,
       reasoning: null,
       reasoningDetails: new Map(),
+      openReasoningDetail: new Map(),
       toolCalls: new Map(),
       completed: false,
     };
@@ -2054,27 +2092,58 @@ export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAcc
             events.push({ type: "reasoning_delta", text: reasoningDelta });
           }
         }
-        // Accumulate opaque reasoning_details verbatim, merging by index:
-        // text concatenates, signatures/data/format/id are captured as they
-        // arrive (typically in the final fragment).
+        // Accumulate opaque reasoning_details verbatim. Fragments of one
+        // detail share an index and a type: the delta fields (text, summary)
+        // concatenate, and every other field, known to the kernel or not, is
+        // kept as it arrives (signatures and encrypted data typically come in
+        // the final fragment). A fragment of another type at an index already
+        // in use is a different detail and never overwrites the first.
         let detailText = "";
         for (const detailValue of list(delta.reasoning_details)) {
           const detail = record(detailValue);
           const detailIndex = Number.isSafeInteger(detail.index)
             ? (detail.index as number)
             : 0;
-          const accumulated = state.reasoningDetails.get(detailIndex) ?? {};
-          for (const field of ["type", "format", "signature", "data", "id"]) {
-            if (detail[field] !== undefined) accumulated[field] = detail[field];
+          const sameIndex = state.reasoningDetails.get(detailIndex) ?? [];
+          // A fragment that names no type (a trailing signature, say)
+          // continues the detail the previous fragment at this index went to.
+          let accumulated: UnknownRecord | undefined;
+          if (typeof detail.type !== "string") {
+            accumulated = state.openReasoningDetail.get(detailIndex);
+          } else {
+            for (let at = sameIndex.length - 1; at >= 0; at -= 1) {
+              const candidate = sameIndex[at]!;
+              if (
+                typeof candidate.type !== "string" ||
+                candidate.type === detail.type
+              ) {
+                accumulated = candidate;
+                break;
+              }
+            }
           }
-          if (typeof detail.text === "string") {
-            accumulated.text =
-              (typeof accumulated.text === "string" ? accumulated.text : "") +
-              detail.text;
-            detailText += detail.text;
+          if (accumulated === undefined) {
+            accumulated = {};
+            sameIndex.push(accumulated);
+            state.reasoningDetails.set(detailIndex, sameIndex);
           }
+          state.openReasoningDetail.set(detailIndex, accumulated);
+          for (const [field, value] of Object.entries(detail)) {
+            if (field === "index" || value === undefined) continue;
+            const prior = accumulated[field];
+            if (value === null) {
+              // A null is a placeholder for a value still to come; it never
+              // erases one that already arrived.
+              if (prior === undefined) accumulated[field] = null;
+            } else if (typeof value === "string" && concatenated.has(field)) {
+              accumulated[field] =
+                (typeof prior === "string" ? prior : "") + value;
+            } else {
+              accumulated[field] = value;
+            }
+          }
+          if (typeof detail.text === "string") detailText += detail.text;
           accumulated.index = detailIndex;
-          state.reasoningDetails.set(detailIndex, accumulated);
         }
         if (reasoningDelta === undefined && primary && detailText.length > 0) {
           events.push({ type: "reasoning_delta", text: detailText });
@@ -2150,7 +2219,7 @@ export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAcc
               : {
                   reasoning_details: [...state.reasoningDetails.entries()]
                     .sort((left, right) => left[0] - right[0])
-                    .map(([, detail]) => detail),
+                    .flatMap(([, details]) => details),
                 }),
             ...(state.toolCalls.size === 0
               ? {}

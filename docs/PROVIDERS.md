@@ -149,9 +149,29 @@ Normalization captures `reasoning_details` verbatim into
 `ReasoningBlock.details` (a first-class field, so it survives even when
 `providerMetadata` is stripped). Each detail keeps its `type`, `format`
 (`anthropic-claude-v1`, `openai-responses-v1`, …), `text`, `signature`, `data`,
-`id`, and `index`. A detail with no visible text is marked `redacted`. The
-streaming accumulator merges `reasoning_details` deltas by index and captures
-the trailing signature.
+`id`, and `index`, and any other field the provider sent, such as the
+`summary` of a `reasoning.summary` detail. A detail with no visible text is
+marked `redacted`.
+
+The streaming accumulator rebuilds the same array from
+`delta.reasoning_details`, so the accumulated response carries what the
+non-streaming one would:
+
+- Fragments of one detail share an `index` and a `type`. A fragment with no
+  `type`, such as a trailing signature, continues the detail the previous
+  fragment at that index went to. A fragment of a different `type` at an
+  index already in use starts a second detail; it never overwrites the first.
+- Every field is kept, whether or not the kernel has a name for it.
+- `text` and `summary` arrive as deltas and are concatenated
+  (`REASONING_DETAIL_DELTA_FIELDS`). Every other field is taken whole: the
+  latest fragment's value replaces an earlier one, which is how a signature,
+  an `id`, or encrypted `data` arrives. A `null` never replaces a value that
+  already arrived.
+- The kernel cannot tell from a stream whether a field it does not know is a
+  delta. If a provider streams another string field in pieces, name it:
+  `createChatCompletionStreamAccumulator({ reasoningDetailDeltaFields:
+["text", "summary", "data"] })`. Left unnamed, such a field keeps only its
+  last piece.
 
 Encoding always echoes the opaque reasoning; it never drops or placeholders it:
 
