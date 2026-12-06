@@ -19,18 +19,24 @@ byte-for-byte the same.
     `authorization.decided`. A denied call never runs and the model sees the
     reason. An `ask` records `authorization.requested`, holds the call behind
     a placeholder result, and checkpoints the run until a later invocation's
-    hook answers. A hook that throws or returns a malformed decision fails
-    the run.
+    hook answers; the `checkpointed` outcome carries
+    `awaiting: "authorization"` and `heldCallIds`. The answer is projected
+    where the placeholder stood. A hook that throws or returns a malformed
+    decision fails the run. The hook receives a copy of the invocation.
   - `budget` stops before a model call once journaled cost, tokens, or
     started actions reach a bound, appends `budget.exceeded`, and returns a
-    `limited` outcome with a `kind`. A call that cannot be priced fails the
-    run instead of counting as free. `measureBudgetUsage()` exposes the same
-    measurement.
-  - `markConfigChanges` appends `config.changed` before the first model call
-    made under a different config.
+    `limited` outcome with a `kind`. Under a cost bound, a call that cannot
+    be priced fails the run instead of counting as free. A call lost to a
+    crash is unpriced unless `priceInterruptedCall` prices it, and a rejected
+    response is priced from its real telemetry, journaled as
+    `responseTelemetry` when a budget is configured. `measureBudgetUsage()`
+    exposes the same measurement.
+  - `markConfigChanges` adds a `configChange` field to the first
+    `model.call.started` made under a different config.
   - `fingerprintContext` adds a fingerprint of the tools, system prompt, and
     message history to `model.call.started`, with the first layer that
-    changed since the previous call.
+    changed since the previous call. A context that cannot be fingerprinted
+    is journaled with `fingerprintError` and the run proceeds.
 - **`/fingerprint`**: `fingerprintContext()`, `compareFingerprints()`,
   `messageChainHash()`, and `isContextFingerprint()`.
 - **Prompt caching** ([docs/CACHING.md](docs/CACHING.md)):
@@ -68,13 +74,23 @@ byte-for-byte the same.
 
 - `telemetryProjection` is version 2. Its existing fields keep their values
   and meaning; stored version 1 snapshots are rebuilt from the journal
-  because the new `cache` section must cover earlier calls.
+  because the new `cache` section and the new `unpricedModelCalls` count
+  must cover earlier calls. `unpricedModelCalls` is the number of completed
+  model calls with no `costUsd`; while it is above zero, `costUsd` is a lower
+  bound.
 - `LoopOutcome`'s `limited` variant has an optional `kind`. A turn limit
-  reached without a `budget` configured still has none.
+  reached without a `budget` configured still has none. Its `checkpointed`
+  variant has optional `awaiting` and `heldCallIds`, present only when calls
+  are held.
 - `ActionStateInspection` has two more fields, `awaitingAuthorization` and
   `deniedWithoutResult`. Calls listed there are not in `unstartedCalls`.
-- `EVENT_TYPES` has eight more names. None of the new events is
+- `EVENT_TYPES` has seven more names. None of the new events is
   context-visible.
+- `projectContext()` shows the answer to a held call at its placeholder's
+  position. Sessions without a gate project exactly as before.
+- `checkJournalStore()`, and so `checkHarnessStorage()`, also checks that
+  reads honor `afterSequence` and `throughSequence`. An adapter that ignores
+  them now fails conformance.
 
 ## 0.2.0 — 2026-09-12
 

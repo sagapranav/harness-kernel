@@ -45,7 +45,8 @@ Pass an `authorizeAction` hook to `runAgentLoop()`. It is consulted for every
 tool call before the call starts and returns `allow`, `deny`, or `ask`. The
 loop journals each decision, shows the model the reason for a denial, and
 holds an `ask` call behind a checkpoint until a later invocation's hook
-answers it. Your rules, your approval store, and the screen that shows a
+answers it. The checkpoint's outcome lists the held calls in `heldCallIds`.
+Keep passing the hook for the life of a gated session. Your rules, your approval store, and the screen that shows a
 request stay in the host. Write denial reasons the model can act on.
 
 Do not put a second gate inside `ActionExecutor.execute()` for the same

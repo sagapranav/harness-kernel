@@ -47,7 +47,8 @@ concerns.
 Two groups of events are not part of the conversation and are never
 context-visible. The loop's opt-in guards journal what a host hook decided or
 what the loop measured: `authorization.decided`, `authorization.requested`,
-`budget.exceeded`, and `config.changed`. The run record is appended by the
+and `budget.exceeded`, plus optional fields on `model.call.started` for a
+changed config and a context fingerprint. The run record is appended by the
 host, between runs, to say what a run started from, what it changed, and what
 was thought of it: `environment.recorded`, `workspace.changed`,
 `feedback.recorded`, and `evaluation.recorded`. Both are facts beside the
@@ -74,9 +75,10 @@ folds usage, actions, outcomes, and prompt-cache health; because providers
 disagree on whether an input-token count includes cached tokens, its cache
 figures go through one accounting helper and leave out a call whose
 accounting is unknown rather than guess
-([docs/CACHING.md](docs/CACHING.md)). `evaluationProjection` folds feedback
-and verdicts, and keeps "not evaluated" distinct from "failed"
-([docs/RECORD.md](docs/RECORD.md)).
+([docs/CACHING.md](docs/CACHING.md)). Its `costUsd` sums the costs that were
+reported, and `unpricedModelCalls` counts the calls that reported none.
+`evaluationProjection` folds feedback and verdicts, and keeps "not
+evaluated" distinct from "failed" ([docs/RECORD.md](docs/RECORD.md)).
 
 An export is a projection for another tool. `toAtifTrajectory()` writes one
 session as an ATIF trajectory. It is lossy by design, omits what the journal
@@ -119,22 +121,31 @@ event:
 
 - `budget` is checked at each turn boundary, before step 2. It measures cost,
   tokens, and started actions from the journal and, once a bound is reached,
-  appends `budget.exceeded` and returns a `limited` outcome. A call whose cost
-  is unknown fails the run instead of counting as free.
-- `markConfigChanges` appends `config.changed` directly before the first
+  appends `budget.exceeded` and returns a `limited` outcome. Under a cost
+  bound, a call whose cost is unknown fails the run instead of counting as
+  free. A call lost to a crash and a response the loop rejected are not
+  assumed free either: the provider may have billed both.
+- `markConfigChanges` adds a `configChange` field to the first
   `model.call.started` of an invocation when the config differs from the one
-  the last model call used.
+  the last model call used. The marker and the call are one append, so a
+  crash cannot leave one without the other.
 - `fingerprintContext` adds a hash of the tools, system prompt, and message
   history to `model.call.started` in step 3, and how it differs from the
-  previous call.
+  previous call. It is a diagnostic and never fails a run: a context that
+  cannot be fingerprinted is journaled with the reason and still gets its
+  model call.
 - `authorizeAction` is consulted between steps 5 and 6, once per tool call,
   in source order, and for every call of the turn before any of them runs.
   Each decision is journaled. An allowed call executes. A denied call never
   starts; its tool result is an error naming the reason. A held call
   (`ask`) never starts either: the loop records `authorization.requested`,
   gives the call a placeholder result so the transcript stays paired, and
-  ends the run `checkpointed` until a later invocation's gate answers. Step 1
-  consults the same gate for calls a crash left unstarted.
+  ends the run `checkpointed`, naming the held calls, until a later
+  invocation's gate answers. The context then shows the answer where the
+  placeholder stood, so anything appended during the hold does not separate
+  a result from its call. Step 1 consults the same gate for calls a crash
+  left unstarted. The hook receives a copy of the invocation; it decides and
+  cannot edit.
 
 A hook that throws or returns a malformed decision ends the run `failed`. It
 is never read as permission. See [docs/GUARDS.md](docs/GUARDS.md).

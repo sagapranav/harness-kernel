@@ -293,17 +293,20 @@ const outcome = await runAgentLoop({
       (t.usage.inputTokens * 3 + t.usage.outputTokens * 15) / 1_000_000,
   },
 });
-// { status: "checkpointed", turns: 1, reason: "1 action(s) await authorization" }
-// After approvals.set(callId, "approved"), call runAgentLoop() again.
+// { status: "checkpointed", turns: 1, reason: "1 action(s) await authorization",
+//   awaiting: "authorization", heldCallIds: ["call_1"] }
+// After approvals.set("call_1", "approved"), call runAgentLoop() again.
 ```
 
 A denied call never executes and the model is shown the reason. A held call
-never executes until a later invocation's gate allows it. A hook that throws
+never executes until a later invocation's gate allows it, and the checkpoint
+names the held calls so the host need not parse `reason`. A hook that throws
 fails the run; it is never read as permission. The budget stops before the
 next model call with a `limited` outcome that names the bound, and fails
-rather than count an unpriced call as free. `markConfigChanges` and
-`fingerprintContext` record a changed config and which layer of the prompt
-prefix changed. Read [docs/GUARDS.md](docs/GUARDS.md) for the events, the
+rather than count an unpriced call as free, including a call lost to a crash.
+`markConfigChanges` and `fingerprintContext` add fields to
+`model.call.started` that record a changed config and which layer of the
+prompt prefix changed. Read [docs/GUARDS.md](docs/GUARDS.md) for the events, the
 transcript while a call is held, and every crash case.
 
 ## Prompt caching
@@ -539,7 +542,9 @@ The page is a disposable projection — the raw events remain authoritative. See
     that throws or answers nonsense fails the run. A broken policy check is
     never read as permission.
 16. **Unknown is not zero, and "not evaluated" is not "failed".** A cost
-    budget fails the run rather than count an unpriced model call as free.
+    budget fails the run rather than count an unpriced model call as free,
+    and the telemetry summary counts the calls that reported no cost so its
+    total is not mistaken for a complete one.
     Cache figures leave out a call whose accounting is unknown instead of
     guessing. An evaluator that could not reach a verdict records exactly
     that, so one crashed judge cannot drag down an aggregate.

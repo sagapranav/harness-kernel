@@ -19,10 +19,10 @@ import {
   evaluationProjection,
   feedbackEvent,
   foldProjection,
-  inspectActionState,
   measureBudgetUsage,
   messageEvent,
   runAgentLoop,
+  telemetryProjection,
   toAtifTrajectory,
   type ActionAuthorization,
   type ActionExecutor,
@@ -213,7 +213,8 @@ const options: AgentLoopOptions = {
   budget,
 };
 
-console.log("First invocation:", await runAgentLoop(options));
+const first = await runAgentLoop(options);
+console.log("First invocation:", first);
 let events = await journal.read(session.id);
 for (const event of events) {
   if (event.type !== EVENT_TYPES.authorizationDecided) continue;
@@ -221,17 +222,17 @@ for (const event of events) {
   console.log(`  ${toolName}: ${decision}${reason ? ` (${reason})` : ""}`);
 }
 console.log("  executed so far:", executed);
-console.log(
-  "  held for approval:",
-  inspectActionState(events).awaitingAuthorization.map(
-    (held) => held.call.name,
-  ),
-);
 
-// Someone approves out of band. The host stores the answer and calls the
-// loop again with the same options; the gate is consulted again for the held
-// call, and only then does it run.
-approvals.set("call-deploy", "approved");
+// The checkpoint names the calls it is holding, so the host does not parse
+// `reason`. Someone approves out of band; the host stores each answer and
+// calls the loop again with the same options. The gate is consulted again
+// for the held call, and only then does it run.
+if (first.status !== "checkpointed" || first.awaiting !== "authorization") {
+  throw new Error("expected the first invocation to await authorization");
+}
+for (const callId of first.heldCallIds ?? []) {
+  approvals.set(callId, "approved");
+}
 console.log("Second invocation:", await runAgentLoop(options));
 console.log("  executed so far:", executed);
 
@@ -242,6 +243,15 @@ const {
   actions: actionsStarted,
 } = measureBudgetUsage(events, budget);
 console.log("Budget usage:", { costUsd, tokens, actions: actionsStarted });
+
+// The telemetry projection has no price list. Its cost is the sum of what
+// the provider reported, here nothing, and it says how many calls that
+// leaves out, so the zero is read as unknown rather than free.
+const telemetry = foldProjection(session.id, events, telemetryProjection).state;
+console.log("Telemetry cost:", {
+  costUsd: telemetry.costUsd,
+  unpricedModelCalls: telemetry.unpricedModelCalls,
+});
 
 // The run is over, so the host may append to the session again. A person
 // rates it, a check passes it, and a judge that timed out says so instead of

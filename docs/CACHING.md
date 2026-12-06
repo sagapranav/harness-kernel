@@ -352,10 +352,19 @@ through the Responses API, and the kernel does not silently ignore a hint.
   unless the host staggers them.
 - **Cost.** The kernel records token counts and the provider-reported
   `costUsd` when there is one. It holds no price table. The telemetry
-  projection's `costUsd` is the sum of the costs providers reported; a call
-  with no `costUsd` adds nothing to it, so read it as a lower bound. To price
-  the rest, give `measureBudgetUsage()` a `priceModelCall`; it lists the
-  calls it still could not price ([GUARDS.md](GUARDS.md#unknown-cost)).
+  projection's `costUsd` is the sum of the costs that were journaled; a call
+  with no `costUsd` adds nothing to it. `unpricedModelCalls` counts those
+  calls, so `costUsd` is complete when the count is zero and a lower bound
+  when it is above zero. A `costUsd` of `0` with a count above zero means
+  the cost is unknown, not that the session was free. The count covers every
+  `model.call.completed` event with no `costUsd`, including a failed attempt
+  journaled with placeholder telemetry; a call lost to a crash has no
+  completion event and is in neither figure. The loop's budget draws the
+  line differently on one point: it treats an invocation that threw as free,
+  because no response was received. To price the rest, give
+  `measureBudgetUsage()` a `priceModelCall` and a `priceInterruptedCall`; it
+  lists the calls it still could not price
+  ([GUARDS.md](GUARDS.md#unknown-cost)).
 
 ## Sources
 

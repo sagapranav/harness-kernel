@@ -21,7 +21,7 @@ the guide that specifies the behavior.
 - `EvidenceClaim` — verifiable claim with evidence references.
 - `SessionDescriptor`, `ChildResult` — session identity and child conclusions (`noneFound` supported).
 - `ContextProjection`, `ContextCompaction` — model-facing context shapes.
-- `LoopOutcome` — `completed` | `checkpointed` | `failed` | `cancelled` | `limited`; `limited` carries an optional `kind`.
+- `LoopOutcome` — `completed` | `checkpointed` | `failed` | `cancelled` | `limited`; `limited` carries an optional `kind`, and `checkpointed` carries `awaiting: "authorization"` and `heldCallIds` when the gate is holding calls.
 - `LoopLimitKind` — which bound ended a `limited` run: `turns` | `cost` | `tokens` | `actions`; absent `kind` means turns.
 - `RecordTarget` — what a feedback or evaluation record is about: a session, optionally one event or turn (docs/RECORD.md).
 - `FeedbackRecord`, `FeedbackAuthor`, `FeedbackKind`, `FeedbackValue` — data of `feedback.recorded`: a rating, label, comment, or correction from a human, model, or code.
@@ -57,7 +57,7 @@ the guide that specifies the behavior.
 - `checkHarnessStorage(storage, runtime?)` / `assertStorageConformance` — full storage-bundle suite.
 - `checkOrchestration({adapter, queue, journal?, runtime?})` / `assertOrchestrationConformance` — queue + fenced-journal suite (pass the `FencedJournalStore` itself; the expiry check needs an advancing clock).
 - `checkMailboxStore(mailbox, runtime?)` — mailbox profile, atomic/idempotent send, ordered isolated reads, immutable acknowledgements, and pending-recipient recovery; also available through `checkOrchestration({ mailbox, ... })`.
-- `checkJournalStore`, `checkArtifactStore`, `checkProjectionStore`, `checkSessionCatalog`, `checkWorkQueue`, `checkFencedJournalStore`, `checkRuntimeServices` — per-port checks.
+- `checkJournalStore`, `checkArtifactStore`, `checkProjectionStore`, `checkSessionCatalog`, `checkWorkQueue`, `checkFencedJournalStore`, `checkRuntimeServices` — per-port checks; the journal check includes that reads honor `afterSequence` and `throughSequence`.
 - `ConformanceCheck`, `StorageConformanceReport`, `OrchestrationConformanceReport`, `StorageConformanceError`, `OrchestrationConformanceError`, `CheckOrchestrationOptions` — report shapes.
 
 ## `…/json` — durable JSON discipline
@@ -70,8 +70,8 @@ the guide that specifies the behavior.
 ## `…/projection` — context and cold views
 
 - `EVENT_TYPES` — canonical event-name constants (see docs/EVENTS.md).
-- `AWAITING_AUTHORIZATION_STATUS` — `metadata.status` of the placeholder tool result for a call held by an open `authorization.requested`; never counts as the call's result.
-- `projectContext(sessionId, events, options?)` — model-facing context; honors the latest valid, boundary-safe compaction and keeps only the latest tool result per call.
+- `AWAITING_AUTHORIZATION_STATUS` — `metadata.status` of the placeholder tool result for a call the authorization gate is holding; never counts as the call's result.
+- `projectContext(sessionId, events, options?)` — model-facing context; honors the latest valid, boundary-safe compaction and keeps only the latest tool result per call; the answer to a call the authorization gate held is shown where its placeholder stood.
 - `messageEvent`, `compactionEvent` — append-input factories.
 - `compactionBoundaryError(sessionId, events, throughEventId)` — null when a compaction boundary is safe.
 - `foldProjection`, `ProjectionDefinition`, `ProjectionSnapshot`, `assertProjectionSnapshot` — incremental cold projections over raw events.
@@ -106,11 +106,11 @@ the guide that specifies the behavior.
 - `runAgentLoop(options)` — repair crash boundaries, then model → tools → model with compare-and-append writes; throws `JournalConflictError` on a foreign write.
 - Mailbox loop options: `mailbox`, `maxMailboxMessagesPerTurn` (default 100); messages enter through the loop writer at turn boundaries.
 - `AgentLoopOptions` — `sessionId`, `config`, `journal`, `model`, `actions`, plus hooks: `maxTurns` (default 100), `signal`, `beforeTurn`, `shouldCheckpoint`, `project`, `runtime`, `reconcileAction`, `modelRetryDelayMs`, `onModelStream`.
-- Guard loop options, all opt-in (docs/GUARDS.md): `authorizeAction` (gate each tool call before `action.started`), `budget`, `markConfigChanges`, `fingerprintContext`. With none set the event sequence is unchanged.
-- `LoopBudget` — `maxCostUsd`, `maxTokens`, `maxActions`, `scope` (`"session"` default | `"run"`), `priceModelCall`; checked before each model call.
+- Guard loop options, all opt-in (docs/GUARDS.md): `authorizeAction` (gate each tool call before `action.started`; the hook gets a copy of the invocation), `budget`, `markConfigChanges` (a `configChange` field on `model.call.started`), `fingerprintContext` (fingerprint fields on `model.call.started`; never fails the run). With none set the event sequence is unchanged.
+- `LoopBudget` — `maxCostUsd`, `maxTokens`, `maxActions`, `scope` (`"session"` default | `"run"`), `priceModelCall` (calls with no `costUsd`), `priceInterruptedCall` (calls lost to a crash); checked before each model call.
 - `measureBudgetUsage(events, options?)` / `BudgetUsage` — the budget's own measurement of a journal (`costUsd`, `tokens`, `actions`, `modelCalls`); calls it could not price are listed in `unpriced`, never counted as free.
 - `ModelInvoker`, `ModelRequest`, `ActionExecutor` — the injected policy and action surfaces; `ModelRequest.onStream` is the sink a streaming invoker forwards deltas to.
-- `inspectActionState(events)` / `ActionStateInspection` — crash-boundary inspection (`unstartedCalls`, `unresolved`, `missingResults`, plus `awaitingAuthorization` and `deniedWithoutResult` for gated calls).
+- `inspectActionState(events)` / `ActionStateInspection` — crash-boundary inspection (`unstartedCalls`, `unresolved`, `missingResults`, plus `awaitingAuthorization` and `deniedWithoutResult` for gated calls; a held call's `requestEventId` is `null` when a crash came before its request was journaled).
 - `appendActionReconciliation(journal, invocation, receipt)` — record a host-established terminal receipt outside the loop.
 
 ## `…/mailbox` — session communication and handoff
@@ -157,7 +157,7 @@ the guide that specifies the behavior.
 
 ## `…/telemetry` — built-in cold projection
 
-- `telemetryProjection` / `TelemetrySummary` — rebuildable usage/action/outcome aggregates for `foldProjection`; version 2 adds the `cache` section.
+- `telemetryProjection` / `TelemetrySummary` — rebuildable usage/action/outcome aggregates for `foldProjection`; version 2 adds the `cache` section and `unpricedModelCalls`. `costUsd` sums the costs that were journaled and is a lower bound while `unpricedModelCalls` (completed calls with no `costUsd`) is above zero.
 - `CacheHealthSummary` — the `cache` section: attributed and unattributed calls, uncached/read/write/total input tokens, `hitRatio`, writes by lifetime (docs/CACHING.md).
 - `cacheUsage(usage, accounting)` / `CacheUsage` — one call's input split into uncached, cache-read, and cache-write tokens that mean the same for every provider; `null` when the figures contradict the accounting.
 - `inputTokenAccounting(telemetry)` — the accounting of recorded telemetry: declared `usage.inputAccounting`, else the built-in normalizer's convention, else `null`.
@@ -166,7 +166,7 @@ the guide that specifies the behavior.
 ## `…/fingerprint` — context fingerprint for prompt-cache drift
 
 - `fingerprintContext(config, messages, runtime?)` / `ContextFingerprint` — SHA-256 identity of a request by cache layer: `tools`, `system`, `messages: { count, hash }` (docs/GUARDS.md).
-- `compareFingerprints(previous, next, nextMessages, runtime?)` / `FingerprintComparison`, `FingerprintLayer` — the first layer that differs (`none` | `tools` | `system` | `history`) and whether history is `unchanged`, `extended`, or `rewritten`.
+- `compareFingerprints(previous, next, nextMessages, runtime?)` / `FingerprintComparison`, `FingerprintLayer` — the first layer that differs (`none` | `tools` | `system` | `history`) and whether history is `unchanged`, `extended`, or `rewritten`; throws `TypeError` when `nextMessages` does not reproduce `next.messages.hash`.
 - `messageChainHash(messages, runtime?, count?)` — the rolling hash behind `messages.hash`; a stored `{ count, hash }` can be checked against a longer list.
 - `isContextFingerprint(value)` — validates a stored fingerprint.
 

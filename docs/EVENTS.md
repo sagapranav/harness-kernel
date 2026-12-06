@@ -37,7 +37,6 @@ same session. Cross-session relationships live in event data.
 | `authorization.decided`    | trace    |      no | Records one decision of the host's authorization gate for a tool call |
 | `authorization.requested`  | control  |      no | Marks a tool call held until an out-of-band answer arrives            |
 | `budget.exceeded`          | control  |      no | Records the bound and the measurement that stopped a run              |
-| `config.changed`           | control  |      no | Marks the first model call made under a different config              |
 | `child.started`            | trace    |      no | Relates parent, child and immutable fork event                        |
 | `child.completed`          | context  |     yes | Returns conclusion and evidence to the parent                         |
 | `mailbox.message.received` | context  |     yes | Attributed inter-session observation and immutable delivery envelope  |
@@ -51,12 +50,13 @@ The canonical names are exported as `EVENT_TYPES`. Applications may append
 namespaced types. Unknown types must survive storage round trips and be
 ignored by projections that do not understand them.
 
-The loop writes the four guard events (`authorization.*`, `budget.exceeded`,
-`config.changed`) only when the matching `runAgentLoop()` option is set; see
-[Loop guards](#loop-guards). The loop never writes the four run-record
-events; a host appends them with the builders in [Run record](#run-record).
-None of the eight is context-visible, so `projectContext()` and readers that
-predate them are unaffected.
+The loop writes the three guard events (`authorization.decided`,
+`authorization.requested`, `budget.exceeded`) only when the matching
+`runAgentLoop()` option is set; see [Loop guards](#loop-guards). The other
+two guards add fields to `model.call.started` instead of events. The loop
+never writes the four run-record events; a host appends them with the
+builders in [Run record](#run-record). None of the seven is context-visible,
+so `projectContext()` and readers that predate them are unaffected.
 
 ## Mailbox delivery
 
@@ -160,9 +160,12 @@ invalid decision; that run ends `failed` instead.
 
 ### `authorization.requested`
 
-Written once when a call is first held. A repeated `ask` adds another
-`authorization.decided` but no second request. The request is open until a
-later `authorization.decided` for the same `callId` says `allow` or `deny`.
+Written once per hold. A repeated `ask` adds another
+`authorization.decided` but no second request. The call is held from its
+`ask` decision, not from this event: the two are separate appends, and if a
+crash falls between them the next run writes the request from the journaled
+decision. The hold ends when a later `authorization.decided` for the same
+`callId` says `allow` or `deny`.
 
 | Field             | Type               | Meaning                                      |
 | ----------------- | ------------------ | -------------------------------------------- |
@@ -176,14 +179,17 @@ The gate also appends two kinds of tool-result message. They are ordinary
 `message.appended` events, `isError: true`, told apart by
 `data.message.metadata`:
 
-| `metadata.status`        | Also carries                  | Meaning                                                    |
-| ------------------------ | ----------------------------- | ---------------------------------------------------------- |
-| `denied`                 | `authorizationEventId`        | The model-visible denial; the call never runs              |
-| `awaiting_authorization` | `authorizationRequestEventId` | Placeholder for a held call; superseded by the real result |
+| `metadata.status`        | Also carries                  | Meaning                                                  |
+| ------------------------ | ----------------------------- | -------------------------------------------------------- |
+| `denied`                 | `authorizationEventId`        | The model-visible denial; the call never runs            |
+| `awaiting_authorization` | `authorizationRequestEventId` | Placeholder for a held call; replaced by the real result |
 
 The placeholder keeps the transcript paired while the run is checkpointed.
 It is not the call's result: `inspectActionState()` does not count it, and a
-compaction boundary may not pass it.
+compaction boundary may not pass it. When the answer is appended, the raw
+journal keeps both messages in append order, and `projectContext()` shows
+the answer where the placeholder stood, so a message that arrived during the
+hold does not separate the result from its call.
 
 ### `budget.exceeded`
 
@@ -205,29 +211,46 @@ decided here", not as a counter.
 provider reported them. Whether that includes cached tokens depends on the
 provider; see [GUARDS.md](GUARDS.md#tokens-and-prompt-caching).
 
-### `config.changed`
+### Fields added to existing events
 
-Written by `markConfigChanges` directly before the first model call of an
+The remaining guard facts are optional fields on events that already
+existed. Each is absent unless its option is set, so the events are unchanged
+for a session that does not use the guard.
+
+`model.call.started`, with `markConfigChanges`: the first call of an
 invocation whose config `id` or `version` differs from the journal's most
-recent `model.call.started`. It says that the config changed, not what
-changed.
+recent model call gains `configChange`. The event's own `configId` and
+`configVersion` are the new config. There is no separate `config.changed`
+event: the marker and the call are one append, so neither can exist without
+the other.
 
-| Field                      | Type     | Meaning                                          |
+| `configChange` field       | Type     | Meaning                                          |
 | -------------------------- | -------- | ------------------------------------------------ |
 | `previousConfigId`         | `string` | Config ID of the most recent earlier model call  |
 | `previousConfigVersion`    | `number` | Its version                                      |
-| `configId`                 | `string` | Config ID of this invocation                     |
-| `configVersion`            | `number` | Its version                                      |
 | `previousModelCallEventId` | `string` | The `model.call.started` event that was compared |
 
-### Fields added to existing events
+`model.call.started`, with `fingerprintContext`:
 
-- `model.call.started` gains `fingerprint`, `contextCompactionEventId`, and
-  (from the second fingerprinted call on) `fingerprintChange` when
-  `fingerprintContext` is set. Without the option its data is unchanged.
-- The `limited` outcome in `run.completed` gains `kind` (`"cost"`,
-  `"tokens"`, `"actions"`, or `"turns"`) when a `budget` is configured. A
-  `limited` outcome with no `kind` is a turn limit.
+| Field                      | Type             | Meaning                                                                                         |
+| -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------- |
+| `fingerprint`              | `object`         | `{ tools, system, messages: { count, hash } }` for this request                                 |
+| `contextCompactionEventId` | `string \| null` | The compaction the projected context relied on                                                  |
+| `fingerprintChange`        | `object`         | `{ layer, history, previousEventId, expectedRebuild? }`; absent on the first fingerprinted call |
+| `fingerprintError`         | `string`         | Why the fingerprint or the comparison could not be computed; the model call still proceeds      |
+
+`model.call.completed`, with a `budget` configured: the completion of a
+response the loop rejected as a protocol error gains `responseTelemetry`,
+the response's real telemetry when that part is sound and `null` when it is
+not. `telemetry` keeps the zero placeholder older readers expect.
+
+`run.completed`:
+
+- A `checkpointed` outcome gains `awaiting: "authorization"` and
+  `heldCallIds` (the held tool call IDs) when the gate is holding calls.
+- A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`, or
+  `"turns"`) when a `budget` is configured. A `limited` outcome with no
+  `kind` is a turn limit.
 
 ## Run record
 

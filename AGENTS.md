@@ -80,9 +80,10 @@ Each rule is short. The reason is in the linked document.
   past a call that is still awaiting authorization.
 - Never change what an existing event type or field means. Add a new event
   type or an optional field instead.
-- Never change a projection's state without raising its `version`. Stored
-  snapshots are keyed by version, so a new version is rebuilt from the
-  journal instead of extended with figures that miss earlier events.
+- Never change the state of a released projection without raising its
+  `version`. Stored snapshots are keyed by version, so a new version is
+  rebuilt from the journal instead of extended with figures that miss earlier
+  events.
 
 ### Effects and absence
 
@@ -107,9 +108,12 @@ Each rule is short. The reason is in the linked document.
   option set, the journal must be byte-for-byte what it was; a pinned digest
   in `test/loop-guards.test.ts` enforces this. If that digest has to change,
   the change is not opt-in.
-- Never execute a tool call that the gate denied or is holding. A call with
-  an open `authorization.requested` stays held even when the next invocation
+- Never execute a tool call that the gate denied or is holding. A call is
+  held from its journaled `ask` decision, whether or not the request event
+  was written before a crash, and it stays held even when the next invocation
   supplies no gate.
+- Never let a hook edit what it is asked about. The gate receives a copy of
+  the invocation; only the `grant` it returns reaches `action.started`.
 - Never treat a hook failure as allow. A gate that throws or returns a
   malformed decision ends the run `failed`.
 - Never carry a journaled allow across a crash. An allow authorizes one
@@ -117,8 +121,19 @@ Each rule is short. The reason is in the linked document.
   is terminal and is never reopened.
 - Never start one call of a turn before every call of that turn is decided.
 - Never count the awaiting-authorization placeholder as the call's result.
+  When the answer arrives, the context shows it where the placeholder stood,
+  so a message that arrived during the hold cannot separate a result from its
+  call.
 - Never treat unknown cost as zero. With `maxCostUsd` set, a call that cannot
   be priced fails the run; `measureBudgetUsage()` lists it in `unpriced`.
+  That covers a call lost to a crash and a response that was rejected, both
+  of which the provider may have billed. The telemetry summary's `costUsd` is
+  a lower bound whenever `unpricedModelCalls` is above zero.
+- Never let a diagnostic fail a run. A context that cannot be fingerprinted
+  is journaled with `fingerprintError` and the model call proceeds.
+- Never journal a marker that can exist without the event it describes. A
+  config change is a field on the `model.call.started` that used the new
+  config, not a separate event a crash could leave behind.
 - Never measure a budget from process memory. Usage is derived from the
   journal so it survives crashes and continuations.
 
@@ -233,8 +248,11 @@ Each rule is short. The reason is in the linked document.
   exactly the events it did before; leave the pinned digest alone.
 - Validate the option up front and throw `TypeError` before anything is
   journaled.
-- Journal what the hook decided or measured as a new event type. The hook
-  carries the host's policy; the kernel records the fact.
+- Journal what the hook decided or measured: as a new event type, or as an
+  optional field on the event it describes when the two must not be
+  separable by a crash. The hook carries the host's policy; the kernel
+  records the fact.
+- Hand the hook a copy of anything it must not edit.
 - Fail closed. A hook that throws or returns a malformed value ends the run
   `failed` with the message in the journaled outcome.
 - Keep no state in memory that a resume would need. Re-derive it from the

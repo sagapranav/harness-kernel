@@ -384,8 +384,8 @@ row says otherwise.
 | Authority grants, idempotency keys, expected and observed postconditions, external operation IDs | Lost                                                                                |
 | Evidence references on receipts, child results, and compactions                                  | Lost                                                                                |
 | Superseded `pending` or `unknown` tool results, and answered authorization placeholders          | Lost; the latest result per call is kept                                            |
-| Authorization decisions and requests, budget stops, config change markers                        | Lost; counted in `omitted_events`. A denial survives as its tool result             |
-| Context fingerprints on `model.call.started`                                                     | Lost                                                                                |
+| Authorization decisions and requests, budget stops                                               | Lost; counted in `omitted_events`. A denial survives as its tool result             |
+| Config-change markers and context fingerprints on `model.call.started`                           | Lost                                                                                |
 | Tool-call input that is not a JSON object                                                        | `arguments: {}`; the value is in the tool call's `extra`                            |
 | Feedback and evaluations (`feedback.recorded`, `evaluation.recorded`)                            | Lost; counted in `omitted_events`. Join on `event_id` and `turn_id` in step `extra` |
 | Environment and workspace records                                                                | Lost, except the harness name and version when used for `agent`                     |

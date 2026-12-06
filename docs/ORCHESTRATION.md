@@ -334,10 +334,11 @@ reconciliation: give `runAgentLoop()` a `reconcileAction` hook that checks the
 external postcondition and returns a terminal receipt, or record one out of
 band with `appendActionReconciliation()`. Blindly requeueing an unreconciled
 checkpoint burns the continuation budget without resolving the effect. The
-same holds for a checkpoint whose reason is that actions await authorization
-(the `authorizeAction` guard, [GUARDS.md](GUARDS.md)): every resume consults
-the gate and journals another decision, so continue it when the answer has
-arrived, not on a timer.
+same holds for an authorization checkpoint, whose outcome carries
+`awaiting: "authorization"` and the `heldCallIds` (the `authorizeAction`
+guard, [GUARDS.md](GUARDS.md)): every resume consults the gate and journals
+another decision, so continue it when the answer has arrived, not on a
+timer.
 
 The loop repairs the other crash boundaries on startup by itself: it executes
 tool calls that were journaled but never started, marks and re-invokes model
@@ -354,7 +355,7 @@ retry:
 | `limited`                       | `checkpointed`, if a bounded slice was intentional |
 | deadline checkpoint             | `checkpointed`                                     |
 | unresolved action checkpoint    | pause for reconciliation                           |
-| authorization checkpoint        | pause until the approval is recorded, then resume  |
+| `awaiting: "authorization"`     | pause until the approval is recorded, then resume  |
 | `limited` with a budget `kind`  | stop; raising the budget is a host decision        |
 | transient model/network failure | retryable `failed`                                 |
 | policy refusal or invalid task  | non-retryable `failed`                             |

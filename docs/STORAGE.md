@@ -68,8 +68,10 @@ assertStorageConformance(report);
 
 The suite writes records. Use a disposable database, isolated namespace, or CI
 tenant. It checks append conflicts, concurrent conditional-append exclusivity,
-concurrent linearization, defensive copies, content integrity, replaceable
-projections, and immutable catalog values. Adapter-building helpers —
+concurrent linearization, reads that honor `afterSequence` and
+`throughSequence`, defensive copies, content integrity, replaceable
+projections, and immutable catalog values. The read bounds matter because
+the loop's budget reads only the events it has not yet counted. Adapter-building helpers —
 `createJournalEvent`, `assertExpectedJournalHead`, `selectJournalEvents`,
 `validateChain`, `artifactReference`, `artifactBytes`, and the `canonicalJson`
 / `jsonEqual` utilities — implement the fiddly parts of these contracts so a
@@ -79,6 +81,10 @@ new adapter mostly supplies I/O.
 
 `expectedHeadId` is not an advisory preflight. A durable implementation must
 compare the current head and append the next event atomically.
+
+`read()` must honor its bounds: `afterSequence` excludes events at or before
+it, and `throughSequence` excludes events after it. `selectJournalEvents`
+implements the selection, and `checkJournalStore()` checks it.
 
 For SQL, use one transaction and protect a per-session head row, or use a
 conditional update whose affected-row count proves ownership of the next
