@@ -4,6 +4,8 @@ import {
   AWAITING_AUTHORIZATION_STATUS,
   EVENT_TYPES,
   MemoryJournalStore,
+  MemoryMailboxStore,
+  appendActionReconciliation,
   canonicalJson,
   checkJournalStore,
   compactionBoundaryError,
@@ -22,6 +24,7 @@ import {
   type ActionAuthorization,
   type ActionExecutor,
   type ActionInvocation,
+  type ActionReceipt,
   type AgentLoopOptions,
   type CanonicalMessage,
   type ImmutableRunConfig,
@@ -1630,6 +1633,132 @@ test("a rejected response keeps its real telemetry for the budget", async () => 
   ]);
 });
 
+test("the telemetry projection and the budget agree on cost and on what is unpriced", async () => {
+  // At every prefix of a journal, so the agreement also holds in each crash
+  // window: the projection's figures are the budget's own measurement of the
+  // whole journal with no pricing hook.
+  const agree = (
+    sessionId: string,
+    events: JournalEvent[],
+  ): { costUsd: number; unpriced: number; thrown: number } => {
+    for (let cut = 0; cut <= events.length; cut += 1) {
+      const prefix = events.slice(0, cut);
+      const usage = measureBudgetUsage(prefix);
+      const { state } = foldProjection(sessionId, prefix, telemetryProjection);
+      assert.equal(
+        state.unpricedModelCalls,
+        usage.unpriced.length,
+        `${sessionId} unpriced after ${cut} event(s)`,
+      );
+      assert.equal(state.costUsd, usage.costUsd, `${sessionId} cost at ${cut}`);
+    }
+    const { state } = foldProjection(sessionId, events, telemetryProjection);
+    return {
+      costUsd: state.costUsd,
+      unpriced: state.unpricedModelCalls,
+      thrown: state.thrownModelCalls,
+    };
+  };
+  const duplicate = [
+    { id: "same", name: "alpha" },
+    { id: "same", name: "beta" },
+  ];
+  const retry = { modelRetryDelayMs: () => 0 };
+
+  // Two thrown attempts, then a priced answer: the cost is complete.
+  const thrown = await harness("agree-thrown", [
+    { throws: "connection reset" },
+    { throws: "connection reset" },
+    { text: "done", costUsd: 0.25 },
+  ]);
+  assert.equal((await thrown.run(retry)).status, "completed");
+  assert.deepEqual(agree("agree-thrown", await thrown.events()), {
+    costUsd: 0.25,
+    unpriced: 0,
+    thrown: 2,
+  });
+  // A cost budget is not failed by the thrown attempts either.
+  const bounded = await harness("agree-thrown-budget", [
+    { throws: "connection reset" },
+    { text: "done", costUsd: 0.25 },
+  ]);
+  assert.deepEqual(await bounded.run({ ...retry, budget: { maxCostUsd: 1 } }), {
+    status: "completed",
+    turns: 1,
+  });
+
+  // A thrown attempt, then an answer with no cost: one call is unknown.
+  const mixed = await harness("agree-mixed", [
+    { throws: "timeout" },
+    { calls: [{ id: "call-a", name: "alpha" }], costUsd: 0.5 },
+    { text: "done" },
+  ]);
+  assert.equal((await mixed.run(retry)).status, "completed");
+  assert.deepEqual(agree("agree-mixed", await mixed.events()), {
+    costUsd: 0.5,
+    unpriced: 1,
+    thrown: 1,
+  });
+
+  // A rejected response journaled with no budget: unpriced, not thrown.
+  const plain = await harness("agree-rejected-plain", [
+    { calls: duplicate, costUsd: 0.4 },
+  ]);
+  assert.equal((await plain.run()).status, "failed");
+  assert.deepEqual(agree("agree-rejected-plain", await plain.events()), {
+    costUsd: 0,
+    unpriced: 1,
+    thrown: 0,
+  });
+
+  // The same response under a budget carries its real cost, which both count.
+  const kept = await harness("agree-rejected-kept", [
+    { calls: duplicate, costUsd: 0.4 },
+  ]);
+  assert.equal(
+    (await kept.run({ budget: { maxTokens: 1e6 } })).status,
+    "failed",
+  );
+  assert.deepEqual(agree("agree-rejected-kept", await kept.events()), {
+    costUsd: 0.4,
+    unpriced: 0,
+    thrown: 0,
+  });
+
+  // Unusable telemetry on a rejected response is unknown to both.
+  const broken = await harness("agree-rejected-broken", [
+    { text: "bad", costUsd: 0.4, latencyMs: -1 },
+  ]);
+  assert.equal(
+    (await broken.run({ budget: { maxTokens: 1e6 } })).status,
+    "failed",
+  );
+  assert.deepEqual(agree("agree-rejected-broken", await broken.events()), {
+    costUsd: 0,
+    unpriced: 1,
+    thrown: 0,
+  });
+
+  // A call lost to a crash is unknown to both, and the retry is priced.
+  const lost = await harness("agree-lost", [{ text: "done", costUsd: 0.1 }]);
+  await lost.journal.append("agree-lost", {
+    category: "trace",
+    type: EVENT_TYPES.modelCallStarted,
+    turnId: "turn-lost",
+    data: {
+      configId: "guard-config",
+      configVersion: 1,
+      provider: { provider: "test", model: "test-model" },
+    },
+  });
+  assert.equal((await lost.run()).status, "completed");
+  assert.deepEqual(agree("agree-lost", await lost.events()), {
+    costUsd: 0.1,
+    unpriced: 1,
+    thrown: 0,
+  });
+});
+
 /** A store that returns the whole journal whatever bounds are requested. */
 function ignoringReadBounds(inner: JournalStore): JournalStore {
   return {
@@ -1846,6 +1975,939 @@ test("guard events never reach the model context or existing projections", async
   assert.equal(telemetry.state.modelCalls, 1);
   assert.equal(telemetry.state.actionCalls, 2);
   assert.equal(telemetry.state.costUsd, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Run completion by a tool
+// ---------------------------------------------------------------------------
+
+/**
+ * `alpha` is the finishing tool: its receipt is marked `completesRun`. What
+ * `beta` returns is set per test. Counts executions per call id.
+ */
+function finishingExecutor(
+  beta: Partial<ActionReceipt> = {},
+  alpha: Partial<ActionReceipt> = {},
+): ActionExecutor & { ran: Record<string, number> } {
+  const ran: Record<string, number> = {};
+  return {
+    ran,
+    async execute(invocation) {
+      const { id, name } = invocation.call;
+      ran[id] = (ran[id] ?? 0) + 1;
+      return {
+        invocationId: invocation.invocationId,
+        status: "succeeded",
+        content: [{ type: "text", text: `ran ${name}` }],
+        ...(name === "alpha" ? { completesRun: true, ...alpha } : beta),
+      };
+    },
+  };
+}
+
+function eventTypes(events: JournalEvent[]): string[] {
+  return events.map((event) => event.type);
+}
+
+test("a receipt marked completesRun ends the run without another model call", async () => {
+  const h = await harness("finish", ONE_CALL);
+  const outcome = await h.run({
+    actions: finishingExecutor(),
+    completeOnReceipt: true,
+  });
+  assert.deepEqual(outcome, {
+    status: "completed",
+    turns: 1,
+    completedByCallIds: ["call-a"],
+  });
+  assert.equal(h.model.seen.length, 1);
+  const events = await h.events();
+  // The tool result is appended as usual, then the outcome; nothing else.
+  assert.deepEqual(eventTypes(events), [
+    "message.appended",
+    "model.call.started",
+    "model.call.completed",
+    "message.appended",
+    "action.started",
+    "action.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+  const receipt = dataOf(ofType(events, EVENT_TYPES.actionCompleted)[0])
+    .receipt as ActionReceipt;
+  assert.equal(receipt.completesRun, true);
+  assert.deepEqual(dataOf(events.at(-1)).outcome, outcome);
+  const result = dataOf(events.at(-2)).message as CanonicalMessage;
+  assert.deepEqual(result.metadata, {
+    invocationId: receipt.invocationId,
+    status: "succeeded",
+    evidenceRefs: [],
+  });
+  assertPaired(projectContext("finish", events).messages);
+
+  // Without the option the flag is journaled and ignored: the model gets
+  // its usual turn and ends the run itself.
+  const ignored = await harness("finish-ignored", ONE_CALL);
+  assert.deepEqual(await ignored.run({ actions: finishingExecutor() }), {
+    status: "completed",
+    turns: 2,
+  });
+  assert.equal(ignored.model.seen.length, 2);
+  const ignoredEvents = await ignored.events();
+  assert.equal(
+    (
+      dataOf(ofType(ignoredEvents, EVENT_TYPES.actionCompleted)[0])
+        .receipt as ActionReceipt
+    ).completesRun,
+    true,
+  );
+
+  // The option alone changes nothing: with no receipt marked, the journal
+  // is the one the loop writes without it, event for event.
+  const off = await harness("finish-unmarked", TWO_CALLS);
+  const on = await harness("finish-unmarked", TWO_CALLS);
+  assert.deepEqual(await on.run({ completeOnReceipt: true }), await off.run());
+  assert.equal(
+    canonicalJson(await on.events()),
+    canonicalJson(await off.events()),
+  );
+
+  // Several receipts may be marked; they are named in source order.
+  const both = await harness("finish-both", TWO_CALLS);
+  assert.deepEqual(
+    await both.run({
+      actions: finishingExecutor({ completesRun: true }),
+      completeOnReceipt: true,
+    }),
+    { status: "completed", turns: 1, completedByCallIds: ["call-a", "call-b"] },
+  );
+
+  // A turn limit of one is not hit by a run its only turn completed.
+  const limited = await harness("finish-limit", ONE_CALL);
+  assert.equal(
+    (
+      await limited.run({
+        actions: finishingExecutor(),
+        completeOnReceipt: true,
+        maxTurns: 1,
+      })
+    ).status,
+    "completed",
+  );
+
+  await assert.rejects(
+    h.run({ completeOnReceipt: "yes" as unknown as boolean }),
+    /completeOnReceipt must be a boolean/,
+  );
+  assert.equal((await h.events()).length, events.length);
+});
+
+test("a run does not complete past a call that failed, was denied, or is not settled", async () => {
+  const finish = { completeOnReceipt: true };
+
+  // A failed sibling is something the model has not seen: it gets its turn.
+  const failed = await harness("finish-failed", TWO_CALLS);
+  assert.deepEqual(
+    await failed.run({
+      ...finish,
+      actions: finishingExecutor({ status: "failed" }),
+    }),
+    { status: "completed", turns: 2 },
+  );
+  assert.deepEqual(
+    toolResults(failed.model.seen[1]!).map((block) => block.isError),
+    [false, true],
+  );
+
+  // So is a denied one.
+  const denied = await harness("finish-denied", TWO_CALLS);
+  assert.deepEqual(
+    await denied.run({
+      ...finish,
+      actions: finishingExecutor(),
+      authorizeAction: async (invocation) =>
+        invocation.call.name === "beta"
+          ? { decision: "deny", reason: "not now" }
+          : { decision: "allow" },
+    }),
+    { status: "completed", turns: 2 },
+  );
+
+  // The flag means nothing on a receipt that did not succeed.
+  const unsuccessful = await harness("finish-unsuccessful", ONE_CALL);
+  assert.deepEqual(
+    await unsuccessful.run({
+      ...finish,
+      actions: finishingExecutor({}, { status: "failed" }),
+    }),
+    { status: "completed", turns: 2 },
+  );
+
+  // A pending or unknown sibling checkpoints the run as it always did.
+  for (const status of ["pending", "unknown"] as const) {
+    const h = await harness(`finish-${status}`, TWO_CALLS);
+    const actions = finishingExecutor({ status });
+    assert.deepEqual(await h.run({ ...finish, actions }), {
+      status: "checkpointed",
+      turns: 1,
+      reason: "an action requires postcondition reconciliation",
+    });
+    // Once the host establishes that it succeeded, the turn is settled and
+    // the finishing receipt ends the run, with no model call.
+    assert.deepEqual(
+      await h.run({
+        ...finish,
+        actions,
+        reconcileAction: async ({ invocation }) => ({
+          invocationId: invocation.invocationId,
+          status: "succeeded",
+          content: [{ type: "text", text: "confirmed" }],
+        }),
+      }),
+      { status: "completed", turns: 0, completedByCallIds: ["call-a"] },
+    );
+    assert.equal(h.model.seen.length, 1);
+    assert.deepEqual(actions.ran, { "call-a": 1, "call-b": 1 });
+    assertPaired(projectContext(h.sessionId, await h.events()).messages);
+
+    // Established as failed instead, the model is shown the failure.
+    const bad = await harness(`finish-${status}-failed`, TWO_CALLS);
+    const badActions = finishingExecutor({ status });
+    await bad.run({ ...finish, actions: badActions });
+    assert.deepEqual(
+      await bad.run({
+        ...finish,
+        actions: badActions,
+        reconcileAction: async ({ invocation }) => ({
+          invocationId: invocation.invocationId,
+          status: "failed",
+          content: [{ type: "text", text: "it did not happen" }],
+        }),
+      }),
+      { status: "completed", turns: 1 },
+    );
+    assert.equal(bad.model.seen.length, 2);
+  }
+
+  // A held sibling checkpoints; the answer decides what happens next.
+  const gate =
+    (answer: ActionAuthorization) =>
+    async (invocation: ActionInvocation): Promise<ActionAuthorization> =>
+      invocation.call.name === "beta" ? answer : { decision: "allow" };
+  const held = await harness("finish-held", TWO_CALLS);
+  const heldActions = finishingExecutor();
+  assert.deepEqual(
+    await held.run({
+      ...finish,
+      actions: heldActions,
+      authorizeAction: gate({ decision: "ask" }),
+    }),
+    {
+      status: "checkpointed",
+      turns: 1,
+      reason: "1 action(s) await authorization",
+      awaiting: "authorization",
+      heldCallIds: ["call-b"],
+    },
+  );
+  // Resumed with no answer it stays held; the finished call does not end it.
+  assert.equal(
+    (await held.run({ ...finish, actions: heldActions })).status,
+    "checkpointed",
+  );
+  assert.deepEqual(
+    await held.run({
+      ...finish,
+      actions: heldActions,
+      authorizeAction: gate({ decision: "allow" }),
+    }),
+    { status: "completed", turns: 0, completedByCallIds: ["call-a"] },
+  );
+  assert.equal(held.model.seen.length, 1);
+  assert.deepEqual(heldActions.ran, { "call-a": 1, "call-b": 1 });
+  assertPaired(projectContext("finish-held", await held.events()).messages);
+
+  const refused = await harness("finish-held-denied", TWO_CALLS);
+  const refusedActions = finishingExecutor();
+  await refused.run({
+    ...finish,
+    actions: refusedActions,
+    authorizeAction: gate({ decision: "ask" }),
+  });
+  assert.deepEqual(
+    await refused.run({
+      ...finish,
+      actions: refusedActions,
+      authorizeAction: gate({ decision: "deny", reason: "no" }),
+    }),
+    { status: "completed", turns: 1 },
+  );
+  assert.equal(refused.model.seen.length, 2);
+
+  // A malformed flag is a malformed receipt: the call fails where the model
+  // can see it. Without the option the receipt is accepted as it always was.
+  const malformed = await harness("finish-malformed", ONE_CALL);
+  const bogus = { completesRun: "yes" as unknown as boolean };
+  assert.deepEqual(
+    await malformed.run({ ...finish, actions: finishingExecutor({}, bogus) }),
+    { status: "completed", turns: 2 },
+  );
+  assert.equal(
+    resultText(toolResults(malformed.model.seen[1]!)[0]),
+    "action receipt completesRun must be a boolean",
+  );
+  const tolerated = await harness("finish-malformed-off", ONE_CALL);
+  await tolerated.run({ actions: finishingExecutor({}, bogus) });
+  assert.equal(
+    resultText(toolResults(tolerated.model.seen[1]!)[0]),
+    "ran alpha",
+  );
+});
+
+/** Dies at the given loop append: that write and every later one is lost. */
+function crashingAt(inner: JournalStore, append: number): JournalStore {
+  let appends = 0;
+  return {
+    append: async (sessionId, input, options) => {
+      appends += 1;
+      if (appends >= append) throw new Error("process died");
+      return inner.append(sessionId, input, options);
+    },
+    read: (sessionId, options) => inner.read(sessionId, options),
+    head: (sessionId) => inner.head(sessionId),
+  };
+}
+
+test("a crash at any point of a finishing turn resumes without another model call", async () => {
+  // The loop makes ten appends in this turn: model.call.started, its
+  // completion, the assistant message, two action.started, two
+  // action.completed, two tool results, and run.completed.
+  const APPENDS = 10;
+  const finishTurn: Step = {
+    calls: [
+      { id: "call-a", name: "alpha" },
+      { id: "call-b", name: "beta" },
+    ],
+  };
+  for (let crashAt = 1; crashAt <= APPENDS; crashAt += 1) {
+    const label = `crash before append ${crashAt}`;
+    const h = await harness(`finish-crash-${crashAt}`, [
+      finishTurn,
+      finishTurn,
+    ]);
+    const actions = finishingExecutor();
+    const resume: Partial<AgentLoopOptions> = {
+      actions,
+      completeOnReceipt: true,
+      // An action that started and has no receipt is never run again; the
+      // host establishes what happened.
+      reconcileAction: async ({ invocation }) => ({
+        invocationId: invocation.invocationId,
+        status: "succeeded",
+        content: [{ type: "text", text: "confirmed" }],
+        ...(invocation.call.name === "alpha" ? { completesRun: true } : {}),
+      }),
+    };
+    await assert.rejects(
+      h.run({ ...resume, journal: crashingAt(h.journal, crashAt) }),
+      /process died/,
+      label,
+    );
+    // Let work the dead process had in flight drain before resuming.
+    await new Promise((resolve) => setImmediate(resolve));
+    const crashed = await h.events();
+    assert.equal(crashed.length, crashAt, label);
+    assert.equal(ofType(crashed, EVENT_TYPES.runCompleted).length, 0, label);
+
+    const outcome = await h.run(resume);
+    const events = await h.events();
+    const assistantJournaled = crashAt > 3;
+    assert.deepEqual(
+      outcome,
+      {
+        status: "completed",
+        // Recovery reports no turn of its own; a call that had to be made
+        // again is this invocation's first turn.
+        turns: assistantJournaled ? 0 : 1,
+        completedByCallIds: ["call-a"],
+      },
+      label,
+    );
+    // Once the assistant message is durable, the model is never asked again.
+    // Before that, a response that was lost has to be requested again.
+    assert.equal(
+      h.model.seen.length,
+      assistantJournaled || crashAt === 1 ? 1 : 2,
+      label,
+    );
+    assert.equal(
+      ofType(events, EVENT_TYPES.modelCallStarted).length,
+      h.model.seen.length,
+      label,
+    );
+    // No side effect ran twice.
+    assert.ok((actions.ran["call-a"] ?? 0) <= 1, label);
+    assert.ok((actions.ran["call-b"] ?? 0) <= 1, label);
+    assert.equal(ofType(events, EVENT_TYPES.actionStarted).length, 2, label);
+    assert.equal(ofType(events, EVENT_TYPES.runCompleted).length, 1, label);
+    assert.equal(events.at(-1)!.type, EVENT_TYPES.runCompleted, label);
+    assertPaired(projectContext(h.sessionId, events).messages);
+    assert.deepEqual(inspectActionState(events).unresolved, [], label);
+    assert.deepEqual(inspectActionState(events).missingResults, [], label);
+  }
+
+  // The same crash resumed without the option is the default behaviour: the
+  // model is called again and ends the run itself.
+  const plain = await harness("finish-crash-plain", [
+    finishTurn,
+    { text: "done" },
+  ]);
+  const plainActions = finishingExecutor();
+  await assert.rejects(
+    plain.run({
+      actions: plainActions,
+      completeOnReceipt: true,
+      journal: crashingAt(plain.journal, APPENDS),
+    }),
+  );
+  assert.deepEqual(await plain.run({ actions: plainActions }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(plain.model.seen.length, 2);
+});
+
+test("recovery completes a run only when the finishing turn is the last thing that happened", async () => {
+  const finish = { completeOnReceipt: true };
+  const settledWithoutOutcome = async (sessionId: string) => {
+    const h = await harness(sessionId, [
+      { calls: [{ id: "call-a", name: "alpha" }] },
+      { text: "done" },
+      { text: "again" },
+    ]);
+    const actions = finishingExecutor();
+    await assert.rejects(
+      h.run({ ...finish, actions, journal: crashingAt(h.journal, 7) }),
+    );
+    return { h, actions };
+  };
+
+  // A message that arrived after the results has not been answered, so the
+  // model is called and the finished turn no longer ends anything.
+  const later = await settledWithoutOutcome("finish-then-message");
+  await later.h.journal.append(
+    "finish-then-message",
+    userEvent(later.h.runtime, "one more thing"),
+  );
+  assert.deepEqual(await later.h.run({ ...finish, actions: later.actions }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(later.h.model.seen.length, 2);
+
+  // A run the turn already completed is closed. Invoking the loop again
+  // starts a new run with a model call, as it does for any completed session.
+  const closed = await harness("finish-closed", [
+    { calls: [{ id: "call-a", name: "alpha" }] },
+    { text: "second run" },
+  ]);
+  const closedActions = finishingExecutor();
+  await closed.run({ ...finish, actions: closedActions });
+  assert.deepEqual(await closed.run({ ...finish, actions: closedActions }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(closed.model.seen.length, 2);
+  assert.equal(closedActions.ran["call-a"], 1);
+
+  // A turn the loop moved on from is not revisited: here the option was off
+  // when the turn settled and the next model call was lost to a crash.
+  const moved = await harness("finish-moved-on", [
+    { calls: [{ id: "call-a", name: "alpha" }] },
+    { text: "done" },
+    { text: "done" },
+  ]);
+  const movedActions = finishingExecutor();
+  await assert.rejects(
+    moved.run({
+      actions: movedActions,
+      journal: crashingAt(moved.journal, 8),
+    }),
+  );
+  assert.equal(
+    ofType(await moved.events(), EVENT_TYPES.modelCallStarted).length,
+    2,
+  );
+  assert.deepEqual(await moved.run({ ...finish, actions: movedActions }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(
+    ofType(await moved.events(), EVENT_TYPES.modelCallInterrupted).length,
+    1,
+  );
+
+  // The option is read when the decision is made. A turn that settled with
+  // the option off, in a run that then checkpointed before another model
+  // call, is completed by the continuation that sets it.
+  const late = await harness("finish-option-later", ONE_CALL);
+  const lateActions = finishingExecutor();
+  let boundaries = 0;
+  assert.deepEqual(
+    await late.run({
+      actions: lateActions,
+      shouldCheckpoint: () => ((boundaries += 1) > 1 ? "deadline" : null),
+    }),
+    { status: "checkpointed", turns: 1, reason: "deadline" },
+  );
+  assert.deepEqual(await late.run({ ...finish, actions: lateActions }), {
+    status: "completed",
+    turns: 0,
+    completedByCallIds: ["call-a"],
+  });
+  assert.equal(late.model.seen.length, 1);
+
+  // Only a checkpoint keeps a turn open. A run that failed before its calls
+  // ran is closed: the calls still execute on the next start, and the model
+  // is then called, because they belong to a run that already ended.
+  const failedRun = await harness("finish-after-failed-run", ONE_CALL);
+  const failedRunActions = finishingExecutor();
+  assert.equal(
+    (
+      await failedRun.run({
+        ...finish,
+        actions: failedRunActions,
+        authorizeAction: async () => {
+          throw new Error("policy service down");
+        },
+      })
+    ).status,
+    "failed",
+  );
+  assert.deepEqual(
+    await failedRun.run({
+      ...finish,
+      actions: failedRunActions,
+      authorizeAction: async () => ({ decision: "allow" }),
+    }),
+    { status: "completed", turns: 1 },
+  );
+  assert.deepEqual(failedRunActions.ran, { "call-a": 1 });
+  assert.equal(failedRun.model.seen.length, 2);
+
+  // A pending finishing call reconciled out of band ends the run on resume.
+  const pending = await harness("finish-reconciled", ONE_CALL);
+  const pendingActions = finishingExecutor({}, { status: "pending" });
+  assert.equal(
+    (await pending.run({ ...finish, actions: pendingActions })).status,
+    "checkpointed",
+  );
+  const [started] = ofType(await pending.events(), EVENT_TYPES.actionStarted);
+  const invocation = dataOf(started).invocation as ActionInvocation;
+  await appendActionReconciliation(pending.journal, invocation, {
+    invocationId: invocation.invocationId,
+    status: "succeeded",
+    content: [{ type: "text", text: "submitted" }],
+    completesRun: true,
+  });
+  assert.deepEqual(await pending.run({ ...finish, actions: pendingActions }), {
+    status: "completed",
+    turns: 0,
+    completedByCallIds: ["call-a"],
+  });
+  assert.equal(pending.model.seen.length, 1);
+  const shown = toolResults(
+    projectContext("finish-reconciled", await pending.events()).messages,
+  );
+  assert.equal(shown.length, 1);
+  assert.equal(resultText(shown[0]), "submitted");
+  // The reconciled receipt has to say so itself: one without the flag
+  // leaves the run to the model.
+  const unmarked = await harness("finish-reconciled-unmarked", ONE_CALL);
+  const unmarkedActions = finishingExecutor({}, { status: "pending" });
+  await unmarked.run({ ...finish, actions: unmarkedActions });
+  const unmarkedInvocation = dataOf(
+    ofType(await unmarked.events(), EVENT_TYPES.actionStarted)[0],
+  ).invocation as ActionInvocation;
+  await appendActionReconciliation(unmarked.journal, unmarkedInvocation, {
+    invocationId: unmarkedInvocation.invocationId,
+    status: "succeeded",
+    content: [{ type: "text", text: "submitted" }],
+  });
+  assert.deepEqual(
+    await unmarked.run({ ...finish, actions: unmarkedActions }),
+    { status: "completed", turns: 1 },
+  );
+});
+
+test("mail that races a finishing receipt is read before the run ends", async () => {
+  const mailbox = new MemoryMailboxStore();
+  const h = await harness("finish-mail", ONE_CALL);
+  const finishing = finishingExecutor();
+  const actions: ActionExecutor = {
+    async execute(invocation, signal) {
+      // The note lands while the finishing tool is running.
+      await mailbox.send({
+        id: "late-note",
+        senderSessionId: "parent",
+        recipientSessionId: "finish-mail",
+        createdAt: NOW,
+        body: {
+          type: "message",
+          content: [{ type: "text", text: "wait, also check the logs" }],
+        },
+      });
+      return finishing.execute(invocation, signal);
+    },
+  };
+  assert.deepEqual(await h.run({ actions, mailbox, completeOnReceipt: true }), {
+    status: "completed",
+    turns: 2,
+  });
+  // The model saw the note; the run did not end over it.
+  assert.equal(h.model.seen.length, 2);
+  assert.ok(
+    h.model.seen[1]!.some((message) =>
+      message.content.some(
+        (block) =>
+          block.type === "text" && block.text.includes("check the logs"),
+      ),
+    ),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Call ids reused across turns
+// ---------------------------------------------------------------------------
+
+/** Roles, call ids, and result texts: what a provider would be sent. */
+function transcriptShape(messages: CanonicalMessage[]): string[][] {
+  return messages.map((message) => [
+    message.role,
+    ...message.content.map((block) =>
+      block.type === "tool_call"
+        ? `call ${block.id} ${block.name}`
+        : block.type === "tool_result"
+          ? `result ${block.toolCallId}: ${resultText(block)}`
+          : block.type,
+    ),
+  ]);
+}
+
+/**
+ * A provider that names its call `call_0` on every turn: turn one calls
+ * alpha, turn two calls beta under the same id, turn three answers. The turn
+ * is chosen from the context, so a call that has to be made again after a
+ * crash gives the same response.
+ */
+function reusedIdSession(sessionId: string, finish: boolean) {
+  const runtime = fixedRuntime();
+  const journal = new MemoryJournalStore(runtime);
+  const ran: Record<string, number> = {};
+  const receipt = (invocation: ActionInvocation): ActionReceipt => ({
+    invocationId: invocation.invocationId,
+    status: "succeeded",
+    content: [{ type: "text", text: `ran ${invocation.call.name}` }],
+    ...(finish && invocation.call.name === "beta"
+      ? { completesRun: true }
+      : {}),
+  });
+  const options: AgentLoopOptions = {
+    sessionId,
+    config: runConfig(),
+    journal,
+    runtime,
+    model: {
+      async invoke(request) {
+        const turn = request.context.messages.filter(
+          (message) => message.role === "assistant",
+        ).length;
+        const name = ["alpha", "beta"][turn];
+        return {
+          message: {
+            id: runtime.createId("msg"),
+            role: "assistant",
+            createdAt: runtime.nowIso(),
+            content:
+              name === undefined
+                ? [{ type: "text", text: "done" }]
+                : [{ type: "tool_call", id: "call_0", name, input: {} }],
+          },
+          telemetry: {
+            provider: "test",
+            model: "test-model",
+            latencyMs: 1,
+            stopReason: name === undefined ? "end" : "tool_use",
+            usage: { inputTokens: 10, outputTokens: 2 },
+          },
+        };
+      },
+    },
+    actions: {
+      async execute(invocation) {
+        const key = invocation.idempotencyKey!;
+        ran[key] = (ran[key] ?? 0) + 1;
+        return receipt(invocation);
+      },
+    },
+    // An action that started and has no receipt is not run again.
+    reconcileAction: async ({ invocation }) => receipt(invocation),
+  };
+  return { journal, runtime, options, ran };
+}
+
+test("a call id reused on a later turn is a new call, live and across a crash at every append", async () => {
+  const allow = async (): Promise<ActionAuthorization> => ({
+    decision: "allow",
+  });
+  const variants: Array<{
+    name: string;
+    extra: Partial<AgentLoopOptions>;
+    finish?: boolean;
+    /** Result text of turn one, when the gate refuses it. */
+    firstResult?: string;
+  }> = [
+    { name: "plain", extra: {} },
+    { name: "gate", extra: { authorizeAction: allow } },
+    { name: "budget", extra: { budget: { maxActions: 50, maxTokens: 1e9 } } },
+    { name: "finish", extra: { completeOnReceipt: true }, finish: true },
+    {
+      name: "all",
+      extra: {
+        authorizeAction: allow,
+        budget: { maxActions: 50, maxTokens: 1e9 },
+        completeOnReceipt: true,
+      },
+      finish: true,
+    },
+    {
+      // A denial of the first call_0 must not deny the second.
+      name: "deny-first",
+      extra: {
+        authorizeAction: async (invocation) =>
+          invocation.call.name === "alpha"
+            ? { decision: "deny", reason: "frozen" }
+            : { decision: "allow" },
+      },
+      firstResult:
+        'Authorization denied for tool "alpha"; the action was not run. Reason: frozen',
+    },
+  ];
+
+  for (const variant of variants) {
+    const finish = variant.finish === true;
+    const expectedShape = [
+      ["user", "text"],
+      ["assistant", "call call_0 alpha"],
+      ["tool", `result call_0: ${variant.firstResult ?? "ran alpha"}`],
+      ["assistant", "call call_0 beta"],
+      ["tool", "result call_0: ran beta"],
+      ...(finish ? [] : [["assistant", "text"]]),
+    ];
+    const expectedKeys = (sessionId: string): string[] => [
+      ...(variant.firstResult === undefined ? [`${sessionId}:call_0`] : []),
+      `${sessionId}:call_0#2`,
+    ];
+    const check = async (
+      label: string,
+      session: ReturnType<typeof reusedIdSession>,
+      outcome: Awaited<ReturnType<typeof runAgentLoop>>,
+    ): Promise<void> => {
+      const { sessionId } = session.options;
+      const events = await session.journal.read(sessionId);
+      assert.equal(outcome.status, "completed", label);
+      if (finish) {
+        assert.deepEqual(
+          (outcome as { completedByCallIds?: string[] }).completedByCallIds,
+          ["call_0"],
+          label,
+        );
+      }
+      // Both turns keep their own result, each next to its own call.
+      assert.deepEqual(
+        transcriptShape(projectContext(sessionId, events).messages),
+        expectedShape,
+        label,
+      );
+      // Each call ran once, under its own idempotency key.
+      const keys = ofType(events, EVENT_TYPES.actionStarted).map(
+        (event) =>
+          (dataOf(event).invocation as ActionInvocation).idempotencyKey,
+      );
+      assert.deepEqual(keys, expectedKeys(sessionId), label);
+      for (const key of keys) assert.ok((session.ran[key!] ?? 0) <= 1, label);
+      assert.deepEqual(
+        inspectActionState(events),
+        {
+          unstartedCalls: [],
+          unresolved: [],
+          missingResults: [],
+          awaitingAuthorization: [],
+          deniedWithoutResult: [],
+        },
+        label,
+      );
+      assert.equal(events.at(-1)!.type, EVENT_TYPES.runCompleted, label);
+      assert.equal(
+        ofType(events, EVENT_TYPES.runCompleted).filter(
+          (event) =>
+            (dataOf(event).outcome as { status: string }).status ===
+            "completed",
+        ).length,
+        1,
+        label,
+      );
+    };
+
+    // Uncrashed: the second call_0 is executed and its result does not
+    // replace the first one in the context.
+    const live = reusedIdSession(`reuse-${variant.name}`, finish);
+    await live.journal.append(
+      live.options.sessionId,
+      userEvent(live.runtime, "begin"),
+    );
+    await check(
+      `${variant.name} live`,
+      live,
+      await runAgentLoop({ ...live.options, ...variant.extra }),
+    );
+    const appends =
+      (await live.journal.read(live.options.sessionId)).length - 1;
+
+    // Crashed before each append of the run, both turns included.
+    for (let crashAt = 1; crashAt <= appends; crashAt += 1) {
+      const label = `${variant.name} crash before append ${crashAt}`;
+      const session = reusedIdSession(
+        `reuse-${variant.name}-${crashAt}`,
+        finish,
+      );
+      const { sessionId } = session.options;
+      await session.journal.append(
+        sessionId,
+        userEvent(session.runtime, "begin"),
+      );
+      await assert.rejects(
+        runAgentLoop({
+          ...session.options,
+          ...variant.extra,
+          journal: crashingAt(session.journal, crashAt),
+        }),
+        /process died/,
+        label,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal((await session.journal.read(sessionId)).length, crashAt);
+      await check(
+        label,
+        session,
+        await runAgentLoop({ ...session.options, ...variant.extra }),
+      );
+    }
+  }
+});
+
+test("action state and the projected context scope a reused call id to its turn", async () => {
+  const runtime = fixedRuntime();
+  const journal = new MemoryJournalStore(runtime);
+  const assistant = (turnId: string, name: string) =>
+    messageEvent(
+      {
+        id: runtime.createId("msg"),
+        role: "assistant",
+        createdAt: NOW,
+        content: [{ type: "tool_call", id: "call_0", name, input: {} }],
+      },
+      turnId,
+    );
+  const result = (status: string, text: string, invocationId: string) =>
+    messageEvent({
+      id: runtime.createId("msg"),
+      role: "tool",
+      createdAt: NOW,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "call_0",
+          isError: false,
+          content: [{ type: "text", text }],
+        },
+      ],
+      metadata: { invocationId, status },
+    });
+  const invocation = (invocationId: string, name: string) => ({
+    invocationId,
+    sessionId: "scoped",
+    turnId: "t",
+    call: { type: "tool_call" as const, id: "call_0", name, input: {} },
+  });
+
+  // Turn one: pending, then reconciled. Its two results are one call's.
+  await journal.append("scoped", assistant("turn-1", "alpha"));
+  await journal.append("scoped", {
+    category: "trace",
+    type: EVENT_TYPES.actionStarted,
+    data: { invocation: invocation("inv-1", "alpha") },
+  });
+  await journal.append("scoped", result("pending", "submitted", "inv-1"));
+  await journal.append("scoped", {
+    category: "trace",
+    type: EVENT_TYPES.actionCompleted,
+    data: {
+      invocation: invocation("inv-1", "alpha"),
+      receipt: {
+        invocationId: "inv-1",
+        status: "succeeded",
+        content: [{ type: "text", text: "confirmed" }],
+      },
+    },
+  });
+  await journal.append("scoped", result("succeeded", "confirmed", "inv-1"));
+  // Turn two issues the same id and the process dies.
+  await journal.append("scoped", assistant("turn-2", "beta"));
+
+  let events = await journal.read("scoped");
+  const state = inspectActionState(events);
+  assert.deepEqual(
+    state.unstartedCalls.map(({ call, turnId }) => [call.name, turnId]),
+    [["beta", "turn-2"]],
+  );
+  assert.deepEqual(state.unresolved, []);
+  assert.deepEqual(state.missingResults, []);
+
+  // A result that names its invocation still belongs to turn one's call
+  // when it is journaled after the id was issued again.
+  await journal.append(
+    "scoped",
+    result("succeeded", "confirmed again", "inv-1"),
+  );
+  events = await journal.read("scoped");
+  assert.deepEqual(
+    inspectActionState(events).unstartedCalls.map(({ call }) => call.name),
+    ["beta"],
+  );
+
+  // The context keeps the latest result of each issuance, not of the id.
+  const twoTurns = [
+    assistant("turn-1", "alpha"),
+    result("pending", "submitted", "inv-1"),
+    result("succeeded", "confirmed", "inv-1"),
+    assistant("turn-2", "beta"),
+    result("succeeded", "ran beta", "inv-2"),
+  ];
+  const context = new MemoryJournalStore(runtime);
+  for (const event of twoTurns) await context.append("scoped-context", event);
+  assert.deepEqual(
+    transcriptShape(
+      projectContext("scoped-context", await context.read("scoped-context"))
+        .messages,
+    ),
+    [
+      ["assistant", "call call_0 alpha"],
+      ["tool", "result call_0: confirmed"],
+      ["assistant", "call call_0 beta"],
+      ["tool", "result call_0: ran beta"],
+    ],
+  );
 });
 
 test("with no guard option set the journal is byte-for-byte what it was", async () => {

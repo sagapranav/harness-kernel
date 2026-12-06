@@ -1303,3 +1303,60 @@ test("ATIF export tolerates malformed content and keeps an unreferenced running 
   });
   assert.equal(user?.message, "[unencodable malformed block]\nhello");
 });
+
+test("ATIF export keeps each turn's result when a call id is reused", async () => {
+  const { journal, sessions, say } = fixture();
+  const session = await sessions.create(config);
+  const call = (path: string): ContentBlock => ({
+    type: "tool_call",
+    id: "call_0",
+    name: "read",
+    input: { path },
+  });
+  const result = (text: string, status?: string): CanonicalMessage => ({
+    ...say("tool", [
+      {
+        type: "tool_result",
+        toolCallId: "call_0",
+        isError: false,
+        content: [{ type: "text", text }],
+      },
+    ]),
+    ...(status === undefined ? {} : { metadata: { status } }),
+  });
+  for (const message of [
+    say("user", [{ type: "text", text: "Read both files." }]),
+    say("assistant", [call("a.txt")]),
+    // A reconciled result still replaces the pending one of the same call.
+    result("submitted", "pending"),
+    result("contents of a", "succeeded"),
+    // The provider names the next turn's call call_0 again.
+    say("assistant", [call("b.txt")]),
+    result("contents of b"),
+    say("assistant", [{ type: "text", text: "Done." }]),
+  ]) {
+    await journal.append(session.id, messageEvent(message));
+  }
+  const trajectory = toAtifTrajectory({
+    session,
+    events: await journal.read(session.id),
+    config,
+    agent: { name: "h", version: "1" },
+  });
+  const withCalls = trajectory.steps.filter(
+    (step) => step.tool_calls !== undefined,
+  );
+  assert.deepEqual(
+    withCalls.map((step) => [
+      step.tool_calls!.map((item) => item.arguments.path),
+      step.observation?.results.map((item) => [
+        item.source_call_id,
+        item.content,
+      ]),
+    ]),
+    [
+      [["a.txt"], [["call_0", "contents of a"]]],
+      [["b.txt"], [["call_0", "contents of b"]]],
+    ],
+  );
+});

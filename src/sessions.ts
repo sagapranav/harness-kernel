@@ -130,12 +130,142 @@ export function assertChildResult(result: ChildResult): void {
   }
 }
 
+/** Page size of `SessionCatalog.listSessions()` when `limit` is omitted. */
+export const DEFAULT_SESSION_PAGE_SIZE = 100;
+
+export interface SessionListOptions {
+  /** Most sessions to return. A positive safe integer; default 100. */
+  limit?: number;
+  /**
+   * The `nextCursor` of the previous page. Omit for the first page. A cursor
+   * is opaque and belongs to the catalog that issued it; one the catalog
+   * cannot have issued throws.
+   */
+  cursor?: string;
+}
+
+export interface SessionListPage {
+  /** At most `limit` descriptors, in listing order. */
+  sessions: SessionDescriptor[];
+  /**
+   * Pass as `cursor` to read on. `null` is the only sign that the listing is
+   * complete; a short or empty page with a cursor is not the end.
+   */
+  nextCursor: string | null;
+}
+
 export interface SessionCatalog {
   /** Descriptors and configs are immutable: identical puts are idempotent. */
   putSession(session: SessionDescriptor): Promise<void>;
   getSession(sessionId: string): Promise<SessionDescriptor | null>;
   putConfig(config: ImmutableRunConfig): Promise<void>;
   getConfig(configId: string): Promise<ImmutableRunConfig | null>;
+  /**
+   * Optional capability: pages through every session descriptor. An adapter
+   * that cannot enumerate leaves it undefined, so check before calling.
+   *
+   * The order is oldest first: ascending by the instant `createdAt` names,
+   * ties broken by `id` in Unicode code point order (`compareSessionOrder`).
+   * Descriptors are immutable, so that order never changes, and a session
+   * that exists for the whole of a traversal is returned exactly once. A
+   * session put while a traversal is under way is returned if it sorts after
+   * the page already read and is otherwise missed by that traversal; nothing
+   * is ever returned twice.
+   */
+  listSessions?(options?: SessionListOptions): Promise<SessionListPage>;
+}
+
+/** Orders two ids by Unicode code point, which is also UTF-8 byte order. */
+function compareCodePoints(left: string, right: string): number {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    let a = left.charCodeAt(index);
+    let b = right.charCodeAt(index);
+    if (a === b) continue;
+    // UTF-16 puts surrogates (astral characters) below U+E000..U+FFFF; move
+    // them above so code units compare the way code points do.
+    if (a >= 0xd800 && b >= 0xd800) {
+      a += a >= 0xe000 ? -0x800 : 0x2000;
+      b += b >= 0xe000 ? -0x800 : 0x2000;
+    }
+    return a - b;
+  }
+  return left.length - right.length;
+}
+
+/**
+ * The listing order of `SessionCatalog.listSessions()`: negative when `left`
+ * is listed before `right`. Compares the instants the two `createdAt` values
+ * name, not their text, then the ids by code point.
+ */
+export function compareSessionOrder(
+  left: Pick<SessionDescriptor, "id" | "createdAt">,
+  right: Pick<SessionDescriptor, "id" | "createdAt">,
+): number {
+  const byTime = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+  return byTime !== 0 ? byTime : compareCodePoints(left.id, right.id);
+}
+
+// `<createdAt in ms, canonical decimal>:<id>`. One spelling per position, so
+// a cursor that was edited or made up does not parse as some other one.
+const SESSION_CURSOR = /^(0|-?[1-9]\d*):([\s\S]+)$/;
+
+/**
+ * Sorts descriptors into listing order and cuts one page: the paging half of
+ * `listSessions()` for an adapter that can enumerate its descriptors. Pass
+ * every descriptor of the catalog, not a subset. The cursor it issues names
+ * the page's last session, so a later page is unaffected by sessions put in
+ * the meantime. The returned descriptors are the ones passed in; an adapter
+ * that holds them must copy.
+ *
+ * Throws `TypeError` for a `limit` that is not a positive safe integer
+ * (`null` included; only an omitted `limit` means the default), and for a
+ * cursor this function did not issue for these descriptors: one that is not
+ * a string, is not in the canonical form, or names no session among them.
+ * Descriptors are never deleted, so a cursor that was issued keeps working.
+ */
+export function selectSessionPage(
+  sessions: Iterable<SessionDescriptor>,
+  options: SessionListOptions = {},
+): SessionListPage {
+  const limit =
+    options.limit === undefined ? DEFAULT_SESSION_PAGE_SIZE : options.limit;
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new TypeError("session list limit must be a positive safe integer");
+  }
+  const all = [...sessions];
+  let position: SessionDescriptor | null = null;
+  if (options.cursor !== undefined) {
+    const match =
+      typeof options.cursor === "string"
+        ? SESSION_CURSOR.exec(options.cursor)
+        : null;
+    const instant = match === null ? Number.NaN : Number(match[1]);
+    position =
+      all.find(
+        (session) =>
+          session.id === match?.[2] &&
+          Date.parse(session.createdAt) === instant,
+      ) ?? null;
+    if (position === null) {
+      throw new TypeError("session list cursor is not valid");
+    }
+  }
+  const after = position;
+  const ordered = all
+    .filter(
+      (session) => after === null || compareSessionOrder(session, after) > 0,
+    )
+    .sort(compareSessionOrder);
+  const page = ordered.slice(0, limit);
+  const last = page.at(-1);
+  return {
+    sessions: page,
+    nextCursor:
+      ordered.length > limit && last !== undefined
+        ? `${Date.parse(last.createdAt)}:${last.id}`
+        : null,
+  };
 }
 
 export class MemorySessionCatalog implements SessionCatalog {
@@ -157,6 +287,13 @@ export class MemorySessionCatalog implements SessionCatalog {
   async getSession(sessionId: string): Promise<SessionDescriptor | null> {
     const session = this.sessions.get(sessionId);
     return session === undefined ? null : cloneJson(session);
+  }
+
+  async listSessions(
+    options: SessionListOptions = {},
+  ): Promise<SessionListPage> {
+    const page = selectSessionPage(this.sessions.values(), options);
+    return { ...page, sessions: page.sessions.map(cloneJson) };
   }
 
   async putConfig(config: ImmutableRunConfig): Promise<void> {

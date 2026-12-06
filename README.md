@@ -306,8 +306,12 @@ next model call with a `limited` outcome that names the bound, and fails
 rather than count an unpriced call as free, including a call lost to a crash.
 `markConfigChanges` and `fingerprintContext` add fields to
 `model.call.started` that record a changed config and which layer of the
-prompt prefix changed. Read [docs/GUARDS.md](docs/GUARDS.md) for the events, the
-transcript while a call is held, and every crash case.
+prompt prefix changed. A fifth option, `completeOnReceipt`, lets a tool end
+the run: when every call of a turn succeeded and a receipt is marked
+`completesRun: true`, the loop appends the tool results and returns
+`completed` without paying for one more model call. Read
+[docs/GUARDS.md](docs/GUARDS.md) for the events, the transcript while a call
+is held, and every crash case.
 
 ## Prompt caching
 
@@ -543,8 +547,9 @@ The page is a disposable projection — the raw events remain authoritative. See
     never read as permission.
 16. **Unknown is not zero, and "not evaluated" is not "failed".** A cost
     budget fails the run rather than count an unpriced model call as free,
-    and the telemetry summary counts the calls that reported no cost so its
-    total is not mistaken for a complete one.
+    and the telemetry summary counts the same calls as unpriced, by the
+    budget's own definition, so its total is not mistaken for a complete
+    one.
     Cache figures leave out a call whose accounting is unknown instead of
     guessing. An evaluator that could not reach a verdict records exactly
     that, so one crashed judge cannot drag down an aggregate.
@@ -597,14 +602,17 @@ const model: ModelInvoker = {
 };
 ```
 
-One provider difference is unavoidable and enforced by their APIs: **Anthropic**
-accepts an image directly inside the tool result, so this just works. **OpenAI**
-(Chat Completions and Responses) cannot put an image in a tool message, so the
-tool result stays text ("screenshot captured") and your handler relays the image
-as a following `user` message — where inlining turns it into a data-URL image
-part. If you skip resolution entirely, the encoders throw (or emit an explicit
-`[unencodable …]` placeholder under `{ unencodable: "describe" }`) rather than
-silently dropping the image.
+One provider difference is enforced by the APIs: **Anthropic** accepts an image
+directly inside the tool result, so this just works. A **Chat Completions**
+tool message (OpenAI and OpenRouter) carries text only, so the image has to
+follow in a `user` message. Pass `{ toolResultImages: "relay" }` to
+`toOpenAIChatInput` and the encoder does that: the tool message keeps its text
+with a marker where the image stood, and the image is attached to one user
+message after the turn's last tool message. Without the option the encode
+throws, as before. `toOpenAIInput` (Responses) also throws on an image in a
+tool result. If you skip resolution entirely, the encoders throw (or emit an
+explicit `[unencodable …]` placeholder under `{ unencodable: "describe" }`)
+rather than silently dropping the image.
 
 Images are sent as a real `image_url`/`input_image`, not base64 text, so the
 provider processes them as images. Pass `{ imageDetail: "low" }` to
@@ -681,6 +689,16 @@ runtime, implement the small persistence and execution ports. Run
 `checkHarnessStorage()` and `checkOrchestration()` against isolated adapter
 namespaces. Runtime-created IDs, timestamps, and SHA-256 hashing are also
 injectable through `RuntimeServices`.
+
+A catalog can list its sessions, so a viewer or an operator tool does not
+have to know how an adapter lays out its files. `listSessions()` is an
+optional method of the `SessionCatalog` port, implemented by the memory and
+filesystem catalogs, and pages oldest first:
+
+```ts
+const page = await storage.sessions.listSessions?.({ limit: 50 });
+// { sessions: SessionDescriptor[], nextCursor: string | null }
+```
 
 `JsonlJournalStore` remains single-instance. It heals a torn tail line left by
 a crash and caches its tail so appends stay O(1), but multiple writers require

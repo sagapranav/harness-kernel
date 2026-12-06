@@ -100,6 +100,11 @@ Each rule is short. The reason is in the linked document.
   keep each record under its own data key so its evidence does not leak into
   the model's context.
 
+- Never treat a tool call id as unique across a journal. Providers reuse
+  ids from turn to turn; a call is identified by the message that issued
+  it, and a fact recorded by call id belongs to the latest issuance before
+  it ([docs/EVENTS.md](docs/EVENTS.md#actions)).
+
 ### The loop and its guards ([docs/GUARDS.md](docs/GUARDS.md))
 
 - Never remove the loop's expected-head compare-and-append or write to a
@@ -129,6 +134,13 @@ Each rule is short. The reason is in the linked document.
   That covers a call lost to a crash and a response that was rejected, both
   of which the provider may have billed. The telemetry summary's `costUsd` is
   a lower bound whenever `unpricedModelCalls` is above zero.
+- Never let the telemetry projection and the budget disagree about which
+  calls are unpriced. With no pricing hook, `unpricedModelCalls` equals
+  `measureBudgetUsage(events).unpriced.length` and the two `costUsd` figures
+  are equal; an invocation that threw is free to both and is counted in
+  `thrownModelCalls`. A change to one side changes the other, and
+  `test/loop-guards.test.ts` checks them against each other at every point
+  of a journal.
 - Never let a diagnostic fail a run. A context that cannot be fingerprinted
   is journaled with `fingerprintError` and the model call proceeds.
 - Never journal a marker that can exist without the event it describes. A
@@ -136,6 +148,10 @@ Each rule is short. The reason is in the linked document.
   config, not a separate event a crash could leave behind.
 - Never measure a budget from process memory. Usage is derived from the
   journal so it survives crashes and continuations.
+- Never complete a run on a receipt's `completesRun` past a call of the same
+  turn that did not succeed, or once anything context-visible follows the
+  turn. Only `completeOnReceipt` makes the mark mean anything, and recovery
+  decides from the journal by the same rule as the live loop.
 
 ### Providers and caching ([docs/CACHING.md](docs/CACHING.md))
 
@@ -224,7 +240,8 @@ Each rule is short. The reason is in the linked document.
 - Preserve stable semantic content as canonical blocks.
 - Preserve unsupported content as a `provider` block or artifact.
 - Record requested model, served model, usage, request ID, latency, stop reason,
-  and provider errors where available.
+  and provider errors where available, and the upstream provider when the
+  response comes through an aggregator that names it.
 - Say what `inputTokens` contains: use a built-in provider name or set
   `usage.inputAccounting` to `cache_inclusive` or `cache_exclusive`.
 - Either honour `cache` hints in the encoder or throw when given them.

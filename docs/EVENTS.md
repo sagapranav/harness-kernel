@@ -52,8 +52,9 @@ ignored by projections that do not understand them.
 
 The loop writes the three guard events (`authorization.decided`,
 `authorization.requested`, `budget.exceeded`) only when the matching
-`runAgentLoop()` option is set; see [Loop guards](#loop-guards). The other
-two guards add fields to `model.call.started` instead of events. The loop
+`runAgentLoop()` option is set; see [Loop guards](#loop-guards). Two more
+guards add fields to `model.call.started` instead of events, and
+`completeOnReceipt` adds a field to the `run.completed` outcome. The loop
 never writes the four run-record events; a host appends them with the
 builders in [Run record](#run-record). None of the seven is context-visible,
 so `projectContext()` and readers that predate them are unaffected.
@@ -101,6 +102,26 @@ An action has two records:
 `unknown` is intentionally distinct from `failed`. It normally triggers a
 reconciliation step rather than a blind retry.
 
+A tool call id identifies a call only within the assistant message that
+issued it. Some providers reuse ids from turn to turn (`call_0` every
+turn), so the kernel never treats an id as unique across a journal:
+
+- A fact journaled by call id (a tool result, an authorization decision or
+  request) belongs to the latest issuance of that id before it. A fact that
+  names an `invocationId` belongs to the call that invocation ran.
+- `inspectActionState()` and crash recovery therefore see the second
+  `call_0` as a call that has not started, whatever happened to the first.
+- `projectContext()` keeps the latest tool result per issuance, so a later
+  turn's result does not replace an earlier turn's.
+- `ActionInvocation.idempotencyKey` is `<sessionId>:<callId>` for the first
+  issuance of an id in a session and `<sessionId>:<callId>#<n>` for the
+  n-th, so an executor that deduplicates on it does not answer the second
+  call with the first call's result. `invocationId` is always unique.
+
+A reader that joins results to calls by id alone must apply the same rule.
+For a session whose ids are unique, which is every session where the
+provider issues fresh ids, nothing above changes any event or outcome.
+
 At loop startup, the kernel inspects raw events before calling the model
 (`inspectActionState()`) and repairs each crash boundary:
 
@@ -118,6 +139,10 @@ At loop startup, the kernel inspects raw events before calling the model
   turn is re-invoked — the response was lost before it became durable.
 - A finished no-tool-call turn whose `run.completed` append was lost is
   replayed from the recorded stop reason without re-invoking the model.
+- With `completeOnReceipt`, a tool turn that settled with a receipt marked
+  `completesRun`, and whose `run.completed` append was lost, is completed
+  from the journaled receipts without re-invoking the model
+  ([GUARDS.md](GUARDS.md#crash-cases-for-run-completion)).
 
 When a reconciled receipt supersedes an earlier `pending` result, the raw
 journal keeps both receipts, but `projectContext()` keeps only the latest
@@ -244,8 +269,26 @@ response the loop rejected as a protocol error gains `responseTelemetry`,
 the response's real telemetry when that part is sound and `null` when it is
 not. `telemetry` keeps the zero placeholder older readers expect.
 
+`model.call.completed`, from 0.3.1: `telemetry` may carry
+`upstreamProvider`, the upstream an aggregator says served the call, and
+`telemetry.providerMetadata.costDetails`, OpenRouter's cost breakdown. Both
+are optional and are written by `fromOpenAIChatCompletion()` only when the
+response reports them ([PROVIDERS.md](PROVIDERS.md#normalization)). The loop
+does not inspect either: telemetry from another adapter that carries some
+other value under `upstreamProvider` is journaled as it is, so a reader
+treats anything but a string as "not reported".
+
+`action.completed`, from 0.3.1: `receipt` may carry `completesRun: true`, an
+executor's statement that this result ends the run. It is journaled with the
+receipt whatever the loop's options are, and acted on only under
+`completeOnReceipt` ([GUARDS.md](GUARDS.md#5-run-completion-by-a-tool)).
+
 `run.completed`:
 
+- A `completed` outcome gains `completedByCallIds` (the tool call IDs whose
+  receipts were marked `completesRun`, in source order) when a tool result
+  ended the run under `completeOnReceipt`. A `completed` outcome without it
+  was ended by a model turn with no tool calls.
 - A `checkpointed` outcome gains `awaiting: "authorization"` and
   `heldCallIds` (the held tool call IDs) when the gate is holding calls.
 - A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`, or

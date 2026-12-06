@@ -4,6 +4,112 @@ The kernel changes by addition. Unless an entry says otherwise, existing
 events, fields, and default behavior are unchanged, and journals written by an
 earlier version read the same.
 
+## 0.3.1 — 2026-12-05
+
+Follow-ups from the first agent runs built on 0.3.0. Every loop and encoder
+addition is opt-in: with no new option set, the loop appends the events it
+did in 0.3.0 and every encoder's output is the same. The one exception is a
+session whose provider reuses tool call ids from turn to turn, which did not
+work before and is fixed below.
+
+### Added
+
+- **Session listing** ([docs/STORAGE.md](docs/STORAGE.md#listing-sessions)).
+  `SessionCatalog` has an optional `listSessions({ limit?, cursor? })` that
+  pages every descriptor oldest first: by the instant `createdAt` names, then
+  by `id` in code point order. `MemorySessionCatalog` and
+  `FileSessionCatalog` implement it. `selectSessionPage()`,
+  `compareSessionOrder()`, and `DEFAULT_SESSION_PAGE_SIZE` are exported for
+  adapter authors. A cursor that is malformed or names no session, and a
+  `limit` that is not a positive safe integer, throw.
+  `checkSessionCatalog()` checks the listing of an adapter that has one and
+  otherwise reports a check with the new `ConformanceCheck.skipped` and
+  `note` fields instead of passing silently.
+- **OpenRouter response metadata**
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#normalization)).
+  `fromOpenAIChatCompletion()` records the response's top-level `provider`
+  as the new optional `ModelTelemetry.upstreamProvider`, and
+  `usage.cost_details` as `telemetry.providerMetadata.costDetails`. Both
+  were previously only in the raw snapshot. `costUsd` is unchanged. The loop
+  does not validate the new field, so telemetry that carries another value
+  under that name runs as it did in 0.3.0.
+- **Tool-result images on Chat Completions**
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#relaying-tool-result-images-on-chat-completions)).
+  `toOpenAIChatInput()` takes `toolResultImages: "relay"`: a tool result
+  that contains an image keeps its text in the tool message, with a marker
+  where each image stood, and the images are attached to one user message
+  after the turn's last tool message. The default, `"reject"`, is the
+  earlier behavior: the encode throws. `ToolResultImageMode` is exported.
+  `toAnthropicInput()` and `toOpenAIInput()` throw if given the option.
+  docs/PROVIDERS.md now states, per API and with sources, where an image
+  may appear inside a tool result.
+- **Run completion by a tool**
+  ([docs/GUARDS.md](docs/GUARDS.md#5-run-completion-by-a-tool)). A new loop
+  option, `completeOnReceipt`, lets a `succeeded` receipt marked with the
+  new `ActionReceipt.completesRun` end the run: the loop appends the tool
+  results as usual and returns `completed` with `completedByCallIds`,
+  without another model call. The run is not completed past a call of the
+  same turn that failed, was denied, is pending or unknown, or is held for
+  authorization. Crash recovery applies the same rule from the journal, so
+  a crash after the receipt and before `run.completed` resumes without a
+  model call. Without the option the flag is journaled and ignored.
+
+### Changed
+
+- `LoopOutcome`'s `completed` variant has an optional `completedByCallIds`,
+  present only when a tool result ended the run.
+- `telemetryProjection` is version 3, and its cost figures now mean what
+  the loop's budget means
+  ([docs/CACHING.md](docs/CACHING.md#cost-figures)). This is the one change
+  in this version to the meaning of an existing figure; stored version 2
+  snapshots are rebuilt from the journal.
+  - `unpricedModelCalls` no longer counts a model invocation that threw,
+    which the budget treats as free. Those are counted in the new
+    `thrownModelCalls`. In 0.3.0 a single retried network error made the
+    count non-zero and `costUsd` read as a lower bound when it was complete.
+  - `unpricedModelCalls` now counts a call lost to a crash
+    (`model.call.interrupted`, phase `invoke`) and a `model.call.completed`
+    event with no telemetry, as the budget does.
+  - `costUsd` includes the cost of a rejected response journaled with
+    `responseTelemetry`, as the budget does, and a `costUsd` that is not a
+    non-negative finite number is left out and counted as unpriced. The
+    loop never journals such a value, so every journal the loop wrote
+    without a rejected response gives the same `costUsd` as before.
+  - `lastModelCallThrown` is new fold bookkeeping, not a metric.
+  - With no pricing hook, `unpricedModelCalls` equals
+    `measureBudgetUsage(events).unpriced.length` and `costUsd` equals
+    `measureBudgetUsage(events).costUsd` at every point of a journal.
+
+### Fixed
+
+- `createChatCompletionStreamAccumulator()` kept only the `type`, `format`,
+  `signature`, `data`, `id`, and `text` of a streamed `reasoning_details`
+  entry and dropped every other field, so a streamed `reasoning.summary`
+  lost its `summary` and the accumulated response differed from the
+  non-streaming one. It now keeps every field. `text` and `summary` are
+  concatenated across fragments; any other field takes the latest whole
+  value. Two details of different `type` that share an `index` stay two
+  details. The new `reasoningDetailDeltaFields` option names further fields
+  a provider streams in pieces; `REASONING_DETAIL_DELTA_FIELDS` is the
+  default. A key named `__proto__` is kept as data, and a delta field whose
+  pieces are not all strings throws instead of losing one of them.
+- **Tool call ids reused across turns.** Some providers name their call
+  `call_0` on every turn. The kernel keyed calls by id across the whole
+  journal, so with such a provider:
+  - `projectContext()` kept only the last result for the id, leaving every
+    earlier turn's call without a result in the context;
+  - after a crash that followed the second assistant message, recovery took
+    the new call for the old, already-started one and never executed it;
+  - a denial of the first call was applied to the second;
+  - the ATIF export wrote the second result over the first;
+  - both calls had the same `idempotencyKey`.
+
+  A call is now identified by the message that issued it
+  ([docs/EVENTS.md](docs/EVENTS.md#actions)). The n-th issuance of an id in
+  a session has the idempotency key `<sessionId>:<callId>#<n>`; the first
+  keeps `<sessionId>:<callId>`. Sessions whose ids are unique, which this
+  bug did not affect, produce the same events and outcomes as before.
+
 ## 0.3.0 — 2026-12-05
 
 Everything in this version is opt-in. With no new option set, the loop

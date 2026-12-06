@@ -89,8 +89,23 @@ export interface AnthropicEncodeOptions extends ProviderEncodeOptions {
   cache?: CacheHints;
 }
 
+/**
+ * What `toOpenAIChatInput()` does with an image inside a tool result. A Chat
+ * Completions tool message carries text only.
+ *
+ * - `"reject"` (default): the image is unencodable there. The encode throws,
+ *   or under `unencodable: "describe"` leaves a placeholder.
+ * - `"relay"`: the tool message keeps its text, with a numbered marker where
+ *   each image stood, and the images are attached to one `user` message
+ *   placed after the last tool message of that turn, each under a label
+ *   naming its number and tool call.
+ */
+export type ToolResultImageMode = "reject" | "relay";
+
 export interface OpenAIChatEncodeOptions extends ProviderEncodeOptions {
   cache?: CacheHints;
+  /** See `ToolResultImageMode`. Omitted means `"reject"`. */
+  toolResultImages?: ToolResultImageMode;
 }
 
 export interface ToolEncodeOptions {
@@ -606,7 +621,15 @@ export function fromOpenAIChatCompletion(
         cacheWriteTokens: tokenCount(promptDetails.cache_write_tokens),
         reasoningTokens: tokenCount(completionDetails.reasoning_tokens),
       },
-      providerMetadata: compactProviderTelemetry(root),
+      providerMetadata: {
+        ...compactProviderTelemetry(root),
+        // OpenRouter's breakdown of the cost (upstream inference cost and
+        // the like), kept exactly as reported. `costUsd` stays `usage.cost`.
+        ...(typeof usage.cost_details === "object" &&
+        usage.cost_details !== null
+          ? { costDetails: usage.cost_details }
+          : {}),
+      },
       // OpenRouter reports the request cost inside usage.
       ...(typeof usage.cost === "number" &&
       Number.isFinite(usage.cost) &&
@@ -614,6 +637,11 @@ export function fromOpenAIChatCompletion(
         ? { costUsd: usage.cost }
         : {}),
       ...optionalString("servedModel", string(root.model)),
+      // An aggregator names the upstream that served the call at the top
+      // level of the response (OpenRouter: `"provider": "Anthropic"`).
+      ...(typeof root.provider === "string" && root.provider.length > 0
+        ? { upstreamProvider: root.provider }
+        : {}),
       ...optionalString("requestId", options.requestId ?? string(root.id)),
     },
   };
@@ -862,10 +890,11 @@ function dataUrl(mediaType: string, base64: string): string {
  * `providerMetadata.inlineBase64`; blocks that already have inline or native
  * provider data are left untouched. Call it in a ModelInvoker before
  * toAnthropicInput()/toOpenAIInput()/toOpenAIChatInput() when a session may
- * carry tool-produced images. Note: the OpenAI APIs cannot place an image
- * inside a tool result, so an image returned by a tool must be relayed to
- * those providers as a following user message; Anthropic accepts it in the
- * tool result directly.
+ * carry tool-produced images. Anthropic accepts an image in the tool result
+ * directly. A Chat Completions tool message carries text only, so there the
+ * image has to follow in a user message: `toOpenAIChatInput()` does that
+ * with `toolResultImages: "relay"`, and otherwise throws. `toOpenAIInput()`
+ * also throws on an image inside a tool result. See docs/PROVIDERS.md.
  */
 export async function inlineArtifactBytes(
   messages: CanonicalMessage[],
@@ -912,7 +941,11 @@ function openAIResultOutput(
             block,
             mode,
             block.type === "image"
-              ? `${provider} cannot place an image in a tool result; relay tool-produced images as a user message`
+              ? `${provider} cannot place an image in a tool result; relay tool-produced images as a user message${
+                  provider === "openai-chat"
+                    ? ' (toOpenAIChatInput does this with toolResultImages: "relay")'
+                    : ""
+                }`
               : `${provider} tool-result encoding requires text-only content or an application resolver`,
           ),
     )
@@ -1162,6 +1195,13 @@ export function toOpenAIInput(
   if ((options as { cache?: unknown }).cache !== undefined) {
     throw new TypeError(
       "toOpenAIInput does not place cache breakpoints; use toOpenAIChatInput or toAnthropicInput",
+    );
+  }
+  if (
+    (options as { toolResultImages?: unknown }).toolResultImages !== undefined
+  ) {
+    throw new TypeError(
+      "toOpenAIInput does not relay tool-result images; toolResultImages is an option of toOpenAIChatInput",
     );
   }
   assertCanonicalForEncoding("openai", messages);
@@ -1458,6 +1498,13 @@ export function toAnthropicInput(
 ): AnthropicInput | AnthropicCachedInput {
   const mode = encodeMode(options);
   const hints = cacheHints(options);
+  if (
+    (options as { toolResultImages?: unknown }).toolResultImages !== undefined
+  ) {
+    throw new TypeError(
+      "toAnthropicInput places an image inside its tool_result and has no relay; toolResultImages is an option of toOpenAIChatInput",
+    );
+  }
   assertCanonicalForEncoding("anthropic", messages);
   const systemParts: string[] = [];
   for (const source of messages.filter(
@@ -1700,8 +1747,26 @@ export function toOpenAIChatInput(
   const mode = encodeMode(options);
   const detail = imageDetail(options);
   const hints = cacheHints(options);
+  if (
+    options.toolResultImages !== undefined &&
+    options.toolResultImages !== "reject" &&
+    options.toolResultImages !== "relay"
+  ) {
+    throw new TypeError('toolResultImages must be "reject" or "relay"');
+  }
+  const relay = options.toolResultImages === "relay";
   assertCanonicalForEncoding("openai-chat", messages);
   const wire: UnknownRecord[] = [];
+  // Images taken out of the tool results of the turn being encoded. Every
+  // tool message answering one assistant turn must directly follow it, so
+  // the user message that carries them waits until that run of tool
+  // messages has ended.
+  let relayed: UnknownRecord[] = [];
+  const flushRelay = (): void => {
+    if (relayed.length === 0) return;
+    wire.push({ role: "user", content: relayed });
+    relayed = [];
+  };
 
   for (const source of messages) {
     if (source.role === "tool") {
@@ -1714,14 +1779,57 @@ export function toOpenAIChatInput(
             "tool messages must contain tool_result blocks",
           );
         }
+        if (!relay) {
+          wire.push({
+            role: "tool",
+            tool_call_id: block.toolCallId,
+            content: openAIResultOutput(block.content, mode, "openai-chat"),
+          });
+          continue;
+        }
+        const text = block.content.map((part) => {
+          if (part.type !== "image") {
+            return openAIResultOutput([part], mode, "openai-chat");
+          }
+          const base64 = inlineBase64Of(part);
+          if (base64 === null) {
+            return unencodableText(
+              "openai-chat",
+              part,
+              mode,
+              "a tool-result image can be relayed only once inlineArtifactBytes() has resolved its bytes",
+            );
+          }
+          const number = relayed.length / 2 + 1;
+          relayed.push(
+            {
+              type: "text",
+              text:
+                `Image ${number} from the result of tool call ${block.toolCallId}` +
+                (block.name === undefined ? "" : ` (${block.name})`) +
+                (part.alt === undefined || part.alt.length === 0
+                  ? ":"
+                  : `, described as: ${part.alt}`),
+            },
+            {
+              type: "image_url",
+              image_url: {
+                url: dataUrl(part.artifact.mediaType, base64),
+                ...(detail === undefined ? {} : { detail }),
+              },
+            },
+          );
+          return `[image ${number}: attached to the following user message]`;
+        });
         wire.push({
           role: "tool",
           tool_call_id: block.toolCallId,
-          content: openAIResultOutput(block.content, mode, "openai-chat"),
+          content: text.join("\n"),
         });
       }
       continue;
     }
+    flushRelay();
 
     if (source.role === "assistant") {
       const text: string[] = [];
@@ -1821,6 +1929,7 @@ export function toOpenAIChatInput(
     );
     wire.push({ role: source.role, content: text.join("\n") });
   }
+  flushRelay();
 
   if (hints !== null) {
     if (hints.system !== undefined) {
@@ -1957,6 +2066,27 @@ export async function* sseJsonEvents(
   if (data.length > 0 && data !== "[DONE]") yield JSON.parse(data) as unknown;
 }
 
+/**
+ * The `reasoning_details` fields a provider streams as text deltas, which the
+ * accumulator concatenates: `text` of a `reasoning.text` detail and `summary`
+ * of a `reasoning.summary` detail. Every other field is taken whole.
+ */
+export const REASONING_DETAIL_DELTA_FIELDS: readonly string[] = [
+  "text",
+  "summary",
+];
+
+export interface ChatCompletionStreamAccumulatorOptions {
+  /**
+   * String fields of a `reasoning_details` entry that arrive as deltas and
+   * are concatenated across the fragments of one detail. Defaults to
+   * `REASONING_DETAIL_DELTA_FIELDS`. Every field not named here is kept
+   * whole, the latest fragment's value replacing an earlier one, so name a
+   * field here when a provider streams it in pieces.
+   */
+  reasoningDetailDeltaFields?: readonly string[];
+}
+
 export interface ChatCompletionStreamAccumulator {
   /** Feed one parsed chunk; returns the semantic deltas it contained. */
   push(chunk: unknown): ModelStreamEvent[];
@@ -1979,9 +2109,34 @@ interface StreamChoiceState {
   finishReason: string | null;
   content: string | null;
   reasoning: string | null;
-  reasoningDetails: Map<number, UnknownRecord>;
+  /** Accumulated details per `index`, in the order each first arrived. */
+  reasoningDetails: Map<number, UnknownRecord[]>;
+  /** Per `index`, the detail the latest fragment went to. */
+  openReasoningDetail: Map<number, UnknownRecord>;
   toolCalls: Map<number, StreamToolCallState>;
   completed: boolean;
+}
+
+/**
+ * Sets an own data property whatever the key is. Plain assignment to
+ * `__proto__` changes the object's prototype instead of storing the value,
+ * which would drop a field a provider sent under that name.
+ */
+function setOwn(target: UnknownRecord, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function jsonTypeName(value: unknown): string {
+  return value === null
+    ? "null"
+    : Array.isArray(value)
+      ? "array"
+      : typeof value;
 }
 
 /**
@@ -1990,7 +2145,20 @@ interface StreamChoiceState {
  * emitting canonical stream events for live projections. The journal should
  * record only the accumulated response, never individual deltas.
  */
-export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAccumulator {
+export function createChatCompletionStreamAccumulator(
+  options: ChatCompletionStreamAccumulatorOptions = {},
+): ChatCompletionStreamAccumulator {
+  const deltaFields = options.reasoningDetailDeltaFields;
+  if (
+    deltaFields !== undefined &&
+    (!Array.isArray(deltaFields) ||
+      deltaFields.some((field) => typeof field !== "string"))
+  ) {
+    throw new TypeError(
+      "reasoningDetailDeltaFields must be an array of strings",
+    );
+  }
+  const concatenated = new Set(deltaFields ?? REASONING_DETAIL_DELTA_FIELDS);
   let envelope: UnknownRecord | null = null;
   let usage: unknown;
   const choices = new Map<number, StreamChoiceState>();
@@ -2003,6 +2171,7 @@ export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAcc
       content: null,
       reasoning: null,
       reasoningDetails: new Map(),
+      openReasoningDetail: new Map(),
       toolCalls: new Map(),
       completed: false,
     };
@@ -2054,27 +2223,68 @@ export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAcc
             events.push({ type: "reasoning_delta", text: reasoningDelta });
           }
         }
-        // Accumulate opaque reasoning_details verbatim, merging by index:
-        // text concatenates, signatures/data/format/id are captured as they
-        // arrive (typically in the final fragment).
+        // Accumulate opaque reasoning_details verbatim. Fragments of one
+        // detail share an index and a type: the delta fields (text, summary)
+        // concatenate, and every other field, known to the kernel or not, is
+        // kept as it arrives (signatures and encrypted data typically come in
+        // the final fragment). A fragment of another type at an index already
+        // in use is a different detail and never overwrites the first.
         let detailText = "";
         for (const detailValue of list(delta.reasoning_details)) {
           const detail = record(detailValue);
           const detailIndex = Number.isSafeInteger(detail.index)
             ? (detail.index as number)
             : 0;
-          const accumulated = state.reasoningDetails.get(detailIndex) ?? {};
-          for (const field of ["type", "format", "signature", "data", "id"]) {
-            if (detail[field] !== undefined) accumulated[field] = detail[field];
+          const sameIndex = state.reasoningDetails.get(detailIndex) ?? [];
+          // A fragment that names no type (a trailing signature, say)
+          // continues the detail the previous fragment at this index went to.
+          let accumulated: UnknownRecord | undefined;
+          if (typeof detail.type !== "string") {
+            accumulated = state.openReasoningDetail.get(detailIndex);
+          } else {
+            for (let at = sameIndex.length - 1; at >= 0; at -= 1) {
+              const candidate = sameIndex[at]!;
+              if (
+                typeof candidate.type !== "string" ||
+                candidate.type === detail.type
+              ) {
+                accumulated = candidate;
+                break;
+              }
+            }
           }
-          if (typeof detail.text === "string") {
-            accumulated.text =
-              (typeof accumulated.text === "string" ? accumulated.text : "") +
-              detail.text;
-            detailText += detail.text;
+          if (accumulated === undefined) {
+            accumulated = {};
+            sameIndex.push(accumulated);
+            state.reasoningDetails.set(detailIndex, sameIndex);
           }
+          state.openReasoningDetail.set(detailIndex, accumulated);
+          for (const [field, value] of Object.entries(detail)) {
+            if (field === "index" || value === undefined) continue;
+            const prior = Object.hasOwn(accumulated, field)
+              ? accumulated[field]
+              : undefined;
+            if (value === null) {
+              // A null is a placeholder for a value still to come; it never
+              // erases one that already arrived.
+              if (prior === undefined) setOwn(accumulated, field, null);
+            } else if (!concatenated.has(field)) {
+              setOwn(accumulated, field, value);
+            } else if (prior === undefined || prior === null) {
+              setOwn(accumulated, field, value);
+            } else if (typeof prior === "string" && typeof value === "string") {
+              setOwn(accumulated, field, prior + value);
+            } else {
+              // A delta field is joined from string pieces. A piece of any
+              // other type cannot be joined, and replacing what arrived
+              // before it would lose that silently.
+              throw new TypeError(
+                `reasoning_details[${detailIndex}].${field} is a delta field: a piece of type ${jsonTypeName(value)} cannot be joined to one of type ${jsonTypeName(prior)}`,
+              );
+            }
+          }
+          if (typeof detail.text === "string") detailText += detail.text;
           accumulated.index = detailIndex;
-          state.reasoningDetails.set(detailIndex, accumulated);
         }
         if (reasoningDelta === undefined && primary && detailText.length > 0) {
           events.push({ type: "reasoning_delta", text: detailText });
@@ -2150,7 +2360,7 @@ export function createChatCompletionStreamAccumulator(): ChatCompletionStreamAcc
               : {
                   reasoning_details: [...state.reasoningDetails.entries()]
                     .sort((left, right) => left[0] - right[0])
-                    .map(([, detail]) => detail),
+                    .flatMap(([, details]) => details),
                 }),
             ...(state.toolCalls.size === 0
               ? {}

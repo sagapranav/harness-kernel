@@ -7,8 +7,11 @@ import {
   fromOpenAIResponse,
   inlineArtifactBytes,
   MemoryArtifactStore,
+  MemoryJournalStore,
   nowIso,
   ProviderEncodingError,
+  REASONING_DETAIL_DELTA_FIELDS,
+  runAgentLoop,
   sseJsonEvents,
   toAnthropicInput,
   toOpenAIChatInput,
@@ -1045,4 +1048,726 @@ test("streaming accumulates reasoning_details with a trailing signature", () => 
     block?.type === "reasoning" ? block.details?.[0]?.signature : null,
     "SIG_FINAL",
   );
+});
+
+/**
+ * Fixture: one OpenRouter generation from an OpenAI reasoning model, as its
+ * stream chunks and as the non-streaming response for the same output. The
+ * reasoning summary arrives in pieces under `summary`; the encrypted item
+ * arrives whole. `annotations` stands for a field the kernel has no name for.
+ */
+const SUMMARY_DETAILS = [
+  {
+    type: "reasoning.summary",
+    summary: "**Checking the logs**\n\nThe error starts at 09:14.",
+    id: "rs_0a1b",
+    format: "openai-responses-v1",
+    index: 0,
+    annotations: { effort: "medium", parts: 1 },
+  },
+  {
+    type: "reasoning.encrypted",
+    data: "gAAAAABencryptedpayload==",
+    id: "rs_0a1b",
+    format: "openai-responses-v1",
+    index: 1,
+  },
+];
+const SUMMARY_NON_STREAMING = {
+  id: "gen-summary-1",
+  provider: "OpenAI",
+  model: "openai/gpt-5-mini",
+  object: "chat.completion",
+  created: 1780000000,
+  choices: [
+    {
+      index: 0,
+      finish_reason: "stop",
+      native_finish_reason: "completed",
+      logprobs: null,
+      message: {
+        role: "assistant",
+        content: "The deploy at 09:14 broke it.",
+        refusal: null,
+        reasoning: "**Checking the logs**\n\nThe error starts at 09:14.",
+        reasoning_details: SUMMARY_DETAILS,
+      },
+    },
+  ],
+  usage: { prompt_tokens: 40, completion_tokens: 30, total_tokens: 70 },
+};
+function summaryChunk(delta: Record<string, unknown>, finish?: string) {
+  return {
+    id: "gen-summary-1",
+    provider: "OpenAI",
+    model: "openai/gpt-5-mini",
+    object: "chat.completion.chunk",
+    created: 1780000000,
+    choices: [{ index: 0, delta, finish_reason: finish ?? null }],
+  };
+}
+const SUMMARY_STREAM = [
+  summaryChunk({
+    role: "assistant",
+    content: "",
+    reasoning: "**Checking the logs**",
+    reasoning_details: [
+      {
+        type: "reasoning.summary",
+        summary: "**Checking the logs**",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 0,
+      },
+    ],
+  }),
+  summaryChunk({
+    reasoning: "\n\nThe error starts ",
+    reasoning_details: [
+      {
+        type: "reasoning.summary",
+        summary: "\n\nThe error starts ",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 0,
+      },
+    ],
+  }),
+  summaryChunk({
+    reasoning: "at 09:14.",
+    reasoning_details: [
+      {
+        type: "reasoning.summary",
+        summary: "at 09:14.",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 0,
+        annotations: { effort: "medium", parts: 1 },
+      },
+    ],
+  }),
+  summaryChunk({
+    reasoning_details: [
+      {
+        type: "reasoning.encrypted",
+        data: "gAAAAABencryptedpayload==",
+        id: "rs_0a1b",
+        format: "openai-responses-v1",
+        index: 1,
+      },
+    ],
+  }),
+  summaryChunk({ content: "The deploy at 09:14 " }),
+  summaryChunk({ content: "broke it." }),
+  {
+    ...summaryChunk({}, "stop"),
+    usage: { prompt_tokens: 40, completion_tokens: 30, total_tokens: 70 },
+  },
+];
+
+test("a streamed reasoning summary accumulates to the non-streaming response", () => {
+  const accumulator = createChatCompletionStreamAccumulator();
+  const deltas: string[] = [];
+  for (const chunk of SUMMARY_STREAM) {
+    for (const event of accumulator.push(structuredClone(chunk))) {
+      if (event.type === "reasoning_delta") deltas.push(event.text);
+    }
+  }
+  const accumulated = accumulator.response() as typeof SUMMARY_NON_STREAMING;
+  const message = accumulated.choices[0]!.message;
+  // Every field of every detail survives, `summary` joined from its pieces
+  // and the unnamed `annotations` object carried through untouched.
+  assert.deepEqual(message.reasoning_details, SUMMARY_DETAILS);
+  assert.equal(
+    message.reasoning,
+    SUMMARY_NON_STREAMING.choices[0]!.message.reasoning,
+  );
+  assert.equal(
+    message.content,
+    SUMMARY_NON_STREAMING.choices[0]!.message.content,
+  );
+  assert.equal(accumulated.provider, "OpenAI");
+  assert.deepEqual(deltas, [
+    "**Checking the logs**",
+    "\n\nThe error starts ",
+    "at 09:14.",
+  ]);
+
+  // Normalizing either shape gives the same canonical message and usage.
+  let counter = 0;
+  const runtime = {
+    createId: (prefix?: string) => `${prefix ?? "id"}_${(counter += 1)}`,
+    nowIso: () => "2026-01-01T00:00:00.000Z",
+    sha256: async () => "",
+  };
+  const options = { model: "openai/gpt-5-mini", runtime };
+  const fromStream = fromOpenAIChatCompletion(accumulated, options);
+  const direct = fromOpenAIChatCompletion(SUMMARY_NON_STREAMING, options);
+  assert.deepEqual(fromStream.message, direct.message);
+  assert.deepEqual(fromStream.telemetry, direct.telemetry);
+  const reasoning = fromStream.message.content.find(
+    (block) => block.type === "reasoning",
+  );
+  assert.deepEqual(
+    reasoning?.type === "reasoning" ? reasoning.details : null,
+    SUMMARY_DETAILS,
+  );
+  // And the details go back out unchanged on the next request.
+  const [assistant] = toOpenAIChatInput([fromStream.message]);
+  assert.deepEqual(assistant!.reasoning_details, SUMMARY_DETAILS);
+});
+
+test("reasoning detail fragments merge by index and type and never lose a field", () => {
+  const push = (
+    accumulator: ReturnType<typeof createChatCompletionStreamAccumulator>,
+    details: Array<Record<string, unknown>>,
+  ): void => {
+    accumulator.push({
+      id: "g",
+      choices: [{ index: 0, delta: { reasoning_details: details } }],
+    });
+  };
+  const details = (
+    accumulator: ReturnType<typeof createChatCompletionStreamAccumulator>,
+  ): Array<Record<string, unknown>> =>
+    (
+      accumulator.response() as {
+        choices: Array<{
+          message: { reasoning_details: Array<Record<string, unknown>> };
+        }>;
+      }
+    ).choices[0]!.message.reasoning_details;
+
+  // Two details that share an index stay two details: a fragment of another
+  // type does not overwrite the first one's type or fields.
+  const shared = createChatCompletionStreamAccumulator();
+  push(shared, [{ type: "reasoning.summary", summary: "Plan", index: 0 }]);
+  push(shared, [{ type: "reasoning.encrypted", data: "ENC", index: 0 }]);
+  push(shared, [{ type: "reasoning.summary", summary: " B", index: 0 }]);
+  push(shared, [{ type: "reasoning.text", text: "later", index: 1 }]);
+  // A fragment with no type continues the latest detail at its index.
+  push(shared, [{ id: "rs_9", index: 0 }]);
+  assert.deepEqual(details(shared), [
+    { type: "reasoning.summary", summary: "Plan B", index: 0, id: "rs_9" },
+    { type: "reasoning.encrypted", data: "ENC", index: 0 },
+    { type: "reasoning.text", text: "later", index: 1 },
+  ]);
+
+  // A null placeholder is kept until the value arrives and never erases it;
+  // a field that is not a delta field takes the latest whole value.
+  const fields = createChatCompletionStreamAccumulator();
+  push(fields, [
+    {
+      type: "reasoning.text",
+      text: "a",
+      signature: null,
+      id: null,
+      note: "first",
+      index: 0,
+    },
+  ]);
+  push(fields, [
+    { type: "reasoning.text", text: "b", signature: "SIG", note: "second" },
+  ]);
+  push(fields, [{ type: "reasoning.text", signature: null, extra: [1, 2] }]);
+  assert.deepEqual(details(fields), [
+    {
+      type: "reasoning.text",
+      text: "ab",
+      signature: "SIG",
+      id: null,
+      note: "second",
+      extra: [1, 2],
+      index: 0,
+    },
+  ]);
+
+  // A provider that streams another field in pieces is handled by naming it.
+  const custom = createChatCompletionStreamAccumulator({
+    reasoningDetailDeltaFields: ["text", "summary", "data"],
+  });
+  push(custom, [{ type: "reasoning.encrypted", data: "EN", index: 0 }]);
+  push(custom, [{ type: "reasoning.encrypted", data: "C==", index: 0 }]);
+  assert.deepEqual(details(custom), [
+    { type: "reasoning.encrypted", data: "ENC==", index: 0 },
+  ]);
+  const whole = createChatCompletionStreamAccumulator();
+  push(whole, [{ type: "reasoning.encrypted", data: "EN", index: 0 }]);
+  push(whole, [{ type: "reasoning.encrypted", data: "C==", index: 0 }]);
+  assert.equal(details(whole)[0]!.data, "C==");
+  // A field named `__proto__` is data like any other. JSON.parse makes it
+  // an own property, and it must still be one after accumulation.
+  const proto = createChatCompletionStreamAccumulator();
+  push(
+    proto,
+    JSON.parse(
+      '[{"type":"reasoning.text","text":"a","__proto__":{"kept":1},"index":0}]',
+    ) as Array<Record<string, unknown>>,
+  );
+  push(
+    proto,
+    JSON.parse(
+      '[{"type":"reasoning.text","text":"b","__proto__":{"kept":2},"index":0}]',
+    ) as Array<Record<string, unknown>>,
+  );
+  const [kept] = details(proto);
+  assert.equal(Object.getPrototypeOf(kept), Object.prototype);
+  assert.equal(Object.hasOwn(kept!, "__proto__"), true);
+  assert.equal(
+    JSON.stringify(kept),
+    '{"type":"reasoning.text","text":"ab","__proto__":{"kept":2},"index":0}',
+  );
+  // It survives normalization and goes back out on the next request.
+  const normalizedProto = fromOpenAIChatCompletion(proto.response(), {
+    model: "m",
+  });
+  const [echoed] = toOpenAIChatInput([normalizedProto.message]);
+  assert.equal(
+    JSON.stringify(echoed!.reasoning_details),
+    `[${JSON.stringify(kept)}]`,
+  );
+
+  // A delta field holds string pieces. A first value of another type is
+  // kept as it is, but it cannot be joined with a later piece, and it is
+  // not replaced by one either: the stream is refused.
+  const whole1 = createChatCompletionStreamAccumulator();
+  push(whole1, [{ type: "reasoning.summary", summary: ["a"], index: 0 }]);
+  assert.deepEqual(details(whole1)[0]!.summary, ["a"]);
+  assert.throws(
+    () =>
+      push(whole1, [{ type: "reasoning.summary", summary: "tail", index: 0 }]),
+    /reasoning_details\[0\]\.summary is a delta field: a piece of type string cannot be joined to one of type array/,
+  );
+  const whole2 = createChatCompletionStreamAccumulator();
+  push(whole2, [{ type: "reasoning.text", text: "head", index: 2 }]);
+  assert.throws(
+    () =>
+      push(whole2, [{ type: "reasoning.text", text: { more: 1 }, index: 2 }]),
+    /reasoning_details\[2\]\.text is a delta field: a piece of type object cannot be joined to one of type string/,
+  );
+  // What had arrived is still there.
+  assert.equal(details(whole2)[0]!.text, "head");
+  assert.deepEqual(REASONING_DETAIL_DELTA_FIELDS, ["text", "summary"]);
+  assert.throws(
+    () =>
+      createChatCompletionStreamAccumulator({
+        reasoningDetailDeltaFields: "text" as unknown as string[],
+      }),
+    /must be an array of strings/,
+  );
+});
+
+test("OpenRouter's upstream provider and cost breakdown are kept, and costUsd is unchanged", async () => {
+  const costDetails = {
+    upstream_inference_cost: 0.0119,
+    upstream_inference_prompt_cost: 0.0042,
+    upstream_inference_completions_cost: 0.0077,
+    server_tool_cost: null,
+  };
+  const raw = {
+    id: "gen-cost-1",
+    provider: "Anthropic",
+    model: "anthropic/claude-sonnet-4.5",
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: { role: "assistant", content: "ok" },
+      },
+    ],
+    usage: {
+      prompt_tokens: 1400,
+      completion_tokens: 510,
+      cost: 0.0123,
+      is_byok: false,
+      cost_details: costDetails,
+    },
+  };
+  const { telemetry } = fromOpenAIChatCompletion(raw, {
+    model: "anthropic/claude-sonnet-4.5",
+  });
+  assert.equal(telemetry.upstreamProvider, "Anthropic");
+  // `provider` still names the adapter, so cache accounting is unaffected.
+  assert.equal(telemetry.provider, "openai-chat");
+  assert.equal(telemetry.servedModel, "anthropic/claude-sonnet-4.5");
+  assert.deepEqual(telemetry.providerMetadata, {
+    object: "chat.completion",
+    costDetails,
+  });
+  // The price is still `usage.cost`, not a figure from the breakdown.
+  assert.equal(telemetry.costUsd, 0.0123);
+
+  // The same facts survive a streamed response.
+  const accumulator = createChatCompletionStreamAccumulator();
+  accumulator.push({
+    id: "gen-cost-1",
+    provider: "Anthropic",
+    model: "anthropic/claude-sonnet-4.5",
+    choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }],
+  });
+  accumulator.push({
+    id: "gen-cost-1",
+    provider: "Anthropic",
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    usage: raw.usage,
+  });
+  const streamed = fromOpenAIChatCompletion(accumulator.response(), {
+    model: "anthropic/claude-sonnet-4.5",
+  }).telemetry;
+  assert.deepEqual(streamed, telemetry);
+
+  // A response that says neither has neither field: absent, not empty.
+  const plain = fromOpenAIChatCompletion(
+    {
+      id: "chat_2",
+      model: "compat-model",
+      choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+      usage: { prompt_tokens: 7, completion_tokens: 3 },
+    },
+    { model: "compat-model" },
+  ).telemetry;
+  assert.deepEqual(plain, {
+    provider: "openai-chat",
+    model: "compat-model",
+    latencyMs: 0,
+    stopReason: "end",
+    usage: {
+      inputTokens: 7,
+      outputTokens: 3,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    },
+    providerMetadata: {},
+    servedModel: "compat-model",
+    requestId: "chat_2",
+  });
+  // Values of the wrong shape are not recorded as if they were facts.
+  const odd = fromOpenAIChatCompletion(
+    {
+      provider: { name: "x" },
+      choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, cost_details: "n/a" },
+    },
+    { model: "m" },
+  );
+  assert.equal("upstreamProvider" in odd.telemetry, false);
+  assert.deepEqual(odd.telemetry.providerMetadata, {});
+  // The exact response, wrong shapes included, is still in the snapshot.
+  assert.deepEqual(
+    (odd.providerSnapshot?.raw as { provider: unknown }).provider,
+    { name: "x" },
+  );
+
+  // The loop journals the upstream with the call. It does not inspect the
+  // field: telemetry that carries some other value under that name runs
+  // exactly as it did before the field had a meaning.
+  const run = async (upstreamProvider: unknown) => {
+    const journal = new MemoryJournalStore();
+    const outcome = await runAgentLoop({
+      sessionId: "upstream",
+      config: {
+        id: "c",
+        version: 1,
+        createdAt: nowIso(),
+        provider: { provider: "openai-chat", model: "m" },
+        tools: [],
+      },
+      journal,
+      model: {
+        invoke: async () => ({
+          message: {
+            id: "m1",
+            role: "assistant",
+            createdAt: nowIso(),
+            content: [{ type: "text", text: "ok" }],
+          },
+          telemetry: { ...telemetry, upstreamProvider } as typeof telemetry,
+        }),
+      },
+      actions: {
+        execute: async () => {
+          throw new Error("no tools");
+        },
+      },
+    });
+    const events = await journal.read("upstream");
+    return {
+      outcome,
+      types: events.map((event) => event.type),
+      telemetry: events.find((event) => event.type === "model.call.completed")!
+        .data.telemetry as Record<string, unknown>,
+    };
+  };
+  const good = await run("Anthropic");
+  assert.deepEqual(good.outcome, { status: "completed", turns: 1 });
+  assert.equal(good.telemetry.upstreamProvider, "Anthropic");
+  for (const odd of [null, 42, { name: "x" }]) {
+    const tolerated = await run(odd);
+    assert.deepEqual(tolerated.outcome, { status: "completed", turns: 1 });
+    assert.deepEqual(tolerated.types, good.types);
+    assert.deepEqual(tolerated.types, [
+      "model.call.started",
+      "model.call.completed",
+      "message.appended",
+      "run.completed",
+    ]);
+    assert.deepEqual(tolerated.telemetry, {
+      ...good.telemetry,
+      upstreamProvider: odd,
+    });
+  }
+});
+
+test("toolResultImages: relay moves tool-result images into a following user message", async () => {
+  const png = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+    ),
+    (c) => c.charCodeAt(0),
+  );
+  const artifacts = new MemoryArtifactStore();
+  const ref = await artifacts.put(png, { mediaType: "image/png" });
+  const url = `data:image/png;base64,${btoa(String.fromCharCode(...png))}`;
+  const at = "2026-01-01T00:00:00.000Z";
+  const call = (id: string, name: string) => ({
+    type: "tool_call" as const,
+    id,
+    name,
+    input: {},
+  });
+  const journaled: Parameters<typeof toOpenAIChatInput>[0] = [
+    {
+      id: "a1",
+      role: "assistant",
+      createdAt: at,
+      content: [
+        call("shot-1", "screenshot"),
+        call("read-1", "read"),
+        call("shot-2", "screenshot"),
+      ],
+    },
+    // The loop journals one tool message per result.
+    {
+      id: "t1",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "shot-1",
+          name: "screenshot",
+          isError: false,
+          content: [
+            { type: "text", text: "captured 1x1" },
+            { type: "image", artifact: ref },
+            { type: "text", text: "and a second view" },
+            { type: "image", artifact: ref, alt: "the login page" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "t2",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "read-1",
+          name: "read",
+          isError: false,
+          content: [{ type: "text", text: "file contents" }],
+        },
+      ],
+    },
+    {
+      id: "t3",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "shot-2",
+          isError: false,
+          content: [{ type: "image", artifact: ref }],
+        },
+      ],
+    },
+    {
+      id: "u1",
+      role: "user",
+      createdAt: at,
+      content: [{ type: "text", text: "what do you see?" }],
+    },
+    { id: "a2", role: "assistant", createdAt: at, content: [call("s3", "s")] },
+    {
+      id: "t4",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "s3",
+          name: "s",
+          isError: true,
+          content: [{ type: "image", artifact: ref }],
+        },
+      ],
+    },
+  ];
+  const resolved = await inlineArtifactBytes(journaled, artifacts);
+  const before = structuredClone(resolved);
+
+  // The default is unchanged: an image in a tool result does not encode.
+  for (const options of [{}, { toolResultImages: "reject" as const }]) {
+    assert.throws(
+      () => toOpenAIChatInput(resolved, options),
+      /cannot place an image in a tool result.*toolResultImages: "relay"/,
+    );
+  }
+
+  const wire = toOpenAIChatInput(resolved, { toolResultImages: "relay" });
+  assert.deepEqual(resolved, before);
+  assert.deepEqual(
+    wire.map((message) => message.role),
+    [
+      "assistant",
+      "tool",
+      "tool",
+      "tool",
+      "user",
+      "user",
+      "assistant",
+      "tool",
+      "user",
+    ],
+  );
+  // Each tool message still answers its own call, as text, and says where
+  // its images went. No user message splits the three results of one turn.
+  assert.deepEqual(wire.slice(1, 4), [
+    {
+      role: "tool",
+      tool_call_id: "shot-1",
+      content: [
+        "captured 1x1",
+        "[image 1: attached to the following user message]",
+        "and a second view",
+        "[image 2: attached to the following user message]",
+      ].join("\n"),
+    },
+    { role: "tool", tool_call_id: "read-1", content: "file contents" },
+    {
+      role: "tool",
+      tool_call_id: "shot-2",
+      content: "[image 3: attached to the following user message]",
+    },
+  ]);
+  const image = { type: "image_url", image_url: { url } };
+  assert.deepEqual(wire[4], {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "Image 1 from the result of tool call shot-1 (screenshot):",
+      },
+      image,
+      {
+        type: "text",
+        text: "Image 2 from the result of tool call shot-1 (screenshot), described as: the login page",
+      },
+      image,
+      { type: "text", text: "Image 3 from the result of tool call shot-2:" },
+      image,
+    ],
+  });
+  // The user's own message follows untouched; numbering restarts per turn,
+  // and a relay at the very end of the list is not lost.
+  assert.deepEqual(wire[5], { role: "user", content: "what do you see?" });
+  assert.deepEqual(wire.slice(7), [
+    {
+      role: "tool",
+      tool_call_id: "s3",
+      content: "[image 1: attached to the following user message]",
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Image 1 from the result of tool call s3 (s):" },
+        image,
+      ],
+    },
+  ]);
+
+  // imageDetail and cache hints apply to the relayed message like any other.
+  const tuned = toOpenAIChatInput(resolved, {
+    toolResultImages: "relay",
+    imageDetail: "low",
+    cache: { tail: "short" },
+  });
+  const last = tuned.at(-1)!.content as Array<Record<string, unknown>>;
+  assert.deepEqual(last, [
+    {
+      type: "text",
+      text: "Image 1 from the result of tool call s3 (s):",
+      cache_control: { type: "ephemeral" },
+    },
+    { type: "image_url", image_url: { url, detail: "low" } },
+  ]);
+
+  // An image whose bytes were never resolved cannot be relayed. It fails
+  // loudly, or is described on request; it is never dropped.
+  assert.throws(
+    () => toOpenAIChatInput(journaled, { toolResultImages: "relay" }),
+    /relayed only once inlineArtifactBytes\(\) has resolved its bytes/,
+  );
+  const described = toOpenAIChatInput(journaled, {
+    toolResultImages: "relay",
+    unencodable: "describe",
+  });
+  assert.deepEqual(
+    described.map((message) => message.role),
+    ["assistant", "tool", "tool", "tool", "user", "assistant", "tool"],
+  );
+  assert.equal(described[3]!.content, `[unencodable image block: ${ref.uri}]`);
+
+  // With no image in any tool result the option changes nothing.
+  const textOnly = resolved.filter(
+    (message) => !["t1", "t3", "t4", "a2"].includes(message.id),
+  );
+  assert.deepEqual(
+    toOpenAIChatInput(textOnly, { toolResultImages: "relay" }),
+    toOpenAIChatInput(textOnly),
+  );
+
+  // Fail loud on a value the encoder does not know, and on an encoder that
+  // does not have the option.
+  assert.throws(
+    () =>
+      toOpenAIChatInput(resolved, {
+        toolResultImages: "user" as unknown as "relay",
+      }),
+    /toolResultImages must be "reject" or "relay"/,
+  );
+  assert.throws(
+    () =>
+      toOpenAIInput(resolved, {
+        toolResultImages: "relay",
+      } as Parameters<typeof toOpenAIInput>[1]),
+    /toOpenAIInput does not relay tool-result images/,
+  );
+  assert.throws(
+    () => toOpenAIInput(resolved),
+    /relay tool-produced images as a user message/,
+  );
+  // Anthropic needs no relay, and says so instead of ignoring the option.
+  assert.throws(
+    () =>
+      toAnthropicInput(resolved, {
+        toolResultImages: "relay",
+      } as Parameters<typeof toAnthropicInput>[1]),
+    /toAnthropicInput places an image inside its tool_result and has no relay/,
+  );
+  assert.equal(toAnthropicInput(resolved).messages.length > 0, true);
 });

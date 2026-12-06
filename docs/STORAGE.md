@@ -33,6 +33,9 @@ Do not import `/node` from browser, edge, worker, or other non-Node bundles.
 | `ProjectionStore` | Replaceable versioned snapshots; never authoritative              |
 | `SessionCatalog`  | Write-once configs and descriptors; identical puts are idempotent |
 
+`SessionCatalog` may also list its sessions; that method is optional
+([Listing sessions](#listing-sessions)).
+
 The ports may use different backends. A common production layout is:
 
 - Postgres or a transactional KV store for journals and session metadata;
@@ -70,7 +73,8 @@ The suite writes records. Use a disposable database, isolated namespace, or CI
 tenant. It checks append conflicts, concurrent conditional-append exclusivity,
 concurrent linearization, reads that honor `afterSequence` and
 `throughSequence`, defensive copies, content integrity, replaceable
-projections, and immutable catalog values. The read bounds matter because
+projections, immutable catalog values, and session listing where the catalog
+offers it. The read bounds matter because
 the loop's budget reads only the events it has not yet counted. Adapter-building helpers —
 `createJournalEvent`, `assertExpectedJournalHead`, `selectJournalEvents`,
 `validateChain`, `artifactReference`, `artifactBytes`, and the `canonicalJson`
@@ -138,10 +142,12 @@ artifact store. Resolve the bytes first with
 `inlineArtifactBytes(messages, artifacts)` — it fetches each image/file's bytes
 (including images nested in tool results) and attaches base64 the encoders emit
 as a provider image payload. Anthropic accepts the image inside the tool result
-directly; OpenAI cannot, so a tool-produced image is relayed as a following
-user message. Without resolution the encoders throw (or emit an explicit
-placeholder under `unencodable: "describe"`) rather than dropping the image. See
-[PROVIDERS.md](PROVIDERS.md).
+directly. A Chat Completions tool message carries text only, so there a
+tool-produced image is relayed in a following user message, which
+`toOpenAIChatInput(messages, { toolResultImages: "relay" })` does. Without
+resolution the encoders throw (or emit an explicit placeholder under
+`unencodable: "describe"`) rather than dropping the image. See
+[PROVIDERS.md](PROVIDERS.md#passing-images-and-files-to-the-model).
 
 ## Projection implementations
 
@@ -156,6 +162,76 @@ Never make progress in the raw journal depend on projection availability.
 Configs and session descriptors are immutable values. An identical repeated
 put succeeds; a different value under the same ID fails. Implement this with a
 unique key plus semantic comparison or a canonical content hash.
+
+### Listing sessions
+
+`listSessions()` is an optional method of the port. A catalog that can
+enumerate its descriptors implements it; one that cannot leaves it undefined,
+and a caller checks before calling. `MemorySessionCatalog` and
+`FileSessionCatalog` both implement it.
+
+```ts
+const sessions: SessionDescriptor[] = [];
+if (storage.sessions.listSessions !== undefined) {
+  let cursor: string | undefined;
+  do {
+    const page = await storage.sessions.listSessions({ limit: 200, cursor });
+    sessions.push(...page.sessions);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor !== undefined);
+}
+```
+
+The contract every implementation keeps:
+
+- **Order.** Oldest first: ascending by the instant `createdAt` names, with
+  ties broken by `id` in Unicode code point order, which is the order of the
+  ids' UTF-8 bytes. Two spellings of one instant (`…T00:00:00Z` and
+  `…T01:00:00+01:00`) tie. `compareSessionOrder()` is that comparison.
+  Newest-first is not offered; read to the end and reverse.
+- **Pages.** A page holds at most `limit` sessions (default
+  `DEFAULT_SESSION_PAGE_SIZE`, 100). `limit` must be a positive safe integer
+  and anything else throws, `null` included; only an omitted `limit` means
+  the default. `nextCursor` is `null` when the listing is
+  complete and is the only sign of that: an adapter may return a short page
+  with a cursor. The two reference adapters fill every page but the last.
+- **Cursors** are opaque strings that belong to the catalog that issued
+  them. A cursor the catalog cannot have issued throws; it is never treated
+  as the start of the listing or as some nearby position. The two reference
+  adapters enforce that as far as it can be checked without keeping state:
+  their cursor names the last session of its page in one canonical spelling,
+  so a string in any other form, or one that names no session in the
+  catalog, is rejected. A string that happens to name an existing session
+  exactly is a position the catalog could have issued and is accepted.
+  Sessions are never deleted, so an issued cursor does not expire.
+- **Stability.** Descriptors never change, so the order never changes. A
+  session that exists for the whole of a traversal is returned exactly once.
+  A session put while a traversal is under way is returned if it sorts after
+  the page already read, and is otherwise missed until the next traversal.
+  Nothing is returned twice. A listing is not a snapshot, and with clocks
+  that disagree a new session can sort before an older one.
+- **Copies.** Returned descriptors are isolated copies, as with
+  `getSession()`.
+
+Listing returns descriptors only. Whether a session has run, finished, or
+failed is in its journal; fold that with a projection.
+
+`selectSessionPage(descriptors, options)` implements the order, the limit,
+and a cursor for an adapter that can enumerate its descriptors; a database
+adapter instead writes the keyset query (`ORDER BY created_at, id`, with a
+binary collation on `id`) and its own cursor. `FileSessionCatalog` reads
+every descriptor file for each page, so one page costs a small read per
+session in the catalog; that is acceptable for a local reference and is the
+reason to move a large catalog to an indexed store. It skips a directory
+whose descriptor has not been linked yet (a put in flight, or one a crash
+interrupted) and fails on a descriptor it cannot parse or that sits under
+another session's key.
+
+`checkSessionCatalog()` checks the order, paging, copies, and limit
+validation of an adapter that implements `listSessions()`. For one that does
+not, it adds one check with `skipped: true`, `passed: true`, and a `note`
+saying what was not checked, so a report shows the gap instead of passing
+silently.
 
 ## Runtime services
 

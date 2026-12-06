@@ -214,6 +214,14 @@ export interface ModelTelemetry {
   retries?: number;
   costUsd?: number;
   servedModel?: string;
+  /**
+   * The upstream that served the call, when the response came through an
+   * aggregator that names it: OpenRouter's top-level `provider`, for example
+   * `"Anthropic"` or `"Google"`, recorded exactly as reported. `provider`
+   * stays the adapter that normalized the response. Absent when the response
+   * did not say, which is not the same as "served by `provider` itself".
+   */
+  upstreamProvider?: string;
   providerMetadata?: Metadata;
 }
 
@@ -288,6 +296,16 @@ export interface ActionReceipt {
   externalOperationId?: string;
   observedPostcondition?: string;
   evidenceRefs?: ArtifactRef[];
+  /**
+   * Says that this result is the end of the run: a "finish" or "submit" tool
+   * whose output is the answer. It has an effect only on a `succeeded`
+   * receipt, only when the loop runs with `completeOnReceipt: true`, and only
+   * when every other tool call of the same turn also succeeded. The loop
+   * then appends the tool result as usual and ends the run `completed`
+   * without another model call. Otherwise the flag is journaled with the
+   * receipt and changes nothing. See docs/GUARDS.md.
+   */
+  completesRun?: boolean;
   metadata?: Metadata;
 }
 
@@ -479,7 +497,16 @@ export interface ContextCompaction {
 export type LoopLimitKind = "turns" | "cost" | "tokens" | "actions";
 
 export type LoopOutcome =
-  | { status: "completed"; turns: number }
+  | {
+      status: "completed";
+      turns: number;
+      /**
+       * Set when a tool result ended the run instead of a model turn without
+       * tool calls: the ids of the calls, in source order, whose receipts
+       * carried `completesRun`. Only with `completeOnReceipt`.
+       */
+      completedByCallIds?: string[];
+    }
   | {
       status: "checkpointed";
       turns: number;

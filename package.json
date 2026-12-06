@@ -1,6 +1,6 @@
 {
   "name": "@sagapranav/harness-kernel",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Provider-neutral, append-only primitives for building durable agent harnesses.",
   "type": "module",
   "license": "MIT",
