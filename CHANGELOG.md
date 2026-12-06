@@ -18,16 +18,19 @@ did in 0.3.0 and every encoder's output is the same.
   by `id` in code point order. `MemorySessionCatalog` and
   `FileSessionCatalog` implement it. `selectSessionPage()`,
   `compareSessionOrder()`, and `DEFAULT_SESSION_PAGE_SIZE` are exported for
-  adapter authors. `checkSessionCatalog()` checks the listing of an adapter
-  that has one and otherwise reports a check with the new
-  `ConformanceCheck.skipped` and `note` fields instead of passing silently.
+  adapter authors. A cursor that is malformed or names no session, and a
+  `limit` that is not a positive safe integer, throw.
+  `checkSessionCatalog()` checks the listing of an adapter that has one and
+  otherwise reports a check with the new `ConformanceCheck.skipped` and
+  `note` fields instead of passing silently.
 - **OpenRouter response metadata**
   ([docs/PROVIDERS.md](docs/PROVIDERS.md#normalization)).
   `fromOpenAIChatCompletion()` records the response's top-level `provider`
   as the new optional `ModelTelemetry.upstreamProvider`, and
   `usage.cost_details` as `telemetry.providerMetadata.costDetails`. Both
   were previously only in the raw snapshot. `costUsd` is unchanged. The loop
-  rejects a response whose `upstreamProvider` is not a string.
+  does not validate the new field, so telemetry that carries another value
+  under that name runs as it did in 0.3.0.
 - **Tool-result images on Chat Completions**
   ([docs/PROVIDERS.md](docs/PROVIDERS.md#relaying-tool-result-images-on-chat-completions)).
   `toOpenAIChatInput()` takes `toolResultImages: "relay"`: a tool result
@@ -35,6 +38,7 @@ did in 0.3.0 and every encoder's output is the same.
   where each image stood, and the images are attached to one user message
   after the turn's last tool message. The default, `"reject"`, is the
   earlier behavior: the encode throws. `ToolResultImageMode` is exported.
+  `toAnthropicInput()` and `toOpenAIInput()` throw if given the option.
   docs/PROVIDERS.md now states, per API and with sources, where an image
   may appear inside a tool result.
 - **Run completion by a tool**
@@ -85,7 +89,8 @@ did in 0.3.0 and every encoder's output is the same.
   value. Two details of different `type` that share an `index` stay two
   details. The new `reasoningDetailDeltaFields` option names further fields
   a provider streams in pieces; `REASONING_DETAIL_DELTA_FIELDS` is the
-  default.
+  default. A key named `__proto__` is kept as data, and a delta field whose
+  pieces are not all strings throws instead of losing one of them.
 
 ## 0.3.0 — 2026-12-05
 

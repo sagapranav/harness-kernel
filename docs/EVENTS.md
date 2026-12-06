@@ -254,7 +254,9 @@ not. `telemetry` keeps the zero placeholder older readers expect.
 `telemetry.providerMetadata.costDetails`, OpenRouter's cost breakdown. Both
 are optional and are written by `fromOpenAIChatCompletion()` only when the
 response reports them ([PROVIDERS.md](PROVIDERS.md#normalization)). The loop
-rejects a response whose `upstreamProvider` is present and not a string.
+does not inspect either: telemetry from another adapter that carries some
+other value under `upstreamProvider` is journaled as it is, so a reader
+treats anything but a string as "not reported".
 
 `action.completed`, from 0.3.1: `receipt` may carry `completesRun: true`, an
 executor's statement that this result ends the run. It is journaled with the

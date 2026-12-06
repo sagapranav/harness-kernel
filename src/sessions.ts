@@ -138,7 +138,8 @@ export interface SessionListOptions {
   limit?: number;
   /**
    * The `nextCursor` of the previous page. Omit for the first page. A cursor
-   * is opaque and belongs to the adapter that issued it.
+   * is opaque and belongs to the catalog that issued it; one the catalog
+   * cannot have issued throws.
    */
   cursor?: string;
 }
@@ -205,45 +206,55 @@ export function compareSessionOrder(
   return byTime !== 0 ? byTime : compareCodePoints(left.id, right.id);
 }
 
-const SESSION_CURSOR = /^(-?\d+):([\s\S]+)$/;
+// `<createdAt in ms, canonical decimal>:<id>`. One spelling per position, so
+// a cursor that was edited or made up does not parse as some other one.
+const SESSION_CURSOR = /^(0|-?[1-9]\d*):([\s\S]+)$/;
 
 /**
  * Sorts descriptors into listing order and cuts one page: the paging half of
- * `listSessions()` for an adapter that can enumerate its descriptors. The
- * cursor it issues is the position of the page's last session, so a later
- * page is unaffected by sessions put in the meantime. The returned
- * descriptors are the ones passed in; an adapter that holds them must copy.
- * Throws `TypeError` for an invalid `limit` or a cursor it did not issue.
+ * `listSessions()` for an adapter that can enumerate its descriptors. Pass
+ * every descriptor of the catalog, not a subset. The cursor it issues names
+ * the page's last session, so a later page is unaffected by sessions put in
+ * the meantime. The returned descriptors are the ones passed in; an adapter
+ * that holds them must copy.
+ *
+ * Throws `TypeError` for a `limit` that is not a positive safe integer
+ * (`null` included; only an omitted `limit` means the default), and for a
+ * cursor this function did not issue for these descriptors: one that is not
+ * a string, is not in the canonical form, or names no session among them.
+ * Descriptors are never deleted, so a cursor that was issued keeps working.
  */
 export function selectSessionPage(
   sessions: Iterable<SessionDescriptor>,
   options: SessionListOptions = {},
 ): SessionListPage {
-  const limit = options.limit ?? DEFAULT_SESSION_PAGE_SIZE;
+  const limit =
+    options.limit === undefined ? DEFAULT_SESSION_PAGE_SIZE : options.limit;
   if (!Number.isSafeInteger(limit) || limit < 1) {
     throw new TypeError("session list limit must be a positive safe integer");
   }
-  let after: Pick<SessionDescriptor, "id" | "createdAt"> | null = null;
+  const all = [...sessions];
+  let position: SessionDescriptor | null = null;
   if (options.cursor !== undefined) {
     const match =
       typeof options.cursor === "string"
         ? SESSION_CURSOR.exec(options.cursor)
         : null;
     const instant = match === null ? Number.NaN : Number(match[1]);
-    if (match === null || !Number.isSafeInteger(instant)) {
+    position =
+      all.find(
+        (session) =>
+          session.id === match?.[2] &&
+          Date.parse(session.createdAt) === instant,
+      ) ?? null;
+    if (position === null) {
       throw new TypeError("session list cursor is not valid");
     }
-    const createdAt = new Date(instant);
-    if (Number.isNaN(createdAt.getTime())) {
-      throw new TypeError("session list cursor is not valid");
-    }
-    after = { id: match[2]!, createdAt: createdAt.toISOString() };
   }
-  const position = after;
-  const ordered = [...sessions]
+  const after = position;
+  const ordered = all
     .filter(
-      (session) =>
-        position === null || compareSessionOrder(session, position) > 0,
+      (session) => after === null || compareSessionOrder(session, after) > 0,
     )
     .sort(compareSessionOrder);
   const page = ordered.slice(0, limit);

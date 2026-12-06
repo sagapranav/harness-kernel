@@ -1295,6 +1295,58 @@ test("reasoning detail fragments merge by index and type and never lose a field"
   push(whole, [{ type: "reasoning.encrypted", data: "EN", index: 0 }]);
   push(whole, [{ type: "reasoning.encrypted", data: "C==", index: 0 }]);
   assert.equal(details(whole)[0]!.data, "C==");
+  // A field named `__proto__` is data like any other. JSON.parse makes it
+  // an own property, and it must still be one after accumulation.
+  const proto = createChatCompletionStreamAccumulator();
+  push(
+    proto,
+    JSON.parse(
+      '[{"type":"reasoning.text","text":"a","__proto__":{"kept":1},"index":0}]',
+    ) as Array<Record<string, unknown>>,
+  );
+  push(
+    proto,
+    JSON.parse(
+      '[{"type":"reasoning.text","text":"b","__proto__":{"kept":2},"index":0}]',
+    ) as Array<Record<string, unknown>>,
+  );
+  const [kept] = details(proto);
+  assert.equal(Object.getPrototypeOf(kept), Object.prototype);
+  assert.equal(Object.hasOwn(kept!, "__proto__"), true);
+  assert.equal(
+    JSON.stringify(kept),
+    '{"type":"reasoning.text","text":"ab","__proto__":{"kept":2},"index":0}',
+  );
+  // It survives normalization and goes back out on the next request.
+  const normalizedProto = fromOpenAIChatCompletion(proto.response(), {
+    model: "m",
+  });
+  const [echoed] = toOpenAIChatInput([normalizedProto.message]);
+  assert.equal(
+    JSON.stringify(echoed!.reasoning_details),
+    `[${JSON.stringify(kept)}]`,
+  );
+
+  // A delta field holds string pieces. A first value of another type is
+  // kept as it is, but it cannot be joined with a later piece, and it is
+  // not replaced by one either: the stream is refused.
+  const whole1 = createChatCompletionStreamAccumulator();
+  push(whole1, [{ type: "reasoning.summary", summary: ["a"], index: 0 }]);
+  assert.deepEqual(details(whole1)[0]!.summary, ["a"]);
+  assert.throws(
+    () =>
+      push(whole1, [{ type: "reasoning.summary", summary: "tail", index: 0 }]),
+    /reasoning_details\[0\]\.summary is a delta field: a piece of type string cannot be joined to one of type array/,
+  );
+  const whole2 = createChatCompletionStreamAccumulator();
+  push(whole2, [{ type: "reasoning.text", text: "head", index: 2 }]);
+  assert.throws(
+    () =>
+      push(whole2, [{ type: "reasoning.text", text: { more: 1 }, index: 2 }]),
+    /reasoning_details\[2\]\.text is a delta field: a piece of type object cannot be joined to one of type string/,
+  );
+  // What had arrived is still there.
+  assert.equal(details(whole2)[0]!.text, "head");
   assert.deepEqual(REASONING_DETAIL_DELTA_FIELDS, ["text", "summary"]);
   assert.throws(
     () =>
@@ -1408,7 +1460,9 @@ test("OpenRouter's upstream provider and cost breakdown are kept, and costUsd is
     { name: "x" },
   );
 
-  // The loop journals the upstream with the call and rejects a malformed one.
+  // The loop journals the upstream with the call. It does not inspect the
+  // field: telemetry that carries some other value under that name runs
+  // exactly as it did before the field had a meaning.
   const run = async (upstreamProvider: unknown) => {
     const journal = new MemoryJournalStore();
     const outcome = await runAgentLoop({
@@ -1438,23 +1492,32 @@ test("OpenRouter's upstream provider and cost breakdown are kept, and costUsd is
         },
       },
     });
-    const completed = (await journal.read("upstream")).find(
-      (event) => event.type === "model.call.completed",
-    );
-    return { outcome, data: completed!.data };
+    const events = await journal.read("upstream");
+    return {
+      outcome,
+      types: events.map((event) => event.type),
+      telemetry: events.find((event) => event.type === "model.call.completed")!
+        .data.telemetry as Record<string, unknown>,
+    };
   };
   const good = await run("Anthropic");
-  assert.equal(good.outcome.status, "completed");
-  assert.equal(
-    (good.data.telemetry as { upstreamProvider?: string }).upstreamProvider,
-    "Anthropic",
-  );
-  const bad = await run(42);
-  assert.deepEqual(bad.outcome, {
-    status: "failed",
-    turns: 1,
-    error: "model telemetry upstreamProvider must be a string",
-  });
+  assert.deepEqual(good.outcome, { status: "completed", turns: 1 });
+  assert.equal(good.telemetry.upstreamProvider, "Anthropic");
+  for (const odd of [null, 42, { name: "x" }]) {
+    const tolerated = await run(odd);
+    assert.deepEqual(tolerated.outcome, { status: "completed", turns: 1 });
+    assert.deepEqual(tolerated.types, good.types);
+    assert.deepEqual(tolerated.types, [
+      "model.call.started",
+      "model.call.completed",
+      "message.appended",
+      "run.completed",
+    ]);
+    assert.deepEqual(tolerated.telemetry, {
+      ...good.telemetry,
+      upstreamProvider: odd,
+    });
+  }
 });
 
 test("toolResultImages: relay moves tool-result images into a following user message", async () => {
@@ -1698,4 +1761,13 @@ test("toolResultImages: relay moves tool-result images into a following user mes
     () => toOpenAIInput(resolved),
     /relay tool-produced images as a user message/,
   );
+  // Anthropic needs no relay, and says so instead of ignoring the option.
+  assert.throws(
+    () =>
+      toAnthropicInput(resolved, {
+        toolResultImages: "relay",
+      } as Parameters<typeof toAnthropicInput>[1]),
+    /toAnthropicInput places an image inside its tool_result and has no relay/,
+  );
+  assert.equal(toAnthropicInput(resolved).messages.length > 0, true);
 });

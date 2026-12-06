@@ -1498,6 +1498,13 @@ export function toAnthropicInput(
 ): AnthropicInput | AnthropicCachedInput {
   const mode = encodeMode(options);
   const hints = cacheHints(options);
+  if (
+    (options as { toolResultImages?: unknown }).toolResultImages !== undefined
+  ) {
+    throw new TypeError(
+      "toAnthropicInput places an image inside its tool_result and has no relay; toolResultImages is an option of toOpenAIChatInput",
+    );
+  }
   assertCanonicalForEncoding("anthropic", messages);
   const systemParts: string[] = [];
   for (const source of messages.filter(
@@ -2111,6 +2118,28 @@ interface StreamChoiceState {
 }
 
 /**
+ * Sets an own data property whatever the key is. Plain assignment to
+ * `__proto__` changes the object's prototype instead of storing the value,
+ * which would drop a field a provider sent under that name.
+ */
+function setOwn(target: UnknownRecord, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function jsonTypeName(value: unknown): string {
+  return value === null
+    ? "null"
+    : Array.isArray(value)
+      ? "array"
+      : typeof value;
+}
+
+/**
  * Accumulates OpenAI-style Chat Completions stream chunks (as produced by
  * OpenRouter and compatible endpoints) into the complete response shape while
  * emitting canonical stream events for live projections. The journal should
@@ -2232,16 +2261,26 @@ export function createChatCompletionStreamAccumulator(
           state.openReasoningDetail.set(detailIndex, accumulated);
           for (const [field, value] of Object.entries(detail)) {
             if (field === "index" || value === undefined) continue;
-            const prior = accumulated[field];
+            const prior = Object.hasOwn(accumulated, field)
+              ? accumulated[field]
+              : undefined;
             if (value === null) {
               // A null is a placeholder for a value still to come; it never
               // erases one that already arrived.
-              if (prior === undefined) accumulated[field] = null;
-            } else if (typeof value === "string" && concatenated.has(field)) {
-              accumulated[field] =
-                (typeof prior === "string" ? prior : "") + value;
+              if (prior === undefined) setOwn(accumulated, field, null);
+            } else if (!concatenated.has(field)) {
+              setOwn(accumulated, field, value);
+            } else if (prior === undefined || prior === null) {
+              setOwn(accumulated, field, value);
+            } else if (typeof prior === "string" && typeof value === "string") {
+              setOwn(accumulated, field, prior + value);
             } else {
-              accumulated[field] = value;
+              // A delta field is joined from string pieces. A piece of any
+              // other type cannot be joined, and replacing what arrived
+              // before it would lose that silently.
+              throw new TypeError(
+                `reasoning_details[${detailIndex}].${field} is a delta field: a piece of type ${jsonTypeName(value)} cannot be joined to one of type ${jsonTypeName(prior)}`,
+              );
             }
           }
           if (typeof detail.text === "string") detailText += detail.text;

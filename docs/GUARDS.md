@@ -749,7 +749,7 @@ a two-call finishing turn and checks that the resumed run completes, that no
 action ran twice, and that the model is not called again once its assistant
 message is durable.
 
-Two consequences worth knowing:
+Three consequences worth knowing:
 
 - The option is read at the time of the decision. A turn that settled while
   the option was off, and whose run then checkpointed before another model

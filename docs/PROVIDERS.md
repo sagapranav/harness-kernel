@@ -123,7 +123,11 @@ const wire = toOpenAIChatInput(messages, { toolResultImages: "relay" });
   text.
 - Numbers start at 1 for each relayed message and match the markers.
 - `imageDetail` applies to relayed images, and a `cache.tail` breakpoint can
-  land on the relayed message, as with any user message.
+  land on the relayed message, as with any user message. The breakpoint goes
+  on a text part, and the last text part of a relayed message is the label
+  of its last image, so that image itself is after the breakpoint and is
+  not part of the prefix that request writes. It is cached from the next
+  request on, when the tail has moved to a later message.
 - An image whose bytes were not resolved cannot be relayed. It throws, or
   becomes an `[unencodable image block: …]` placeholder under
   `unencodable: "describe"`. Call `inlineArtifactBytes()` first.
@@ -134,9 +138,11 @@ The relayed user message exists only on the wire. It is not journaled, so
 the journal still records one tool result per call and the same journal
 encodes for Anthropic with the image inside the `tool_result`. The option
 is `"reject"` when omitted, which is the behavior of earlier versions: the
-encode throws with guidance. `toOpenAIInput()` has no relay and throws
-`TypeError` if given the option; relaying by hand for the Responses API
-still works, and emitting its array output form is not implemented.
+encode throws with guidance. `toAnthropicInput()` needs no relay, because
+it places the image inside the `tool_result`, and `toOpenAIInput()` has
+none; both throw `TypeError` if given the option rather than ignore it. Relaying
+by hand for the Responses API still works; emitting its array output form
+is not implemented.
 
 Files follow the same reference model; there is no built-in provider mapping
 for file blocks yet, so they stay unencodable (or `describe` placeholders)
@@ -223,12 +229,19 @@ non-streaming one would:
   `type`, such as a trailing signature, continues the detail the previous
   fragment at that index went to. A fragment of a different `type` at an
   index already in use starts a second detail; it never overwrites the first.
-- Every field is kept, whether or not the kernel has a name for it.
+- Every field is kept, whether or not the kernel has a name for it, and
+  whatever it is called: a key named `__proto__` is stored as data like any
+  other.
 - `text` and `summary` arrive as deltas and are concatenated
   (`REASONING_DETAIL_DELTA_FIELDS`). Every other field is taken whole: the
   latest fragment's value replaces an earlier one, which is how a signature,
   an `id`, or encrypted `data` arrives. A `null` never replaces a value that
   already arrived.
+- A delta field is joined from strings only. If a delta field's first value
+  is not a string it is kept as it is; a later piece that would have to be
+  joined to a value of another type throws `TypeError` from `push()` rather
+  than replace what arrived before it. The invoker then fails that call,
+  which the loop journals like any other thrown invocation.
 - The kernel cannot tell from a stream whether a field it does not know is a
   delta. If a provider streams another string field in pieces, name it:
   `createChatCompletionStreamAccumulator({ reasoningDetailDeltaFields:

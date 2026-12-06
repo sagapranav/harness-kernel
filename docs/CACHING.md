@@ -320,7 +320,11 @@ definitions:
   messages with none (an assistant turn that is only tool calls has
   `content: null`). A message whose content was a string is rewritten to the
   content-part form, because the marker lives on a text part. Other messages
-  keep their string form.
+  keep their string form. The marker goes on the message's last text part,
+  so content parts after it are outside that breakpoint. That matters for a
+  user message that ends in an image, including the one
+  `toolResultImages: "relay"` builds: its last text part is the label of its
+  last image, and that image is cached only from the next request on.
 - **`tools`** adds `cache_control` beside `function` on the last tool.
 - The same lifetime-order rule applies. When both hints land on one message,
   it keeps the system breakpoint.

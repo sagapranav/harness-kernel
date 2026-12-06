@@ -191,12 +191,19 @@ The contract every implementation keeps:
   Newest-first is not offered; read to the end and reverse.
 - **Pages.** A page holds at most `limit` sessions (default
   `DEFAULT_SESSION_PAGE_SIZE`, 100). `limit` must be a positive safe integer
-  and anything else throws. `nextCursor` is `null` when the listing is
+  and anything else throws, `null` included; only an omitted `limit` means
+  the default. `nextCursor` is `null` when the listing is
   complete and is the only sign of that: an adapter may return a short page
   with a cursor. The two reference adapters fill every page but the last.
-- **Cursors** are opaque strings that belong to the adapter that issued
-  them. A cursor the adapter cannot read throws; it is never treated as the
-  start of the listing.
+- **Cursors** are opaque strings that belong to the catalog that issued
+  them. A cursor the catalog cannot have issued throws; it is never treated
+  as the start of the listing or as some nearby position. The two reference
+  adapters enforce that as far as it can be checked without keeping state:
+  their cursor names the last session of its page in one canonical spelling,
+  so a string in any other form, or one that names no session in the
+  catalog, is rejected. A string that happens to name an existing session
+  exactly is a position the catalog could have issued and is accepted.
+  Sessions are never deleted, so an issued cursor does not expire.
 - **Stability.** Descriptors never change, so the order never changes. A
   session that exists for the whole of a traversal is returned exactly once.
   A session put while a traversal is under way is returned if it sorts after

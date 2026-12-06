@@ -186,20 +186,63 @@ test("session listing pages every session once, oldest first, then by id", async
     assert.equal(rest.nextCursor, null);
     assert.equal((await listAll(catalog, 4)).ids[0], "behind");
 
-    for (const limit of [0, -1, 1.5, Number.NaN, "2" as unknown as number]) {
+    for (const limit of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      "2" as unknown as number,
+      null as unknown as number,
+    ]) {
       await assert.rejects(
         catalog.listSessions!({ limit }),
         /limit must be a positive safe integer/,
         `${label} limit ${String(limit)}`,
       );
     }
-    for (const cursor of ["", "nonsense", "12", ":x", "1e3:x"]) {
+    // A cursor is the position of a session in the catalog, in one
+    // spelling. Anything the catalog cannot have issued is refused: wrong
+    // shape, a position that names no session, or another spelling of one
+    // that does.
+    const early = Date.parse("2026-01-01T00:00:00.000Z");
+    for (const cursor of [
+      "",
+      "nonsense",
+      "12",
+      ":x",
+      "1e3:x",
+      "1:x",
+      "0012:x",
+      "-0:x",
+      `${early}:no-such-session`,
+      `${early + 1}:early`,
+      `0${early}:early`,
+      `+${early}:early`,
+      `${early}.0:early`,
+      ` ${early}:early`,
+      null as unknown as string,
+      early as unknown as string,
+    ]) {
       await assert.rejects(
         catalog.listSessions!({ cursor }),
         /cursor is not valid/,
         `${label} cursor ${JSON.stringify(cursor)}`,
       );
     }
+    // The one spelling that names a session is the cursor a page ending
+    // there carries, and it reads on from there.
+    const afterEarly = await catalog.listSessions!({
+      limit: 1,
+      cursor: `${early}:early`,
+    });
+    assert.deepEqual(
+      afterEarly.sessions.map((session) => session.id),
+      ["tie-a"],
+    );
+    assert.equal(
+      (await catalog.listSessions!({ limit: 2 })).nextCursor,
+      `${early}:early`,
+    );
   });
 });
 
