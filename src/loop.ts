@@ -5,7 +5,7 @@ import {
   isContextFingerprint,
   type ContextFingerprint,
 } from "./fingerprint.js";
-import { assertJsonSerializable } from "./json.js";
+import { assertJsonSerializable, cloneJson } from "./json.js";
 import type { JournalStore } from "./journal.js";
 import { receiveMailbox, type MailboxStore } from "./mailbox.js";
 import {
@@ -26,6 +26,7 @@ import type {
   JournalEvent,
   LoopLimitKind,
   LoopOutcome,
+  Metadata,
   ModelStreamEvent,
   ModelTelemetry,
   NormalizedModelResponse,
@@ -80,6 +81,17 @@ export interface LoopBudget {
   scope?: "session" | "run";
   /** Host pricing for calls whose telemetry carries no `costUsd`. */
   priceModelCall?: (telemetry: ModelTelemetry) => number;
+  /**
+   * Host pricing for a model call that crashed between its request and its
+   * journaled completion. The provider may have billed it, but no telemetry
+   * exists, so the host supplies an estimate (or 0 if it knows such requests
+   * are free). `started` is the call's model.call.started event when the
+   * journal still identifies it. Without this hook such a call is unpriced.
+   */
+  priceInterruptedCall?: (call: {
+    interruptionEventId: string;
+    started: JournalEvent | null;
+  }) => number;
 }
 
 export interface AgentLoopOptions {
@@ -152,15 +164,18 @@ export interface AgentLoopOptions {
    */
   budget?: LoopBudget;
   /**
-   * Append one config.changed control event before the first model call of
-   * this invocation when the journal's most recent model call used a
-   * different config id or version than `config`.
+   * Record a `configChange` field on the first model.call.started event made
+   * under a config id or version that differs from the journal's most recent
+   * model call. The marker and the call are one event, so neither can exist
+   * without the other.
    */
   markConfigChanges?: boolean;
   /**
    * Add a context fingerprint to every model.call.started event and, from
    * the session's second fingerprinted call on, how it differs from the
-   * previous one. Diagnoses prompt-cache misses; never changes the request.
+   * previous one. Diagnoses prompt-cache misses; never changes the request
+   * and never fails the run: a context that cannot be fingerprinted is
+   * journaled with `fingerprintError` instead.
    */
   fingerprintContext?: boolean;
 }
@@ -326,14 +341,15 @@ export interface ActionStateInspection {
     receipt: ActionReceipt;
   }>;
   /**
-   * Never-started calls held by an authorization.requested event that no
-   * later allow or deny decision has answered. `hasPlaceholder` is false when
-   * the crash came before the placeholder tool result was journaled.
+   * Never-started calls the gate deferred: the latest decision for the call
+   * is `ask`, or an authorization.requested event is still unanswered.
+   * `requestEventId` is null and `hasPlaceholder` false when a crash came
+   * before the request or the placeholder tool result was journaled.
    */
   awaitingAuthorization: Array<{
     call: ToolCallBlock;
     turnId: string | null;
-    requestEventId: string;
+    requestEventId: string | null;
     hasPlaceholder: boolean;
   }>;
   /**
@@ -354,8 +370,17 @@ interface GatePendingCall {
   call: ToolCallBlock;
   turnId: string | null;
   denied: { decisionEventId: string; reason: string } | null;
-  requestEventId: string | null;
+  /** Non-null while the call is deferred; see `awaitingAuthorization`. */
+  hold: CallHold | null;
   hasPlaceholder: boolean;
+}
+
+interface CallHold {
+  requestEventId: string | null;
+  /** The latest `ask` decision, whose reason and request a repair reuses. */
+  decisionEventId: string | null;
+  reason?: string;
+  request?: Metadata;
 }
 
 /**
@@ -374,11 +399,11 @@ export function inspectActionState(
     const { call, turnId } = item;
     if (item.denied !== null) {
       deniedWithoutResult.push({ call, turnId, ...item.denied });
-    } else if (item.requestEventId !== null) {
+    } else if (item.hold !== null) {
       awaitingAuthorization.push({
         call,
         turnId,
-        requestEventId: item.requestEventId,
+        requestEventId: item.hold.requestEventId,
         hasPlaceholder: item.hasPlaceholder,
       });
     } else {
@@ -407,12 +432,14 @@ function scanActionState(events: JournalEvent[]): {
   const receipts = new Map<string, ActionReceipt>();
   const resultCallIds = new Set<string>();
   const resultInvocationStatuses = new Map<string, unknown>();
-  // Authorization facts per call id. A deny is terminal and sticks; a request
-  // stays open until a later allow or deny answers it.
+  // Authorization facts per call id. A deny is terminal and sticks. An `ask`
+  // holds the call from the moment it is journaled, before its request event
+  // exists, until a later allow or deny answers it.
   const denials = new Map<
     string,
     { decisionEventId: string; reason: string }
   >();
+  const asks = new Map<string, Omit<CallHold, "requestEventId">>();
   const openRequests = new Map<string, string>();
   const placeholderCallIds = new Set<string>();
 
@@ -420,7 +447,15 @@ function scanActionState(events: JournalEvent[]): {
     const data = eventRecord(event);
     if (event.type === EVENT_TYPES.authorizationDecided) {
       if (typeof data.callId !== "string") continue;
-      if (data.decision === "deny") {
+      if (data.decision === "ask") {
+        const request = record(data.request);
+        asks.set(data.callId, {
+          decisionEventId: event.id,
+          ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+          ...(request === null ? {} : { request }),
+        });
+      } else if (data.decision === "deny") {
+        asks.delete(data.callId);
         openRequests.delete(data.callId);
         if (!denials.has(data.callId)) {
           denials.set(data.callId, {
@@ -429,6 +464,7 @@ function scanActionState(events: JournalEvent[]): {
           });
         }
       } else if (data.decision === "allow") {
+        asks.delete(data.callId);
         openRequests.delete(data.callId);
       }
     } else if (event.type === EVENT_TYPES.authorizationRequested) {
@@ -492,13 +528,20 @@ function scanActionState(events: JournalEvent[]): {
     .filter(
       ({ call }) => !startedCallIds.has(call.id) && !resultCallIds.has(call.id),
     )
-    .map(({ call, turnId }) => ({
-      call,
-      turnId,
-      denied: denials.get(call.id) ?? null,
-      requestEventId: openRequests.get(call.id) ?? null,
-      hasPlaceholder: placeholderCallIds.has(call.id),
-    }));
+    .map(({ call, turnId }) => {
+      const ask = asks.get(call.id);
+      const requestEventId = openRequests.get(call.id) ?? null;
+      return {
+        call,
+        turnId,
+        denied: denials.get(call.id) ?? null,
+        hold:
+          ask === undefined && requestEventId === null
+            ? null
+            : { decisionEventId: null, ...ask, requestEventId },
+        hasPlaceholder: placeholderCallIds.has(call.id),
+      };
+    });
   const unresolved: ActionStateInspection["unresolved"] = [];
   const missingResults: ActionStateInspection["missingResults"] = [];
   for (const invocation of starts.values()) {
@@ -526,41 +569,8 @@ function scanActionState(events: JournalEvent[]): {
   return { neverStarted, unresolved, missingResults };
 }
 
-function modelProtocolError(response: NormalizedModelResponse): string | null {
-  try {
-    assertJsonSerializable(response);
-  } catch (error) {
-    return `model response is not durable JSON: ${errorText(error)}`;
-  }
-  const root = record(response);
-  if (root === null) return "model response must be an object";
-  const message = record(root.message);
-  if (message === null) return "model response message must be an object";
-  if (typeof message.id !== "string" || message.id.length === 0)
-    return "model response message id must be a non-empty string";
-  if (message.role !== "assistant")
-    return "model response must use assistant role";
-  if (
-    typeof message.createdAt !== "string" ||
-    Number.isNaN(Date.parse(message.createdAt))
-  ) {
-    return "model response createdAt must be an ISO-compatible timestamp";
-  }
-  if (message.provider !== undefined && typeof message.provider !== "string")
-    return "model response provider must be a string";
-  const contentError = contentProtocolError(message.content);
-  if (contentError !== null) return contentError;
-
-  const ids = new Set<string>();
-  for (const call of toolCalls(response.message)) {
-    if (ids.has(call.id)) return `duplicate tool call id: ${call.id}`;
-    if (call.inputParseError !== undefined) {
-      return `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`;
-    }
-    ids.add(call.id);
-  }
-
-  const telemetry = record(root.telemetry);
+function telemetryProtocolError(value: unknown): string | null {
+  const telemetry = record(value);
   if (telemetry === null) return "model telemetry must be an object";
   if (typeof telemetry.provider !== "string" || telemetry.provider.length === 0)
     return "model telemetry provider must be a non-empty string";
@@ -617,6 +627,61 @@ function modelProtocolError(response: NormalizedModelResponse): string | null {
       return `model telemetry ${key} must be a string`;
     }
   }
+  return null;
+}
+
+/**
+ * The telemetry of a response the loop is about to reject, when that part of
+ * it is sound. A malformed message does not make the provider's usage and
+ * cost figures unreliable, and a budget must not lose them.
+ */
+function usableTelemetry(response: unknown): ModelTelemetry | null {
+  const telemetry = record(response)?.telemetry;
+  if (telemetryProtocolError(telemetry) !== null) return null;
+  try {
+    assertJsonSerializable(telemetry);
+  } catch {
+    return null;
+  }
+  return telemetry as ModelTelemetry;
+}
+
+function modelProtocolError(response: NormalizedModelResponse): string | null {
+  try {
+    assertJsonSerializable(response);
+  } catch (error) {
+    return `model response is not durable JSON: ${errorText(error)}`;
+  }
+  const root = record(response);
+  if (root === null) return "model response must be an object";
+  const message = record(root.message);
+  if (message === null) return "model response message must be an object";
+  if (typeof message.id !== "string" || message.id.length === 0)
+    return "model response message id must be a non-empty string";
+  if (message.role !== "assistant")
+    return "model response must use assistant role";
+  if (
+    typeof message.createdAt !== "string" ||
+    Number.isNaN(Date.parse(message.createdAt))
+  ) {
+    return "model response createdAt must be an ISO-compatible timestamp";
+  }
+  if (message.provider !== undefined && typeof message.provider !== "string")
+    return "model response provider must be a string";
+  const contentError = contentProtocolError(message.content);
+  if (contentError !== null) return contentError;
+
+  const ids = new Set<string>();
+  for (const call of toolCalls(response.message)) {
+    if (ids.has(call.id)) return `duplicate tool call id: ${call.id}`;
+    if (call.inputParseError !== undefined) {
+      return `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`;
+    }
+    ids.add(call.id);
+  }
+
+  const telemetryError = telemetryProtocolError(root.telemetry);
+  if (telemetryError !== null) return telemetryError;
 
   if (root.providerSnapshot !== undefined) {
     const snapshot = record(root.providerSnapshot);
@@ -869,7 +934,9 @@ async function authorizeCall(
   const label = `tool call ${call.id} (${call.name})`;
   let decision: ActionAuthorization;
   try {
-    decision = await authorize(invocation);
+    // The hook decides; it does not edit. It works on a copy so nothing it
+    // does to the object can change what action.started journals.
+    decision = await authorize(cloneJson(invocation));
   } catch (error) {
     throw new GuardFailure(
       `authorizeAction failed for ${label}: ${errorText(error)}`,
@@ -921,17 +988,10 @@ async function authorizeCall(
       ...reason,
     };
   }
-  const requested = await appender.append({
-    category: "control",
-    type: EVENT_TYPES.authorizationRequested,
-    turnId,
-    data: {
-      callId: call.id,
-      toolName: call.name,
-      decisionEventId: decided.id,
-      ...reason,
-      ...(decision.request === undefined ? {} : { request: decision.request }),
-    },
+  const requested = await appendAuthorizationRequest(appender, turnId, call, {
+    decisionEventId: decided.id,
+    ...reason,
+    ...(decision.request === undefined ? {} : { request: decision.request }),
   });
   return {
     decision: "ask",
@@ -939,6 +999,28 @@ async function authorizeCall(
     requestCreated: true,
     ...reason,
   };
+}
+
+function appendAuthorizationRequest(
+  appender: SessionAppender,
+  turnId: string | null,
+  call: ToolCallBlock,
+  ask: Omit<CallHold, "requestEventId">,
+): Promise<JournalEvent> {
+  return appender.append({
+    category: "control",
+    type: EVENT_TYPES.authorizationRequested,
+    turnId,
+    data: {
+      callId: call.id,
+      toolName: call.name,
+      ...(ask.decisionEventId === null
+        ? {}
+        : { decisionEventId: ask.decisionEventId }),
+      ...(ask.reason === undefined ? {} : { reason: ask.reason }),
+      ...(ask.request === undefined ? {} : { request: ask.request }),
+    },
+  });
 }
 
 function gateMessage(
@@ -1003,11 +1085,29 @@ function awaitingAuthorizationMessage(
   );
 }
 
-function actionCheckpointReason(pending: boolean, held: number): string {
-  return [
-    ...(pending ? ["an action requires postcondition reconciliation"] : []),
-    ...(held > 0 ? [`${held} action(s) await authorization`] : []),
-  ].join("; ");
+/**
+ * The outcome of a turn that cannot continue yet. `awaiting` and
+ * `heldCallIds` let a host route an authorization checkpoint without parsing
+ * `reason`; they are absent when nothing is held.
+ */
+function actionCheckpoint(
+  turns: number,
+  pending: boolean,
+  heldCallIds: string[],
+): LoopOutcome {
+  return {
+    status: "checkpointed",
+    turns,
+    reason: [
+      ...(pending ? ["an action requires postcondition reconciliation"] : []),
+      ...(heldCallIds.length > 0
+        ? [`${heldCallIds.length} action(s) await authorization`]
+        : []),
+    ].join("; "),
+    ...(heldCallIds.length > 0
+      ? { awaiting: "authorization" as const, heldCallIds }
+      : {}),
+  };
 }
 
 export interface BudgetUsage {
@@ -1018,7 +1118,7 @@ export interface BudgetUsage {
   actions: number;
   /** `model.call.completed` events, including failed attempts. */
   modelCalls: number;
-  /** Completed calls whose cost could not be established; never counted as 0. */
+  /** Model calls whose cost could not be established; never counted as 0. */
   unpriced: Array<{ eventId: string; reason: string }>;
 }
 
@@ -1026,59 +1126,158 @@ function emptyBudgetUsage(): BudgetUsage {
   return { costUsd: 0, tokens: 0, actions: 0, modelCalls: 0, unpriced: [] };
 }
 
-function foldBudgetUsage(
-  usage: BudgetUsage,
-  event: JournalEvent,
-  options: Pick<LoopBudget, "scope" | "priceModelCall">,
-): BudgetUsage {
-  if (event.type === EVENT_TYPES.runCompleted) {
-    const outcome = record(eventRecord(event).outcome);
-    return options.scope === "run" && outcome?.status !== "checkpointed"
-      ? emptyBudgetUsage()
-      : usage;
+type BudgetPricing = Pick<
+  LoopBudget,
+  "scope" | "priceModelCall" | "priceInterruptedCall"
+>;
+
+/** Folds journal events into usage, one event at a time, in journal order. */
+class BudgetMeter {
+  usage = emptyBudgetUsage();
+  private lastStarted: JournalEvent | null = null;
+  /**
+   * A failed completion with no recorded provider telemetry. It is free if
+   * the invocation threw, and unpriced if a model.protocol.error event
+   * follows: that means a response did arrive and was billed.
+   */
+  private unaccountedFailureEventId: string | null = null;
+
+  constructor(private readonly pricing: BudgetPricing) {}
+
+  add(event: JournalEvent): void {
+    const data = eventRecord(event);
+    switch (event.type) {
+      case EVENT_TYPES.runCompleted:
+        if (
+          this.pricing.scope === "run" &&
+          record(data.outcome)?.status !== "checkpointed"
+        ) {
+          this.usage = emptyBudgetUsage();
+          this.lastStarted = null;
+          this.unaccountedFailureEventId = null;
+        }
+        return;
+      case EVENT_TYPES.actionStarted:
+        this.usage.actions += 1;
+        return;
+      case EVENT_TYPES.modelCallStarted:
+        this.lastStarted = event;
+        this.unaccountedFailureEventId = null;
+        return;
+      case EVENT_TYPES.modelCallInterrupted:
+        if (data.phase === "invoke") this.addInterrupted(event, data);
+        return;
+      case EVENT_TYPES.modelProtocolError:
+        if (this.unaccountedFailureEventId !== null) {
+          this.unpriced(
+            this.unaccountedFailureEventId,
+            "its response was rejected as a protocol error and its telemetry was not recorded",
+          );
+          this.unaccountedFailureEventId = null;
+        }
+        return;
+      case EVENT_TYPES.modelCallCompleted:
+        this.addCompleted(event, data);
+        return;
+      default:
+        return;
+    }
   }
-  if (event.type === EVENT_TYPES.actionStarted) {
-    usage.actions += 1;
-    return usage;
+
+  private unpriced(eventId: string, reason: string): void {
+    this.usage.unpriced.push({ eventId, reason });
   }
-  if (event.type !== EVENT_TYPES.modelCallCompleted) return usage;
-  const data = eventRecord(event);
-  const telemetry = record(data.telemetry);
-  const tokens = record(telemetry?.usage);
-  usage.modelCalls += 1;
-  for (const key of ["inputTokens", "outputTokens"]) {
-    if (tokenCount(tokens?.[key])) usage.tokens += tokens![key] as number;
+
+  private addCost(eventId: string, hook: string, price: () => unknown): void {
+    let value: unknown;
+    try {
+      value = price();
+    } catch (error) {
+      this.unpriced(eventId, `${hook} threw: ${errorText(error)}`);
+      return;
+    }
+    if (nonNegativeNumber(value)) this.usage.costUsd += value as number;
+    else
+      this.unpriced(
+        eventId,
+        `${hook} did not return a non-negative finite number`,
+      );
   }
-  if (telemetry !== null && nonNegativeNumber(telemetry.costUsd)) {
-    usage.costUsd += telemetry.costUsd as number;
-    return usage;
-  }
-  // A thrown or protocol-invalid call journals synthetic zero telemetry: no
-  // provider response was recorded, so there is nothing to price.
-  if (typeof data.error === "string") return usage;
-  const unpriced = (reason: string): BudgetUsage => {
-    usage.unpriced.push({ eventId: event.id, reason });
-    return usage;
-  };
-  if (telemetry === null) return unpriced("the event carries no telemetry");
-  if (options.priceModelCall === undefined) {
-    return unpriced(
-      "its telemetry has no costUsd and no priceModelCall was supplied",
+
+  /**
+   * The request may have reached the provider and been billed, but the crash
+   * took the response with it. Only the host can say what that cost.
+   */
+  private addInterrupted(
+    event: JournalEvent,
+    data: Record<string, unknown>,
+  ): void {
+    const started =
+      this.lastStarted?.id === data.interruptedEventId
+        ? this.lastStarted
+        : null;
+    const eventId = started?.id ?? event.id;
+    const hook = this.pricing.priceInterruptedCall;
+    if (hook === undefined) {
+      this.unpriced(
+        eventId,
+        "it was interrupted before its completion was journaled and no priceInterruptedCall was supplied",
+      );
+      return;
+    }
+    this.addCost(eventId, "priceInterruptedCall", () =>
+      hook({ interruptionEventId: event.id, started }),
     );
   }
-  let price: unknown;
-  try {
-    price = options.priceModelCall(telemetry as unknown as ModelTelemetry);
-  } catch (error) {
-    return unpriced(`priceModelCall threw: ${errorText(error)}`);
-  }
-  if (!nonNegativeNumber(price)) {
-    return unpriced(
-      "priceModelCall did not return a non-negative finite number",
+
+  private addCompleted(
+    event: JournalEvent,
+    data: Record<string, unknown>,
+  ): void {
+    this.usage.modelCalls += 1;
+    this.unaccountedFailureEventId = null;
+    const failed = typeof data.error === "string";
+    // A rejected response journals its real telemetry here when a budget was
+    // configured; `telemetry` itself stays the synthetic zeros older readers
+    // expect. Null means the response's telemetry was unusable too.
+    const rejected = failed && "responseTelemetry" in data;
+    const telemetry = record(
+      rejected ? data.responseTelemetry : data.telemetry,
+    );
+    const tokens = record(telemetry?.usage);
+    for (const key of ["inputTokens", "outputTokens"]) {
+      if (tokenCount(tokens?.[key]))
+        this.usage.tokens += tokens![key] as number;
+    }
+    if (telemetry !== null && nonNegativeNumber(telemetry.costUsd)) {
+      this.usage.costUsd += telemetry.costUsd as number;
+      return;
+    }
+    if (failed && !rejected) {
+      this.unaccountedFailureEventId = event.id;
+      return;
+    }
+    if (telemetry === null) {
+      this.unpriced(
+        event.id,
+        rejected
+          ? "its response was rejected as a protocol error and carried no usable telemetry"
+          : "the event carries no telemetry",
+      );
+      return;
+    }
+    const hook = this.pricing.priceModelCall;
+    if (hook === undefined) {
+      this.unpriced(
+        event.id,
+        "its telemetry has no costUsd and no priceModelCall was supplied",
+      );
+      return;
+    }
+    this.addCost(event.id, "priceModelCall", () =>
+      hook(telemetry as unknown as ModelTelemetry),
     );
   }
-  usage.costUsd += price as number;
-  return usage;
 }
 
 /**
@@ -1086,16 +1285,17 @@ function foldBudgetUsage(
  * tokens and cost from `model.call.completed` telemetry, actions from
  * `action.started`. With `scope: "run"` only events after the most recent
  * `run.completed` whose outcome is not `checkpointed` are counted. A call
- * with no `costUsd` is priced by `priceModelCall`; one that cannot be priced
- * is listed in `unpriced` rather than counted as free.
+ * with no `costUsd` is priced by `priceModelCall`, and a call lost to a crash
+ * by `priceInterruptedCall`; one that cannot be priced is listed in
+ * `unpriced` rather than counted as free.
  */
 export function measureBudgetUsage(
   events: JournalEvent[],
-  options: Pick<LoopBudget, "scope" | "priceModelCall"> = {},
+  options: BudgetPricing = {},
 ): BudgetUsage {
-  let usage = emptyBudgetUsage();
-  for (const event of events) usage = foldBudgetUsage(usage, event, options);
-  return usage;
+  const meter = new BudgetMeter(options);
+  for (const event of events) meter.add(event);
+  return meter.usage;
 }
 
 function assertLoopBudget(budget: unknown): asserts budget is LoopBudget {
@@ -1121,17 +1321,16 @@ function assertLoopBudget(budget: unknown): asserts budget is LoopBudget {
   ) {
     throw new TypeError('budget.scope must be "session" or "run"');
   }
-  if (
-    candidate.priceModelCall !== undefined &&
-    typeof candidate.priceModelCall !== "function"
-  ) {
-    throw new TypeError("budget.priceModelCall must be a function");
+  for (const key of ["priceModelCall", "priceInterruptedCall"]) {
+    if (candidate[key] !== undefined && typeof candidate[key] !== "function") {
+      throw new TypeError(`budget.${key} must be a function`);
+    }
   }
 }
 
 interface BudgetTracker {
   budget: LoopBudget;
-  usage: BudgetUsage;
+  meter: BudgetMeter;
   throughSequence: number;
 }
 
@@ -1150,10 +1349,13 @@ async function budgetStop(
     afterSequence: tracker.throughSequence,
   });
   for (const event of fresh) {
-    tracker.usage = foldBudgetUsage(tracker.usage, event, budget);
+    // A store that ignores read options returns the whole journal again;
+    // counting an event twice would spend the budget twice.
+    if (event.sequence <= tracker.throughSequence) continue;
+    tracker.meter.add(event);
     tracker.throughSequence = event.sequence;
   }
-  const { usage } = tracker;
+  const { usage } = tracker.meter;
   const first = usage.unpriced[0];
   if (budget.maxCostUsd !== undefined && first !== undefined) {
     const others = usage.unpriced.length - 1;
@@ -1194,9 +1396,9 @@ async function budgetStop(
 }
 
 /**
- * The config.changed data for this invocation, or null when the most recent
- * model call used the same config, there is no prior call to compare with, or
- * an earlier invocation already journaled this exact change before crashing.
+ * The `configChange` field for the next model.call.started, or null when the
+ * journal's most recent model call used the same config or there is no
+ * earlier call to compare with.
  */
 function configChange(
   events: JournalEvent[],
@@ -1208,35 +1410,17 @@ function configChange(
     const previous = eventRecord(event);
     if (
       typeof previous.configId !== "string" ||
-      typeof previous.configVersion !== "number"
+      typeof previous.configVersion !== "number" ||
+      (previous.configId === config.id &&
+        previous.configVersion === config.version)
     ) {
       return null;
     }
-    if (
-      previous.configId === config.id &&
-      previous.configVersion === config.version
-    ) {
-      return null;
-    }
-    const alreadyMarked = events.slice(index + 1).some((later) => {
-      if (later.type !== EVENT_TYPES.configChanged) return false;
-      const marker = eventRecord(later);
-      return (
-        marker.previousConfigId === previous.configId &&
-        marker.previousConfigVersion === previous.configVersion &&
-        marker.configId === config.id &&
-        marker.configVersion === config.version
-      );
-    });
-    return alreadyMarked
-      ? null
-      : {
-          previousConfigId: previous.configId,
-          previousConfigVersion: previous.configVersion,
-          configId: config.id,
-          configVersion: config.version,
-          previousModelCallEventId: event.id,
-        };
+    return {
+      previousConfigId: previous.configId,
+      previousConfigVersion: previous.configVersion,
+      previousModelCallEventId: event.id,
+    };
   }
   return null;
 }
@@ -1268,32 +1452,55 @@ function latestFingerprint(
   return null;
 }
 
-async function fingerprintChange(
-  previous: JournaledFingerprint,
+function contextCompactionEventId(context: ContextProjection): string | null {
+  return typeof context.compactionEventId === "string"
+    ? context.compactionEventId
+    : null;
+}
+
+/**
+ * The fingerprint fields for one model.call.started event. Fingerprinting is
+ * a diagnostic and must never cost a run: when the comparison cannot be
+ * computed the fingerprint is still recorded and the reason is journaled.
+ */
+async function fingerprintFields(
+  previous: JournaledFingerprint | null,
   fingerprint: ContextFingerprint,
   context: ContextProjection,
   runtime: RuntimeServices,
 ): Promise<Record<string, unknown>> {
-  const comparison = await compareFingerprints(
-    previous.fingerprint,
+  const compactionEventId = contextCompactionEventId(context);
+  const fields = {
     fingerprint,
-    context.messages,
-    runtime,
-  );
-  const compactionEventId = context.compactionEventId ?? null;
-  // A compaction adopted since the previous call replaces covered messages by
-  // design; that rewrite is a planned cache rebuild, not drift.
-  const rebuilt =
-    comparison.history === "rewritten" &&
-    compactionEventId !== null &&
-    compactionEventId !== previous.compactionEventId;
-  return {
-    ...comparison,
-    previousEventId: previous.eventId,
-    ...(rebuilt
-      ? { expectedRebuild: { cause: "compaction", compactionEventId } }
-      : {}),
+    contextCompactionEventId: compactionEventId,
   };
+  if (previous === null) return fields;
+  try {
+    const comparison = await compareFingerprints(
+      previous.fingerprint,
+      fingerprint,
+      context.messages,
+      runtime,
+    );
+    // A compaction adopted since the previous call replaces covered messages
+    // by design; that rewrite is a planned cache rebuild, not drift.
+    const rebuilt =
+      comparison.history === "rewritten" &&
+      compactionEventId !== null &&
+      compactionEventId !== previous.compactionEventId;
+    return {
+      ...fields,
+      fingerprintChange: {
+        ...comparison,
+        previousEventId: previous.eventId,
+        ...(rebuilt
+          ? { expectedRebuild: { cause: "compaction", compactionEventId } }
+          : {}),
+      },
+    };
+  } catch (error) {
+    return { ...fields, fingerprintError: errorText(error) };
+  }
 }
 
 /**
@@ -1515,7 +1722,7 @@ async function recoverCrashBoundary(
             appender,
             unstarted.turnId,
             unstarted.call,
-            unstarted.requestEventId,
+            unstarted.hold?.requestEventId ?? null,
           ),
         );
       } catch (error) {
@@ -1529,7 +1736,7 @@ async function recoverCrashBoundary(
     }
   }
   let recoveredPending = 0;
-  let held = 0;
+  const heldCallIds: string[] = [];
   for (const unstarted of actionState.neverStarted) {
     const { call, turnId } = unstarted;
     const gate = gates.get(call.id) ?? null;
@@ -1541,14 +1748,38 @@ async function recoverCrashBoundary(
       );
       continue;
     }
-    // Without a gate an open request cannot be answered; executing the call
-    // would be a silent allow, so it stays held.
-    const hold =
-      gate?.decision === "ask"
-        ? gate
-        : gate === null && unstarted.requestEventId !== null
-          ? { requestEventId: unstarted.requestEventId, requestCreated: false }
-          : null;
+    // Without a gate a deferred call cannot be answered; executing it would
+    // be a silent allow, so it stays held. The hold begins with the journaled
+    // `ask`, so a crash before its request event is finished here.
+    let hold: {
+      requestEventId: string;
+      requestCreated: boolean;
+      reason?: string;
+    } | null = gate?.decision === "ask" ? gate : null;
+    if (gate === null && unstarted.hold !== null) {
+      const journaled = unstarted.hold;
+      const reason =
+        journaled.reason === undefined ? {} : { reason: journaled.reason };
+      hold =
+        journaled.requestEventId !== null
+          ? {
+              requestEventId: journaled.requestEventId,
+              requestCreated: false,
+              ...reason,
+            }
+          : {
+              requestEventId: (
+                await appendAuthorizationRequest(
+                  appender,
+                  turnId,
+                  call,
+                  journaled,
+                )
+              ).id,
+              requestCreated: true,
+              ...reason,
+            };
+    }
     if (hold !== null) {
       if (hold.requestCreated || !unstarted.hasPlaceholder) {
         await appender.append(
@@ -1558,7 +1789,7 @@ async function recoverCrashBoundary(
           ),
         );
       }
-      held += 1;
+      heldCallIds.push(call.id);
       continue;
     }
     const { invocation, receipt } = await executeInvocation(
@@ -1576,12 +1807,11 @@ async function recoverCrashBoundary(
       recoveredPending += 1;
     }
   }
-  if (recoveredPending > 0 || held > 0) {
-    return appendOutcome(appender, {
-      status: "checkpointed",
-      turns: 0,
-      reason: actionCheckpointReason(recoveredPending > 0, held),
-    });
+  if (recoveredPending > 0 || heldCallIds.length > 0) {
+    return appendOutcome(
+      appender,
+      actionCheckpoint(0, recoveredPending > 0, heldCallIds),
+    );
   }
 
   const modelState = inspectModelCallState(openRunSegment(events));
@@ -1681,12 +1911,17 @@ export async function runAgentLoop(
       ? null
       : {
           budget: options.budget,
-          usage: emptyBudgetUsage(),
+          meter: new BudgetMeter(options.budget),
           throughSequence: 0,
         };
   let turns = 0;
   const priorEvents = await options.journal.read(options.sessionId);
-  let configMarkerDue = options.markConfigChanges === true;
+  // Carried by the first model.call.started of this invocation, so a crash
+  // can never leave a marker without the call it describes.
+  let pendingConfigChange =
+    options.markConfigChanges === true
+      ? configChange(priorEvents, options.config)
+      : null;
   let previousFingerprint =
     options.fingerprintContext === true ? latestFingerprint(priorEvents) : null;
   const appender = new SessionAppender(
@@ -1749,19 +1984,6 @@ export async function runAgentLoop(
     }
     await options.beforeTurn?.();
     await receive();
-    if (configMarkerDue) {
-      // Journaled only when a model call is about to follow, so the marker
-      // sits directly before the first call made under the new config.
-      configMarkerDue = false;
-      const change = configChange(priorEvents, options.config);
-      if (change !== null) {
-        await appender.append({
-          category: "control",
-          type: EVENT_TYPES.configChanged,
-          data: change,
-        });
-      }
-    }
 
     turns += 1;
     const turnId = runtime.createId("turn");
@@ -1772,10 +1994,21 @@ export async function runAgentLoop(
             await options.journal.read(options.sessionId),
           )
         : await options.project();
-    const fingerprint =
-      options.fingerprintContext === true
-        ? await fingerprintContext(options.config, context.messages, runtime)
-        : null;
+    let fingerprint: ContextFingerprint | null = null;
+    let fingerprintError: string | null = null;
+    if (options.fingerprintContext === true) {
+      try {
+        fingerprint = await fingerprintContext(
+          options.config,
+          context.messages,
+          runtime,
+        );
+      } catch (error) {
+        // A context that cannot be fingerprinted still gets its model call.
+        fingerprintError = errorText(error);
+        previousFingerprint = null;
+      }
+    }
 
     let response: NormalizedModelResponse | null = null;
     let attempt = 0;
@@ -1789,29 +2022,27 @@ export async function runAgentLoop(
           configVersion: options.config.version,
           provider: options.config.provider,
           contextThroughEventId: context.rawThroughEventId,
-          ...(fingerprint === null
+          ...(pendingConfigChange === null
             ? {}
-            : {
+            : { configChange: pendingConfigChange }),
+          ...(fingerprint !== null
+            ? await fingerprintFields(
+                previousFingerprint,
                 fingerprint,
-                contextCompactionEventId: context.compactionEventId ?? null,
-                ...(previousFingerprint === null
-                  ? {}
-                  : {
-                      fingerprintChange: await fingerprintChange(
-                        previousFingerprint,
-                        fingerprint,
-                        context,
-                        runtime,
-                      ),
-                    }),
-              }),
+                context,
+                runtime,
+              )
+            : fingerprintError !== null
+              ? { fingerprintError }
+              : {}),
         },
       });
+      pendingConfigChange = null;
       if (fingerprint !== null) {
         previousFingerprint = {
           eventId: started.id,
           fingerprint,
-          compactionEventId: context.compactionEventId ?? null,
+          compactionEventId: contextCompactionEventId(context),
         };
       }
       try {
@@ -1887,6 +2118,12 @@ export async function runAgentLoop(
             usage: { inputTokens: 0, outputTokens: 0 },
             stopReason: "error",
           },
+          // The provider answered and billed even though the answer is
+          // unusable; a budget needs the real figures, or to know there are
+          // none (null), rather than the zeros above.
+          ...(budget === null
+            ? {}
+            : { responseTelemetry: usableTelemetry(response) }),
         },
       });
       await appender.append({
@@ -1930,7 +2167,7 @@ export async function runAgentLoop(
       invocation: ActionInvocation;
       receipt: ActionReceipt;
     }>;
-    let held = 0;
+    const heldCallIds: string[] = [];
     if (options.authorizeAction === undefined) {
       executions = await Promise.all(
         calls.map((call) => executeOne(options, appender, turnId, call)),
@@ -1987,7 +2224,7 @@ export async function runAgentLoop(
         } else if (gate.decision === "deny") {
           message = denialMessage(call, gate, runtime);
         } else {
-          held += 1;
+          heldCallIds.push(call.id);
           message = awaitingAuthorizationMessage(
             call,
             gate as Extract<GateOutcome, { decision: "ask" }>,
@@ -2002,12 +2239,11 @@ export async function runAgentLoop(
       ({ receipt }) =>
         receipt.status === "pending" || receipt.status === "unknown",
     );
-    if (pending || held > 0) {
-      return appendOutcome(appender, {
-        status: "checkpointed",
-        turns,
-        reason: actionCheckpointReason(pending, held),
-      });
+    if (pending || heldCallIds.length > 0) {
+      return appendOutcome(
+        appender,
+        actionCheckpoint(turns, pending, heldCallIds),
+      );
     }
   }
 

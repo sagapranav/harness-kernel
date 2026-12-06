@@ -5,6 +5,7 @@ import {
   EVENT_TYPES,
   MemoryJournalStore,
   canonicalJson,
+  checkJournalStore,
   compactionBoundaryError,
   compactionEvent,
   compareFingerprints,
@@ -25,6 +26,7 @@ import {
   type CanonicalMessage,
   type ImmutableRunConfig,
   type JournalEvent,
+  type JournalStore,
   type ModelInvoker,
   type RuntimeServices,
   type ToolResultBlock,
@@ -65,6 +67,8 @@ interface Step {
   costUsd?: number;
   inputTokens?: number;
   outputTokens?: number;
+  /** A negative value makes the telemetry itself protocol-invalid. */
+  latencyMs?: number;
   throws?: string;
 }
 
@@ -99,7 +103,7 @@ function scriptedModel(
         telemetry: {
           provider: "test",
           model: "test-model",
-          latencyMs: 1,
+          latencyMs: step.latencyMs ?? 1,
           stopReason: step.calls === undefined ? "end" : "tool_use",
           usage: {
             inputTokens: step.inputTokens ?? 10,
@@ -318,8 +322,14 @@ test("gate ask checkpoints, then a resumed allow executes the held call", async 
       request: { approver: "oncall", risk: "high" },
     }),
   });
-  assert.equal(first.status, "checkpointed");
-  assert.match((first as { reason: string }).reason, /await authorization/);
+  // The outcome says what it waits for without the host parsing `reason`.
+  assert.deepEqual(first, {
+    status: "checkpointed",
+    turns: 1,
+    reason: "1 action(s) await authorization",
+    awaiting: "authorization",
+    heldCallIds: ["call-a"],
+  });
   assert.equal(h.actions.ran.length, 0);
   assert.equal(h.model.seen.length, 1);
 
@@ -417,6 +427,8 @@ test("gate ask on one of two parallel calls runs the other and keeps the transcr
     status: "checkpointed",
     turns: 1,
     reason: "1 action(s) await authorization",
+    awaiting: "authorization",
+    heldCallIds: ["call-a"],
   });
   // The sibling call ran in the same turn; the model was not called again.
   assert.deepEqual(
@@ -483,6 +495,8 @@ test("an unanswered request is not duplicated across resumes and never runs with
     status: "checkpointed",
     turns: 0,
     reason: "1 action(s) await authorization",
+    awaiting: "authorization",
+    heldCallIds: ["call-a"],
   });
 
   const events = await h.events();
@@ -976,85 +990,92 @@ test("nonsense budgets are rejected before anything is journaled", async () => {
 // Config change marker
 // ---------------------------------------------------------------------------
 
-test("config.changed marks the first model call made under a different config", async () => {
+test("the first model call under a different config carries the change", async () => {
   const h = await harness("config-marker", [
     { text: "one" },
     { text: "two" },
+    { throws: "transient" },
     { text: "three" },
     { text: "four" },
+    { text: "five" },
   ]);
   // No prior call: nothing to compare with.
   await h.run({ markConfigChanges: true });
   // Same config: nothing changed.
   await h.run({ markConfigChanges: true });
-  let events = await h.events();
-  assert.equal(ofType(events, EVENT_TYPES.configChanged).length, 0);
-  const lastStarted = ofType(events, EVENT_TYPES.modelCallStarted).at(-1)!;
+  let started = ofType(await h.events(), EVENT_TYPES.modelCallStarted);
+  assert.ok(started.every((event) => !("configChange" in event.data)));
+  const lastV1 = started.at(-1)!;
 
   await h.run({
     markConfigChanges: true,
     config: runConfig({ version: 2 }),
+    modelRetryDelayMs: () => 0,
   });
-  events = await h.events();
-  const changed = ofType(events, EVENT_TYPES.configChanged);
-  assert.equal(changed.length, 1);
-  assert.equal(changed[0]!.category, "control");
-  assert.equal(changed[0]!.affectsContext, false);
-  assert.deepEqual(changed[0]!.data, {
+  started = ofType(await h.events(), EVENT_TYPES.modelCallStarted);
+  assert.equal(started.length, 4);
+  // The change rides on the call itself, and only on the first one: the
+  // retry that follows already runs under the same config as its predecessor.
+  assert.equal(started[2]!.data.configVersion, 2);
+  assert.deepEqual(started[2]!.data.configChange, {
     previousConfigId: "guard-config",
     previousConfigVersion: 1,
-    configId: "guard-config",
-    configVersion: 2,
-    previousModelCallEventId: lastStarted.id,
+    previousModelCallEventId: lastV1.id,
   });
-  // It sits directly before the first call made under the new config.
-  const next = events[events.indexOf(changed[0]!) + 1]!;
-  assert.equal(next.type, EVENT_TYPES.modelCallStarted);
-  assert.equal(next.data.configVersion, 2);
+  assert.equal("configChange" in started[3]!.data, false);
 
-  // A different id at the same version is a change too, and is marked once.
+  // A different id at the same version is a change too.
   await h.run({
     markConfigChanges: true,
     config: runConfig({ id: "other-config", version: 2 }),
   });
-  events = await h.events();
-  assert.deepEqual(
-    ofType(events, EVENT_TYPES.configChanged).map((event) => [
-      event.data.previousConfigId,
-      event.data.configId,
-    ]),
-    [
-      ["guard-config", "guard-config"],
-      ["guard-config", "other-config"],
-    ],
-  );
+  // Without the option nothing is recorded, whatever changed.
+  await h.run({ config: runConfig({ version: 9 }) });
+  const events = await h.events();
+  started = ofType(events, EVENT_TYPES.modelCallStarted);
+  assert.deepEqual(started[4]!.data.configChange, {
+    previousConfigId: "guard-config",
+    previousConfigVersion: 2,
+    previousModelCallEventId: started[3]!.id,
+  });
+  assert.equal("configChange" in started[5]!.data, false);
+  // The marker is a field, never an event of its own.
+  assert.equal(ofType(events, "config.changed").length, 0);
+  assert.equal("configChanged" in EVENT_TYPES, false);
 });
 
-test("config.changed is not duplicated by a crash and not written without a model call", async () => {
-  const h = await harness("config-crash", [{ text: "one" }, { text: "two" }]);
-  await h.run();
-  const started = ofType(await h.events(), EVENT_TYPES.modelCallStarted)[0]!;
-  // An earlier invocation journaled the marker and crashed before its call.
-  await h.journal.append(h.sessionId, {
-    category: "control",
-    type: EVENT_TYPES.configChanged,
-    data: {
-      previousConfigId: "guard-config",
-      previousConfigVersion: 1,
-      configId: "guard-config",
-      configVersion: 2,
-      previousModelCallEventId: started.id,
-    },
-  });
-  // A run that makes no model call must not add a marker of its own.
+test("a config change that never reached a model call leaves no stale marker", async () => {
+  const h = await harness("config-stale", [{ text: "one" }, { text: "two" }]);
+  await h.run({ markConfigChanges: true });
+  const before = (await h.events()).length;
+  // An invocation under v2 that ends before calling the model (here a
+  // zero-turn limit; a crash is the same from the journal's point of view)
+  // has nothing to hang the change on, so it records none.
   const idle = await h.run({
     markConfigChanges: true,
     config: runConfig({ version: 2 }),
     maxTurns: 0,
   });
   assert.equal(idle.status, "limited");
-  await h.run({ markConfigChanges: true, config: runConfig({ version: 2 }) });
-  assert.equal(ofType(await h.events(), EVENT_TYPES.configChanged).length, 1);
+  let events = await h.events();
+  assert.deepEqual(
+    events.slice(before).map((event) => event.type),
+    [EVENT_TYPES.runCompleted],
+  );
+
+  // Rolling back to v1 therefore journals a v1 call with no change at all,
+  // instead of a "1 -> 2" marker followed by a v1 call.
+  await h.journal.append(h.sessionId, userEvent(h.runtime, "again"));
+  await h.run({ markConfigChanges: true });
+  events = await h.events();
+  const started = ofType(events, EVENT_TYPES.modelCallStarted);
+  assert.equal(started.length, 2);
+  assert.equal(started[1]!.data.configVersion, 1);
+  assert.equal("configChange" in started[1]!.data, false);
+  assert.ok(
+    events.every((event) => !JSON.stringify(event.data).includes('"1->2"')),
+  );
+  assert.equal(ofType(events, "config.changed").length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1327,463 @@ test("loop labels a compaction rewrite as an expected rebuild and flags tool and
 });
 
 // ---------------------------------------------------------------------------
+// Review regressions
+// ---------------------------------------------------------------------------
+
+test("an ask holds the call from its decision, even if the request was never journaled and the gate is gone", async () => {
+  const h = await crashedAfterAssistant("ask-crash-ungated");
+  // The ask decision is durable; the crash came before its request event.
+  const decided = await h.journal.append(h.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.authorizationDecided,
+    turnId: "turn-crashed",
+    data: {
+      callId: "call-a",
+      toolName: "alpha",
+      decision: "ask",
+      reason: "needs a human",
+      request: { approver: "oncall" },
+    },
+  });
+  assert.deepEqual(inspectActionState(await h.events()), {
+    unstartedCalls: [],
+    unresolved: [],
+    missingResults: [],
+    awaitingAuthorization: [
+      {
+        call: { type: "tool_call", id: "call-a", name: "alpha", input: {} },
+        turnId: "turn-crashed",
+        requestEventId: null,
+        hasPlaceholder: false,
+      },
+    ],
+    deniedWithoutResult: [],
+  });
+
+  // Resumed with the hook removed, the call must stay held, and the repair
+  // finishes what the crash interrupted: the request and the placeholder.
+  const outcome = await h.run();
+  assert.deepEqual(outcome, {
+    status: "checkpointed",
+    turns: 0,
+    reason: "1 action(s) await authorization",
+    awaiting: "authorization",
+    heldCallIds: ["call-a"],
+  });
+  assert.equal(h.actions.ran.length, 0);
+  assert.equal(h.model.seen.length, 0);
+  let events = await h.events();
+  assert.equal(ofType(events, EVENT_TYPES.actionStarted).length, 0);
+  const requested = ofType(events, EVENT_TYPES.authorizationRequested);
+  assert.equal(requested.length, 1);
+  assert.deepEqual(requested[0]!.data, {
+    callId: "call-a",
+    toolName: "alpha",
+    decisionEventId: decided.id,
+    reason: "needs a human",
+    request: { approver: "oncall" },
+  });
+  assertPaired(projectContext(h.sessionId, events).messages);
+
+  // A second hookless resume adds nothing but its outcome.
+  const count = events.length;
+  await h.run();
+  events = await h.events();
+  assert.equal(events.length, count + 1);
+  assert.equal(h.actions.ran.length, 0);
+
+  // And the hold is still answerable.
+  const allowed = await h.run({
+    authorizeAction: async () => ({ decision: "allow" }),
+  });
+  assert.deepEqual(allowed, { status: "completed", turns: 1 });
+  assert.equal(h.actions.ran.length, 1);
+});
+
+test("context that arrives during a hold does not separate the answer from its call", async () => {
+  for (const answer of ["allow", "deny"] as const) {
+    const h = await harness(`hold-interleaved-${answer}`, TWO_CALLS);
+    await h.run({
+      authorizeAction: async (invocation) =>
+        invocation.call.id === "call-b"
+          ? { decision: "ask" }
+          : { decision: "allow" },
+    });
+    // A checkpointed session is a legal write target: the user replies and a
+    // child reports back before the approval is recorded.
+    await h.journal.append(h.sessionId, userEvent(h.runtime, "yes, go ahead"));
+    await h.journal.append(h.sessionId, {
+      category: "context",
+      type: EVENT_TYPES.childCompleted,
+      affectsContext: true,
+      data: {
+        result: {
+          childSessionId: "child-1",
+          status: "completed",
+          conclusion: "looked fine",
+          evidenceRefs: [],
+          artifactRefs: [],
+        },
+        message: {
+          id: h.runtime.createId("msg"),
+          role: "user",
+          createdAt: NOW,
+          content: [{ type: "text", text: "child: looked fine" }],
+        },
+      },
+    });
+    const outcome = await h.run({
+      authorizeAction: async () =>
+        answer === "allow"
+          ? { decision: "allow" }
+          : { decision: "deny", reason: "declined" },
+    });
+    assert.deepEqual(outcome, { status: "completed", turns: 1 }, answer);
+
+    // Both results directly follow the assistant turn, in source order, and
+    // the messages that arrived during the hold come after them.
+    const shown = h.model.seen[1]!;
+    assert.deepEqual(
+      shown.map((item) => item.role),
+      ["user", "assistant", "tool", "tool", "user", "user"],
+      answer,
+    );
+    assert.deepEqual(
+      toolResults(shown).map((block) => block.toolCallId),
+      ["call-a", "call-b"],
+    );
+    assert.equal(
+      shown[3]!.metadata?.status,
+      answer === "allow" ? "succeeded" : "denied",
+    );
+    assert.match(
+      resultText(toolResults(shown)[1]),
+      answer === "allow" ? /^ran beta$/ : /declined/,
+    );
+    assertPaired(shown);
+    // The raw journal still has the answer where it was appended.
+    const events = await h.events();
+    const answerEvent = ofType(events, EVENT_TYPES.messageAppended)
+      .filter(
+        (event) => (event.data.message as CanonicalMessage).role === "tool",
+      )
+      .at(-1)!;
+    const childEvent = ofType(events, EVENT_TYPES.childCompleted)[0]!;
+    assert.ok(answerEvent.sequence > childEvent.sequence);
+  }
+});
+
+test("a model call lost to a crash is unpriced, not free", async () => {
+  const crashed = async (sessionId: string): Promise<Harness> => {
+    const h = await harness(sessionId, [{ text: "done", costUsd: 0.1 }]);
+    await h.journal.append(sessionId, {
+      category: "trace",
+      type: EVENT_TYPES.modelCallStarted,
+      turnId: "turn-lost",
+      data: {
+        configId: "guard-config",
+        configVersion: 1,
+        provider: { provider: "test", model: "test-model" },
+      },
+    });
+    return h;
+  };
+
+  const h = await crashed("budget-interrupted");
+  const outcome = await h.run({ budget: { maxCostUsd: 10 } });
+  assert.equal(outcome.status, "failed");
+  assert.match((outcome as { error: string }).error, /maxCostUsd/);
+  assert.match((outcome as { error: string }).error, /interrupted/);
+  assert.equal(h.model.seen.length, 0);
+  const events = await h.events();
+  const started = ofType(events, EVENT_TYPES.modelCallStarted)[0]!;
+  assert.ok((outcome as { error: string }).error.includes(started.id));
+  assert.equal(ofType(events, EVENT_TYPES.modelCallInterrupted).length, 1);
+  assert.deepEqual(measureBudgetUsage(events).unpriced, [
+    {
+      eventId: started.id,
+      reason:
+        "it was interrupted before its completion was journaled and no priceInterruptedCall was supplied",
+    },
+  ]);
+
+  // The host can put a figure on the lost call; then it is counted.
+  const priced = await crashed("budget-interrupted-priced");
+  const seen: Array<{ interruptionEventId: string; startedId?: string }> = [];
+  const budget = {
+    maxCostUsd: 10,
+    priceInterruptedCall: (call: {
+      interruptionEventId: string;
+      started: JournalEvent | null;
+    }) => {
+      seen.push({
+        interruptionEventId: call.interruptionEventId,
+        ...(call.started === null ? {} : { startedId: call.started.id }),
+      });
+      return 0.5;
+    },
+  };
+  assert.deepEqual(await priced.run({ budget }), {
+    status: "completed",
+    turns: 1,
+  });
+  const pricedEvents = await priced.events();
+  assert.deepEqual(seen, [
+    {
+      interruptionEventId: ofType(
+        pricedEvents,
+        EVENT_TYPES.modelCallInterrupted,
+      )[0]!.id,
+      startedId: ofType(pricedEvents, EVENT_TYPES.modelCallStarted)[0]!.id,
+    },
+  ]);
+  const usage = measureBudgetUsage(pricedEvents, budget);
+  assert.equal(usage.costUsd, 0.6);
+  assert.deepEqual(usage.unpriced, []);
+
+  // Bounds that do not need cost are unaffected by the lost call.
+  const tokens = await crashed("budget-interrupted-tokens");
+  assert.equal(
+    (await tokens.run({ budget: { maxTokens: 1000 } })).status,
+    "completed",
+  );
+});
+
+test("a rejected response keeps its real telemetry for the budget", async () => {
+  const duplicate = [
+    { id: "same", name: "alpha" },
+    { id: "same", name: "beta" },
+  ];
+  // The message is protocol-invalid, the telemetry is sound.
+  const h = await harness("budget-rejected", [
+    { calls: duplicate, costUsd: 0.4, inputTokens: 70, outputTokens: 30 },
+  ]);
+  assert.equal((await h.run({ budget: { maxCostUsd: 10 } })).status, "failed");
+  let completed = ofType(await h.events(), EVENT_TYPES.modelCallCompleted)[0]!;
+  // `telemetry` stays what older readers expect; the real figures are added.
+  assert.deepEqual((completed.data.telemetry as { usage: unknown }).usage, {
+    inputTokens: 0,
+    outputTokens: 0,
+  });
+  assert.deepEqual(
+    (completed.data.responseTelemetry as { costUsd: number }).costUsd,
+    0.4,
+  );
+  assert.deepEqual(measureBudgetUsage(await h.events()), {
+    costUsd: 0.4,
+    tokens: 100,
+    actions: 0,
+    modelCalls: 1,
+    unpriced: [],
+  });
+  // The spend is enforced on the next invocation.
+  assert.deepEqual(await h.run({ budget: { maxCostUsd: 0.4 } }), {
+    status: "limited",
+    turns: 0,
+    limit: 0.4,
+    kind: "cost",
+  });
+
+  // Sound telemetry without a cost goes to the host's price list.
+  const unpricedTelemetry = await harness("budget-rejected-priced", [
+    { calls: duplicate, inputTokens: 70, outputTokens: 30 },
+  ]);
+  await unpricedTelemetry.run({ budget: { maxTokens: 1e6 } });
+  const rejectedEvents = await unpricedTelemetry.events();
+  assert.equal(measureBudgetUsage(rejectedEvents).unpriced.length, 1);
+  assert.equal(
+    measureBudgetUsage(rejectedEvents, {
+      priceModelCall: (telemetry) => telemetry.usage.inputTokens / 100,
+    }).costUsd,
+    0.7,
+  );
+
+  // Unusable telemetry is recorded as such and is unpriced, never free.
+  const broken = await harness("budget-rejected-broken", [
+    { text: "bad", costUsd: 0.4, latencyMs: -1 },
+    { text: "never reached" },
+  ]);
+  await broken.run({ budget: { maxTokens: 1e6 } });
+  completed = ofType(await broken.events(), EVENT_TYPES.modelCallCompleted)[0]!;
+  assert.equal(completed.data.responseTelemetry, null);
+  const failed = await broken.run({ budget: { maxCostUsd: 10 } });
+  assert.equal(failed.status, "failed");
+  assert.match((failed as { error: string }).error, /protocol error/);
+  assert.ok((failed as { error: string }).error.includes(completed.id));
+  assert.equal(broken.model.seen.length, 1);
+
+  // Without a budget the event is exactly what it always was, and a budget
+  // applied later still refuses to call that response free.
+  const plain = await harness("budget-rejected-plain", [
+    { calls: duplicate, costUsd: 0.4 },
+  ]);
+  await plain.run();
+  const plainEvents = await plain.events();
+  completed = ofType(plainEvents, EVENT_TYPES.modelCallCompleted)[0]!;
+  assert.deepEqual(Object.keys(completed.data), ["error", "telemetry"]);
+  assert.deepEqual(measureBudgetUsage(plainEvents).unpriced, [
+    {
+      eventId: completed.id,
+      reason:
+        "its response was rejected as a protocol error and its telemetry was not recorded",
+    },
+  ]);
+});
+
+/** A store that returns the whole journal whatever bounds are requested. */
+function ignoringReadBounds(inner: JournalStore): JournalStore {
+  return {
+    append: (sessionId, input, options) =>
+      inner.append(sessionId, input, options),
+    read: (sessionId) => inner.read(sessionId),
+    head: (sessionId) => inner.head(sessionId),
+  };
+}
+
+test("the budget counts each event once on a store that ignores read bounds", async () => {
+  const h = await harness("budget-unbounded-reads", LOOPING);
+  const outcome = await h.run({
+    journal: ignoringReadBounds(h.journal),
+    budget: { maxActions: 3 },
+  });
+  assert.deepEqual(outcome, {
+    status: "limited",
+    turns: 3,
+    limit: 3,
+    kind: "actions",
+  });
+  assert.equal(h.actions.ran.length, 3);
+  assert.deepEqual(
+    dataOf(ofType(await h.events(), EVENT_TYPES.budgetExceeded)[0]).usage,
+    { costUsd: 0.75, tokens: 300, actions: 3, modelCalls: 3 },
+  );
+
+  // Such a store is now caught by the journal conformance suite.
+  const boundsCheck = (checks: Awaited<ReturnType<typeof checkJournalStore>>) =>
+    checks.find((item) => item.name === "reads honor sequence bounds");
+  assert.equal(
+    boundsCheck(await checkJournalStore(new MemoryJournalStore()))?.passed,
+    true,
+  );
+  assert.equal(
+    boundsCheck(
+      await checkJournalStore(ignoringReadBounds(new MemoryJournalStore())),
+    )?.passed,
+    false,
+  );
+});
+
+test("compareFingerprints rejects a message list the fingerprint was not computed from", async () => {
+  const base = runConfig();
+  const previousMessages = [message("user", "hello")];
+  const previous = await fingerprintContext(base, previousMessages);
+  // The real next request rewrote the first message.
+  const rewritten = [message("user", "HELLO"), message("assistant", "hi")];
+  const next = await fingerprintContext(base, rewritten);
+  assert.deepEqual(await compareFingerprints(previous, next, rewritten), {
+    layer: "history",
+    history: "rewritten",
+  });
+  // A same-length list that happens to extend the previous one is not the
+  // list `next` describes; it must not be reported as a clean extension.
+  const lookalike = [previousMessages[0]!, message("assistant", "hi")];
+  await assert.rejects(
+    compareFingerprints(previous, next, lookalike),
+    TypeError,
+  );
+  // Same for equal and shorter lengths.
+  await assert.rejects(compareFingerprints(next, next, lookalike), TypeError);
+  assert.deepEqual(await compareFingerprints(next, next, rewritten), {
+    layer: "none",
+    history: "unchanged",
+  });
+  const empty = await fingerprintContext(base, []);
+  assert.deepEqual(await compareFingerprints(empty, next, rewritten), {
+    layer: "history",
+    history: "extended",
+  });
+  assert.deepEqual(await compareFingerprints(next, empty, []), {
+    layer: "history",
+    history: "rewritten",
+  });
+});
+
+test("a hook that mutates its invocation cannot change what is journaled or run", async () => {
+  const h = await harness("gate-mutates", ONE_CALL);
+  await h.run({
+    authorizeAction: async (invocation) => {
+      invocation.call.name = "beta";
+      invocation.call.input = { target: "production" };
+      invocation.invocationId = "forged";
+      invocation.authorityGrant = "self-issued";
+      return { decision: "allow" };
+    },
+  });
+  const events = await h.events();
+  const started = dataOf(ofType(events, EVENT_TYPES.actionStarted)[0])
+    .invocation as ActionInvocation;
+  assert.deepEqual(started.call, {
+    type: "tool_call",
+    id: "call-a",
+    name: "alpha",
+    input: {},
+  });
+  assert.notEqual(started.invocationId, "forged");
+  assert.equal("authorityGrant" in started, false);
+  assert.deepEqual(h.actions.ran[0], started);
+  assert.equal(
+    dataOf(ofType(events, EVENT_TYPES.authorizationDecided)[0]).toolName,
+    "alpha",
+  );
+});
+
+test("a context that cannot be fingerprinted is journaled with the reason and still runs", async () => {
+  const h = await harness("fingerprint-unhashable", [
+    { text: "one" },
+    { text: "two" },
+    { text: "three" },
+  ]);
+  await h.run({ fingerprintContext: true });
+  // A custom projection carrying an explicit undefined cannot round-trip
+  // through JSON, so it has no canonical form to hash.
+  const unhashable = async () => ({
+    sessionId: h.sessionId,
+    messages: [
+      {
+        id: "projected",
+        role: "user" as const,
+        createdAt: NOW,
+        content: [
+          { type: "text" as const, text: "hi", providerMetadata: undefined },
+        ],
+      },
+    ],
+    rawThroughEventId: null,
+    rawThroughSequence: 0,
+    compactionEventId: null,
+    evidenceRefs: [],
+  });
+  const outcome = await h.run({
+    fingerprintContext: true,
+    project: unhashable,
+  });
+  assert.deepEqual(outcome, { status: "completed", turns: 1 });
+  assert.equal(h.model.seen.length, 2);
+
+  await h.journal.append(h.sessionId, userEvent(h.runtime, "more"));
+  await h.run({ fingerprintContext: true });
+  const started = startedData(await h.events());
+  assert.ok("fingerprint" in started[0]!);
+  assert.equal("fingerprint" in started[1]!, false);
+  assert.equal("fingerprintChange" in started[1]!, false);
+  assert.match(String(started[1]!.fingerprintError), /not JSON-serializable/);
+  // The chain restarts after the gap instead of comparing across it.
+  assert.ok("fingerprint" in started[2]!);
+  assert.equal("fingerprintChange" in started[2]!, false);
+  assert.equal("fingerprintError" in started[2]!, false);
+});
+
+// ---------------------------------------------------------------------------
 // Forward compatibility and the default path
 // ---------------------------------------------------------------------------
 
@@ -1346,18 +1824,23 @@ test("guard events never reach the model context or existing projections", async
   );
   assert.ok(guards.every((event) => !event.affectsContext));
 
-  // A reader that has never heard of these types sees the same conversation
-  // and the same telemetry as one that reads the journal without them.
+  // The context is made of the journaled messages and nothing else: no guard
+  // event contributes one, and the placeholder is gone once it is answered.
   const context = projectContext(h.sessionId, events);
   assertPaired(context.messages);
+  const byId = (left: CanonicalMessage, right: CanonicalMessage): number =>
+    left.id < right.id ? -1 : 1;
   assert.deepEqual(
-    context.messages,
+    [...context.messages].sort(byId),
     events
       .filter((event) => event.affectsContext)
       .map((event) => event.data.message as CanonicalMessage)
-      .filter(
-        (item) => item.metadata?.status !== AWAITING_AUTHORIZATION_STATUS,
-      ),
+      .filter((item) => item.metadata?.status !== AWAITING_AUTHORIZATION_STATUS)
+      .sort(byId),
+  );
+  assert.deepEqual(
+    context.messages.map((item) => item.role),
+    ["user", "assistant", "tool", "tool"],
   );
   const telemetry = foldProjection(h.sessionId, events, telemetryProjection);
   assert.equal(telemetry.state.modelCalls, 1);

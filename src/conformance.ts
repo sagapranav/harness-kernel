@@ -234,6 +234,33 @@ export async function checkJournalStore(
     );
   });
 
+  await check(checks, "journal", "reads honor sequence bounds", async () => {
+    const sequences = async (
+      options?: Parameters<JournalStore["read"]>[1],
+    ): Promise<string> =>
+      (await store.read(sessionId, options))
+        .map((event) => event.sequence)
+        .join(",");
+    const all = (await store.read(sessionId)).map((event) => event.sequence);
+    requireCondition(all.length >= 4, "journal is too short to bound");
+    requireCondition(
+      (await sequences({ afterSequence: 2 })) === all.slice(2).join(","),
+      "afterSequence did not exclude events at or before the bound",
+    );
+    requireCondition(
+      (await sequences({ throughSequence: 2 })) === "1,2",
+      "throughSequence did not exclude events after the bound",
+    );
+    requireCondition(
+      (await sequences({ afterSequence: 1, throughSequence: 3 })) === "2,3",
+      "combined sequence bounds did not select the window between them",
+    );
+    requireCondition(
+      (await sequences({ afterSequence: all.length })) === "",
+      "afterSequence at the head returned events",
+    );
+  });
+
   return checks;
 }
 

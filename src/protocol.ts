@@ -480,7 +480,18 @@ export type LoopLimitKind = "turns" | "cost" | "tokens" | "actions";
 
 export type LoopOutcome =
   | { status: "completed"; turns: number }
-  | { status: "checkpointed"; turns: number; reason: string }
+  | {
+      status: "checkpointed";
+      turns: number;
+      reason: string;
+      /**
+       * Set when the run stopped because the authorization gate deferred one
+       * or more tool calls; `heldCallIds` lists them. Resume once the host
+       * has an answer for each.
+       */
+      awaiting?: "authorization";
+      heldCallIds?: string[];
+    }
   | { status: "failed"; turns: number; error: string }
   | { status: "cancelled"; turns: number }
   | { status: "limited"; turns: number; limit: number; kind?: LoopLimitKind };
