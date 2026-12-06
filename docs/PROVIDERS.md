@@ -94,9 +94,20 @@ needed; `"high"` forces full tiling. Anthropic has no equivalent knob, so
 OpenRouter and most OpenAI-compatible endpoints: assistant tool calls become
 `tool_calls` entries with JSON-string arguments, and each canonical tool
 result becomes its own `role: "tool"` message keyed by `tool_call_id`.
-`toOpenAIChatTools()` encodes `ToolDefinition`s for the same requests.
+`toOpenAIChatTools()` encodes `ToolDefinition`s for the same requests, and
+`toAnthropicTools()` encodes them for the Anthropic Messages `tools` array.
 Reasoning blocks have no Chat Completions input form and follow the
 fail-loud/downgrade policy below.
+
+### Prompt-cache breakpoints
+
+`toAnthropicInput()`, `toAnthropicTools()`, `toOpenAIChatInput()`, and
+`toOpenAIChatTools()` accept an optional `cache` option that places
+`cache_control` breakpoints on the last tool, the system prompt, and the tail
+of the message list. With it, `toAnthropicInput()` may return `system` as a
+one-element block array instead of a string. Without it, every encoder's
+output is unchanged. `toOpenAIInput()` throws if given one. The rules and the
+usage fields are in [CACHING.md](CACHING.md).
 
 ## Streaming
 
@@ -197,8 +208,12 @@ still throw under either setting.
 2. Preserve the exact raw response or an artifact reference.
 3. Carry requested and served model identities separately.
 4. Distinguish end, tool use, length, pause, refusal, cancellation, and error.
-5. Record cache-read, cache-write, and reasoning usage separately.
+5. Record cache-read, cache-write, and reasoning usage separately, and say
+   whether `inputTokens` contains the cached tokens: set
+   `usage.inputAccounting` unless the adapter uses a built-in provider name
+   (see [CACHING.md](CACHING.md)).
 6. Preserve unknown blocks.
 7. Make unsupported outbound blocks throw by default; honor
-   `unencodable: "describe"` with the same placeholder shape.
+   `unencodable: "describe"` with the same placeholder shape. Honor `cache`
+   hints or throw when given them; never ignore one.
 8. Add official response fixtures and round-trip tests.

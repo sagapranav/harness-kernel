@@ -3,6 +3,7 @@ import { assertJsonSerializable } from "./json.js";
 import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 import type {
   ArtifactRef,
+  CacheWriteDetail,
   CanonicalMessage,
   ContentBlock,
   ImageBlock,
@@ -53,6 +54,104 @@ export interface ProviderEncodeOptions {
 }
 
 type UnencodableMode = NonNullable<ProviderEncodeOptions["unencodable"]>;
+
+/**
+ * Lifetime of one cache breakpoint. `"short"` is the provider default (five
+ * minutes on Anthropic); `"long"` requests the one-hour lifetime (`"1h"`).
+ */
+export type CacheTtl = "short" | "long";
+
+/**
+ * Where to place prompt-cache breakpoints, in the order providers build the
+ * cached prefix: tools, then system, then messages. Pass the same object to
+ * the tool encoder and the message encoder of one request so each can check
+ * the whole plan. A longer lifetime may not follow a shorter one.
+ */
+export interface CacheHints {
+  /** Breakpoint on the last tool definition; caches every tool. */
+  tools?: CacheTtl;
+  /** Breakpoint at the end of the system prompt. */
+  system?: CacheTtl;
+  /**
+   * Moving breakpoint on the last cacheable block of the message list, so
+   * each request reads the prefix the previous one wrote.
+   */
+  tail?: CacheTtl;
+}
+
+/** The `cache_control` wire value shared by Anthropic and OpenRouter. */
+export interface CacheControl {
+  type: "ephemeral";
+  ttl?: "1h";
+}
+
+export interface AnthropicEncodeOptions extends ProviderEncodeOptions {
+  cache?: CacheHints;
+}
+
+export interface OpenAIChatEncodeOptions extends ProviderEncodeOptions {
+  cache?: CacheHints;
+}
+
+export interface ToolEncodeOptions {
+  cache?: CacheHints;
+}
+
+/** Anthropic accepts at most this many `cache_control` breakpoints a request. */
+export const MAX_CACHE_BREAKPOINTS = 4;
+
+const CACHE_POSITIONS = ["tools", "system", "tail"] as const;
+
+/**
+ * The `cache_control` value for a lifetime. Hosts can also set it at the top
+ * level of a request body to ask Anthropic or OpenRouter for automatic
+ * caching, which the message encoders cannot do for them.
+ */
+export function cacheControl(ttl: CacheTtl): CacheControl {
+  if (ttl !== "short" && ttl !== "long") {
+    throw new TypeError('cache ttl must be "short" or "long"');
+  }
+  return ttl === "long"
+    ? { type: "ephemeral", ttl: "1h" }
+    : { type: "ephemeral" };
+}
+
+function cacheHints(options: { cache?: CacheHints }): CacheHints | null {
+  const hints = options.cache;
+  if (hints === undefined) return null;
+  if (typeof hints !== "object" || hints === null || Array.isArray(hints)) {
+    throw new TypeError("cache must be an object of breakpoint hints");
+  }
+  for (const key of Object.keys(hints)) {
+    if (!(CACHE_POSITIONS as readonly string[]).includes(key)) {
+      throw new TypeError(`unknown cache hint: ${key}`);
+    }
+  }
+  let short: string | undefined;
+  for (const position of CACHE_POSITIONS) {
+    const ttl = hints[position];
+    if (ttl === undefined) continue;
+    if (ttl !== "short" && ttl !== "long") {
+      throw new TypeError(`cache.${position} must be "short" or "long"`);
+    }
+    if (ttl === "short") short ??= position;
+    else if (short !== undefined) {
+      throw new TypeError(
+        `cache.${position} cannot be "long" after a "short" cache.${short}: longer lifetimes must come first (tools, system, tail)`,
+      );
+    }
+  }
+  return hints;
+}
+
+function sameCacheControl(existing: unknown, wanted: CacheControl): boolean {
+  const current = record(existing);
+  return (
+    current.type === wanted.type &&
+    current.ttl === wanted.ttl &&
+    Object.keys(current).every((key) => key === "type" || key === "ttl")
+  );
+}
 
 function imageDetail(
   options: ProviderEncodeOptions,
@@ -599,12 +698,22 @@ export function fromAnthropicMessage(
   const cacheWrite = tokenCount(usage.cache_creation_input_tokens);
   const outputDetails = record(usage.output_tokens_details);
   const reasoningTokens = tokenCount(outputDetails.thinking_tokens);
+  // Anthropic splits cache writes by lifetime under `cache_creation`, as
+  // `ephemeral_<ttl>_input_tokens` (`5m`, `1h`). Keep every lifetime that
+  // wrote tokens; the total stays in `cacheWriteTokens`.
+  const cacheWrites: CacheWriteDetail[] = [];
+  for (const [key, value] of Object.entries(record(usage.cache_creation))) {
+    const ttl = /^ephemeral_(.+)_input_tokens$/.exec(key)?.[1];
+    const tokens = tokenCount(value);
+    if (ttl !== undefined && tokens > 0) cacheWrites.push({ ttl, tokens });
+  }
   const normalizedUsage: TokenUsage = {
     inputTokens: tokenCount(usage.input_tokens),
     outputTokens: tokenCount(usage.output_tokens),
     ...(cacheRead === 0 ? {} : { cacheReadTokens: cacheRead }),
     ...(cacheWrite === 0 ? {} : { cacheWriteTokens: cacheWrite }),
     ...(reasoningTokens === 0 ? {} : { reasoningTokens }),
+    ...(cacheWrites.length === 0 ? {} : { cacheWrites }),
   };
   const response: NormalizedModelResponse = {
     message: message("anthropic", content, runtime, string(root.id)),
@@ -1050,6 +1159,11 @@ export function toOpenAIInput(
 ): UnknownRecord[] {
   const mode = encodeMode(options);
   const detail = imageDetail(options);
+  if ((options as { cache?: unknown }).cache !== undefined) {
+    throw new TypeError(
+      "toOpenAIInput does not place cache breakpoints; use toOpenAIChatInput or toAnthropicInput",
+    );
+  }
   assertCanonicalForEncoding("openai", messages);
   const items: UnknownRecord[] = [];
 
@@ -1216,12 +1330,134 @@ export interface AnthropicInput {
   messages: UnknownRecord[];
 }
 
-/** Encodes canonical messages for Anthropic Messages API. */
+export interface AnthropicSystemBlock {
+  type: "text";
+  text: string;
+  cache_control?: CacheControl;
+}
+
+/** `toAnthropicInput()` output when cache hints were passed. */
+export interface AnthropicCachedInput {
+  /** A block array when the system prompt carries a cache breakpoint. */
+  system?: string | AnthropicSystemBlock[];
+  messages: UnknownRecord[];
+}
+
+const ANTHROPIC_CACHEABLE_BLOCKS = new Set([
+  "text",
+  "image",
+  "document",
+  "tool_use",
+  "tool_result",
+]);
+
+/**
+ * Marks the last block that may carry `cache_control`. Thinking blocks cannot
+ * be marked and empty text blocks cannot be cached, so the search walks
+ * backward past them, and past provider-native blocks the kernel does not
+ * know to be cacheable. Marked blocks are copied; canonical input is never
+ * mutated. With no eligible block, no breakpoint is placed.
+ */
+function placeAnthropicTail(
+  messages: Array<{ role: string; content: UnknownRecord[] }>,
+  control: CacheControl,
+): void {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const content = messages[index]!.content;
+    for (let position = content.length - 1; position >= 0; position -= 1) {
+      const block = content[position]!;
+      if (
+        typeof block.type !== "string" ||
+        !ANTHROPIC_CACHEABLE_BLOCKS.has(block.type) ||
+        (block.type === "text" &&
+          (typeof block.text !== "string" || block.text.length === 0))
+      ) {
+        continue;
+      }
+      if (block.cache_control !== undefined) {
+        if (sameCacheControl(block.cache_control, control)) return;
+        throw new ProviderEncodingError(
+          "anthropic",
+          block.type,
+          "the tail block already carries a different cache_control",
+        );
+      }
+      content[position] = { ...block, cache_control: control };
+      return;
+    }
+  }
+}
+
+/**
+ * The lifetime of every breakpoint in the encoded messages, in prefix order,
+ * whether a hint placed it or the block already carried it. Content nested in
+ * a tool result precedes the tool result's own marker.
+ */
+function anthropicBreakpoints(
+  messages: Array<{ role: string; content: UnknownRecord[] }>,
+): CacheTtl[] {
+  const lifetimes: CacheTtl[] = [];
+  const read = (block: UnknownRecord): void => {
+    if (block.cache_control === undefined) return;
+    lifetimes.push(record(block.cache_control).ttl === "1h" ? "long" : "short");
+  };
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === "tool_result" && Array.isArray(block.content)) {
+        for (const nested of block.content) read(record(nested));
+      }
+      read(block);
+    }
+  }
+  return lifetimes;
+}
+
+/**
+ * Hints are checked against each other when they are read, but a block can
+ * also arrive with its own marker. The provider sees one sequence, so the
+ * limit and the longer-lifetimes-first rule are checked on all of it.
+ */
+function assertBreakpointPlan(provider: string, lifetimes: CacheTtl[]): void {
+  if (lifetimes.length > MAX_CACHE_BREAKPOINTS) {
+    throw new ProviderEncodingError(
+      provider,
+      "cache_control",
+      `request would carry ${lifetimes.length} cache breakpoints; Anthropic accepts at most ${MAX_CACHE_BREAKPOINTS}`,
+    );
+  }
+  const firstShort = lifetimes.indexOf("short");
+  if (firstShort >= 0 && lifetimes.lastIndexOf("long") > firstShort) {
+    throw new ProviderEncodingError(
+      provider,
+      "cache_control",
+      "a one-hour cache breakpoint would follow a five-minute one; longer lifetimes must come first (tools, system, messages)",
+    );
+  }
+}
+
+/**
+ * Encodes canonical messages for Anthropic Messages API. With `cache` hints
+ * the system prompt and the tail of the message list carry `cache_control`
+ * breakpoints; without them the output is unchanged.
+ */
 export function toAnthropicInput(
   messages: CanonicalMessage[],
-  options: ProviderEncodeOptions = {},
-): AnthropicInput {
+  options?: ProviderEncodeOptions & { cache?: undefined },
+): AnthropicInput;
+export function toAnthropicInput(
+  messages: CanonicalMessage[],
+  options: AnthropicEncodeOptions,
+): AnthropicCachedInput;
+export function toAnthropicInput(
+  messages: CanonicalMessage[],
+  options?: AnthropicEncodeOptions,
+): AnthropicCachedInput;
+export function toAnthropicInput(
+  messages: CanonicalMessage[],
+  options: AnthropicEncodeOptions = {},
+): AnthropicInput | AnthropicCachedInput {
   const mode = encodeMode(options);
+  const hints = cacheHints(options);
   assertCanonicalForEncoding("anthropic", messages);
   const systemParts: string[] = [];
   for (const source of messages.filter(
@@ -1396,10 +1632,59 @@ export function toAnthropicInput(
     previousRole = source.role;
   }
 
+  if (hints === null) {
+    return {
+      ...(systemParts.length === 0 ? {} : { system: systemParts.join("\n") }),
+      messages: encoded,
+    };
+  }
+
+  const systemText = systemParts.join("\n");
+  const systemBreakpoint = hints.system !== undefined && systemText.length > 0;
+  if (hints.tail !== undefined) {
+    placeAnthropicTail(encoded, cacheControl(hints.tail));
+  }
+  assertBreakpointPlan("anthropic", [
+    ...(hints.tools === undefined ? [] : [hints.tools]),
+    ...(systemBreakpoint ? [hints.system!] : []),
+    ...anthropicBreakpoints(encoded),
+  ]);
   return {
-    ...(systemParts.length === 0 ? {} : { system: systemParts.join("\n") }),
+    ...(systemParts.length === 0
+      ? {}
+      : {
+          system: systemBreakpoint
+            ? [
+                {
+                  type: "text" as const,
+                  text: systemText,
+                  cache_control: cacheControl(hints.system!),
+                },
+              ]
+            : systemText,
+        }),
     messages: encoded,
   };
+}
+
+/**
+ * Encodes tool definitions for the Anthropic Messages API `tools` array, in
+ * the given order. `cache.tools` places a breakpoint on the last tool, which
+ * caches every definition before it as one prefix.
+ */
+export function toAnthropicTools(
+  tools: ToolDefinition[],
+  options: ToolEncodeOptions = {},
+): UnknownRecord[] {
+  const hints = cacheHints(options);
+  return tools.map((tool, index) => ({
+    name: tool.name,
+    description: tool.description,
+    input_schema: tool.inputSchema,
+    ...(hints?.tools !== undefined && index === tools.length - 1
+      ? { cache_control: cacheControl(hints.tools) }
+      : {}),
+  }));
 }
 
 /**
@@ -1410,10 +1695,11 @@ export function toAnthropicInput(
  */
 export function toOpenAIChatInput(
   messages: CanonicalMessage[],
-  options: ProviderEncodeOptions = {},
+  options: OpenAIChatEncodeOptions = {},
 ): UnknownRecord[] {
   const mode = encodeMode(options);
   const detail = imageDetail(options);
+  const hints = cacheHints(options);
   assertCanonicalForEncoding("openai-chat", messages);
   const wire: UnknownRecord[] = [];
 
@@ -1536,18 +1822,86 @@ export function toOpenAIChatInput(
     wire.push({ role: source.role, content: text.join("\n") });
   }
 
+  if (hints !== null) {
+    if (hints.system !== undefined) {
+      let last = -1;
+      while (wire[last + 1]?.role === "system") last += 1;
+      if (last >= 0) markChatMessage(wire, last, cacheControl(hints.system));
+    }
+    if (hints.tail !== undefined) {
+      const control = cacheControl(hints.tail);
+      for (let index = wire.length - 1; index >= 0; index -= 1) {
+        if (markChatMessage(wire, index, control)) break;
+      }
+    }
+  }
   return wire;
 }
 
-/** Encodes tool definitions for Chat Completions / OpenRouter requests. */
-export function toOpenAIChatTools(tools: ToolDefinition[]): UnknownRecord[] {
-  return tools.map((tool) => ({
+/**
+ * Puts `cache_control` on the last non-empty text part of one Chat
+ * Completions message, converting string content to the content-part form
+ * OpenRouter documents for breakpoints. Returns false when the message has
+ * no text to mark. A part that already carries a breakpoint keeps it: the
+ * system breakpoint is placed first and is never the shorter lifetime.
+ */
+function markChatMessage(
+  wire: UnknownRecord[],
+  index: number,
+  control: CacheControl,
+): boolean {
+  const message = wire[index]!;
+  if (typeof message.content === "string") {
+    if (message.content.length === 0) return false;
+    wire[index] = {
+      ...message,
+      content: [
+        { type: "text", text: message.content, cache_control: control },
+      ],
+    };
+    return true;
+  }
+  if (!Array.isArray(message.content)) return false;
+  const parts = message.content as UnknownRecord[];
+  for (let position = parts.length - 1; position >= 0; position -= 1) {
+    const part = parts[position]!;
+    if (
+      part.type !== "text" ||
+      typeof part.text !== "string" ||
+      part.text.length === 0
+    ) {
+      continue;
+    }
+    if (part.cache_control === undefined) {
+      const marked = [...parts];
+      marked[position] = { ...part, cache_control: control };
+      wire[index] = { ...message, content: marked };
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Encodes tool definitions for Chat Completions / OpenRouter requests, in the
+ * given order. `cache.tools` places an Anthropic-style `cache_control`
+ * breakpoint on the last tool, for endpoints that accept one (OpenRouter).
+ */
+export function toOpenAIChatTools(
+  tools: ToolDefinition[],
+  options: ToolEncodeOptions = {},
+): UnknownRecord[] {
+  const hints = cacheHints(options);
+  return tools.map((tool, index) => ({
     type: "function",
     function: {
       name: tool.name,
       description: tool.description,
       parameters: tool.inputSchema,
     },
+    ...(hints?.tools !== undefined && index === tools.length - 1
+      ? { cache_control: cacheControl(hints.tools) }
+      : {}),
   }));
 }
 

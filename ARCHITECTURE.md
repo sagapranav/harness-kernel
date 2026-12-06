@@ -4,6 +4,8 @@
 
 Harness Kernel owns durable semantic contracts. An application owns its models,
 tools, policy, credentials, workflow topology, user experience, and deployment.
+[docs/SCOPE.md](docs/SCOPE.md) is the test for which side of that line a
+change falls on.
 
 The semantic core is organized around five runtime objects:
 
@@ -42,6 +44,17 @@ Every session owns one append-only causal chain. Events distinguish:
 `affectsContext` is explicit because category and model visibility are separate
 concerns.
 
+Two groups of events are not part of the conversation and are never
+context-visible. The loop's opt-in guards journal what a host hook decided or
+what the loop measured: `authorization.decided`, `authorization.requested`,
+and `budget.exceeded`, plus optional fields on `model.call.started` for a
+changed config and a context fingerprint. The run record is appended by the
+host, between runs, to say what a run started from, what it changed, and what
+was thought of it: `environment.recorded`, `workspace.changed`,
+`feedback.recorded`, and `evaluation.recorded`. Both are facts beside the
+transcript; neither changes what the model sees. See
+[docs/EVENTS.md](docs/EVENTS.md).
+
 ### Artifacts
 
 Large, binary, repeated, or provider-native payloads belong in an
@@ -56,6 +69,21 @@ change.
 
 The model-facing context is one projection. Compaction changes that projection
 by adding a `context.compacted` event; it does not replace earlier events.
+
+The built-in cold projections follow the same rule. `telemetryProjection`
+folds usage, actions, outcomes, and prompt-cache health; because providers
+disagree on whether an input-token count includes cached tokens, its cache
+figures go through one accounting helper and leave out a call whose
+accounting is unknown rather than guess
+([docs/CACHING.md](docs/CACHING.md)). Its `costUsd` sums the costs that were
+reported, and `unpricedModelCalls` counts the calls that reported none.
+`evaluationProjection` folds feedback and verdicts, and keeps "not
+evaluated" distinct from "failed" ([docs/RECORD.md](docs/RECORD.md)).
+
+An export is a projection for another tool. `toAtifTrajectory()` writes one
+session as an ATIF trajectory. It is lossy by design, omits what the journal
+cannot support, and counts what it left out; a journal cannot be rebuilt from
+it ([docs/EXPORT.md](docs/EXPORT.md)).
 
 ## Runtime and storage boundary
 
@@ -87,13 +115,51 @@ config/session puts remain immutable.
 8. append source-order tool-result messages;
 9. repeat or return a data-shaped outcome.
 
+Four opt-in guards attach to those steps. Each is a host hook or flag plus
+journaled facts, and with none set the sequence above is unchanged, event for
+event:
+
+- `budget` is checked at each turn boundary, before step 2. It measures cost,
+  tokens, and started actions from the journal and, once a bound is reached,
+  appends `budget.exceeded` and returns a `limited` outcome. Under a cost
+  bound, a call whose cost is unknown fails the run instead of counting as
+  free. A call lost to a crash and a response the loop rejected are not
+  assumed free either: the provider may have billed both.
+- `markConfigChanges` adds a `configChange` field to the first
+  `model.call.started` of an invocation when the config differs from the one
+  the last model call used. The marker and the call are one append, so a
+  crash cannot leave one without the other.
+- `fingerprintContext` adds a hash of the tools, system prompt, and message
+  history to `model.call.started` in step 3, and how it differs from the
+  previous call. It is a diagnostic and never fails a run: a context that
+  cannot be fingerprinted is journaled with the reason and still gets its
+  model call.
+- `authorizeAction` is consulted between steps 5 and 6, once per tool call,
+  in source order, and for every call of the turn before any of them runs.
+  Each decision is journaled. An allowed call executes. A denied call never
+  starts; its tool result is an error naming the reason. A held call
+  (`ask`) never starts either: the loop records `authorization.requested`,
+  gives the call a placeholder result so the transcript stays paired, and
+  ends the run `checkpointed`, naming the held calls, until a later
+  invocation's gate answers. The context then shows the answer where the
+  placeholder stood, so anything appended during the hold does not separate
+  a result from its call. Step 1 consults the same gate for calls a crash
+  left unstarted. The hook receives a copy of the invocation; it decides and
+  cannot edit.
+
+A hook that throws or returns a malformed decision ends the run `failed`. It
+is never read as permission. See [docs/GUARDS.md](docs/GUARDS.md).
+
 Every append the loop makes is an expected-head compare-and-append serialized
 behind the head it last observed. A concurrent foreign writer therefore
 surfaces as a `JournalConflictError` instead of an interleaved transcript,
 independent of any lease machinery.
 
 Policy, approvals, sandboxing, retrieval, and UI broadcasting remain outside
-this function. Streaming passes through it without touching durability: the
+this function. The gate is a place to ask, not a policy: the rules, who may
+approve, how a request reaches them, and where the answer is stored are the
+host's. The budget is a stop, not a price list. Streaming passes through the
+loop without touching durability: the
 invoker forwards incremental `ModelStreamEvent`s to the host's
 `onModelStream` hook, and the journal records only the complete normalized
 response.
@@ -205,7 +271,15 @@ are genuinely shared. Use a provider adapter and a `provider` block or artifact
 reference instead.
 
 Provider encoders must either encode a block or throw. Silent omission creates
-a false transcript and is never an acceptable compatibility strategy.
+a false transcript and is never an acceptable compatibility strategy. The
+same holds for prompt-cache hints: an encoder that cannot express a requested
+breakpoint throws, and without a `cache` option its output is unchanged.
+Encoders return messages and tool definitions, never whole requests, so
+request-level cache fields stay with the host.
+
+Extend the loop the same way as the protocol: by an optional hook or flag
+whose absence leaves the event sequence unchanged, and which journals what
+was decided rather than deciding it.
 
 ## Non-goals
 
@@ -213,9 +287,22 @@ a false transcript and is never an acceptable compatibility strategy.
 - A prescribed queue, lock service, database, or cloud
 - Credential vaults
 - Approval UX
+- Permission rules, modes, or classifiers. The loop has an authorization hook
+  and journals each decision; it holds no policy and delivers no request.
+- Price tables, currencies, or quotas. The loop has a budget stop; the host
+  prices the calls a provider did not.
+- Cache-key, keep-alive, or cache-lifetime strategy. The encoders place the
+  cache breakpoints they are asked for and telemetry reports cache health;
+  the kernel sends no requests.
+- Checks, judges, datasets, or benchmarks. The kernel defines the events that
+  record their verdicts.
+- Capturing environments or diffing workspaces. The kernel defines the events
+  that record them.
+- Importers for other tools' transcripts, or exporters that need a dependency
 - Provider SDK lifecycle
 - Prompt management
 - Retrieval/vector databases
 - Framework-specific dependency injection
 
 Those systems can consume the kernel’s events and implement its interfaces.
+[docs/SCOPE.md](docs/SCOPE.md) lists where each concern lives.

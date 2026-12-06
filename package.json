@@ -1,6 +1,6 @@
 {
   "name": "@sagapranav/harness-kernel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Provider-neutral, append-only primitives for building durable agent harnesses.",
   "type": "module",
   "license": "MIT",
@@ -80,6 +80,18 @@
     "./mailbox": {
       "types": "./dist/src/mailbox.d.ts",
       "import": "./dist/src/mailbox.js"
+    },
+    "./fingerprint": {
+      "types": "./dist/src/fingerprint.d.ts",
+      "import": "./dist/src/fingerprint.js"
+    },
+    "./record": {
+      "types": "./dist/src/record.d.ts",
+      "import": "./dist/src/record.js"
+    },
+    "./atif": {
+      "types": "./dist/src/atif.d.ts",
+      "import": "./dist/src/atif.js"
     }
   },
   "files": [
@@ -90,6 +102,7 @@
     "examples",
     "AGENTS.md",
     "ARCHITECTURE.md",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE"
   ],

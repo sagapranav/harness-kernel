@@ -1,10 +1,22 @@
 import { assertArtifactRef } from "./artifacts.js";
-import { assertJsonSerializable } from "./json.js";
+import {
+  compareFingerprints,
+  fingerprintContext,
+  isContextFingerprint,
+  type ContextFingerprint,
+} from "./fingerprint.js";
+import { assertJsonSerializable, cloneJson } from "./json.js";
 import type { JournalStore } from "./journal.js";
 import { receiveMailbox, type MailboxStore } from "./mailbox.js";
-import { EVENT_TYPES, messageEvent, projectContext } from "./projection.js";
+import {
+  AWAITING_AUTHORIZATION_STATUS,
+  EVENT_TYPES,
+  messageEvent,
+  projectContext,
+} from "./projection.js";
 import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 import type {
+  ActionAuthorization,
   ActionInvocation,
   ActionReceipt,
   AppendEventInput,
@@ -12,8 +24,11 @@ import type {
   ContextProjection,
   ImmutableRunConfig,
   JournalEvent,
+  LoopLimitKind,
   LoopOutcome,
+  Metadata,
   ModelStreamEvent,
+  ModelTelemetry,
   NormalizedModelResponse,
   ToolCallBlock,
 } from "./protocol.js";
@@ -43,6 +58,40 @@ export interface ActionExecutor {
     invocation: ActionInvocation,
     signal?: AbortSignal,
   ): Promise<ActionReceipt>;
+}
+
+/**
+ * Spend bounds checked before every new model call. Usage is measured from
+ * the journal, never from process memory, so it survives crashes and
+ * continuations. A limit is the amount that may be used: once measured usage
+ * reaches it, no further model call starts.
+ */
+export interface LoopBudget {
+  /** Total model cost in USD. Requires every call to be priceable. */
+  maxCostUsd?: number;
+  /** Total `usage.inputTokens + usage.outputTokens` as journaled. */
+  maxTokens?: number;
+  /** Total `action.started` events, i.e. side effects begun. */
+  maxActions?: number;
+  /**
+   * `session` (default) counts the whole journal. `run` counts events after
+   * the most recent `run.completed` whose outcome is not `checkpointed`, so a
+   * checkpoint continuation keeps spending the same allowance.
+   */
+  scope?: "session" | "run";
+  /** Host pricing for calls whose telemetry carries no `costUsd`. */
+  priceModelCall?: (telemetry: ModelTelemetry) => number;
+  /**
+   * Host pricing for a model call that crashed between its request and its
+   * journaled completion. The provider may have billed it, but no telemetry
+   * exists, so the host supplies an estimate (or 0 if it knows such requests
+   * are free). `started` is the call's model.call.started event when the
+   * journal still identifies it. Without this hook such a call is unpriced.
+   */
+  priceInterruptedCall?: (call: {
+    interruptionEventId: string;
+    started: JournalEvent | null;
+  }) => number;
 }
 
 export interface AgentLoopOptions {
@@ -96,6 +145,39 @@ export interface AgentLoopOptions {
    * responses, so nothing durable depends on having observed the stream.
    */
   onModelStream?: (event: ModelStreamEvent, turnId: string) => void;
+  /**
+   * Host policy gate consulted for every tool call before its action.started
+   * event, including never-started calls found by crash recovery. Every
+   * decision is journaled as authorization.decided. `deny` gives the model an
+   * error tool result and no side effect; `ask` records
+   * authorization.requested, holds that call, and checkpoints the run until a
+   * later invocation's gate answers allow or deny. A hook that throws or
+   * returns a malformed decision fails the run; it is never a silent allow.
+   */
+  authorizeAction?: (
+    invocation: ActionInvocation,
+  ) => Promise<ActionAuthorization>;
+  /**
+   * Stop before a new model call once journaled cost, tokens, or started
+   * actions reach a bound. Appends budget.exceeded and returns a `limited`
+   * outcome naming the bound in `kind`.
+   */
+  budget?: LoopBudget;
+  /**
+   * Record a `configChange` field on the first model.call.started event made
+   * under a config id or version that differs from the journal's most recent
+   * model call. The marker and the call are one event, so neither can exist
+   * without the other.
+   */
+  markConfigChanges?: boolean;
+  /**
+   * Add a context fingerprint to every model.call.started event and, from
+   * the session's second fingerprinted call on, how it differs from the
+   * previous one. Diagnoses prompt-cache misses; never changes the request
+   * and never fails the run: a context that cannot be fingerprinted is
+   * journaled with `fingerprintError` instead.
+   */
+  fingerprintContext?: boolean;
 }
 
 /** Reads through a function call so control flow narrowing cannot cache it. */
@@ -248,13 +330,57 @@ function tokenCount(value: unknown): boolean {
 }
 
 export interface ActionStateInspection {
-  /** Calls journaled in an assistant message before any execution trace. */
+  /**
+   * Calls journaled in an assistant message before any execution trace and
+   * not held or denied by the authorization gate.
+   */
   unstartedCalls: Array<{ call: ToolCallBlock; turnId: string | null }>;
   unresolved: Array<{ invocation: ActionInvocation; receipt?: ActionReceipt }>;
   missingResults: Array<{
     invocation: ActionInvocation;
     receipt: ActionReceipt;
   }>;
+  /**
+   * Never-started calls the gate deferred: the latest decision for the call
+   * is `ask`, or an authorization.requested event is still unanswered.
+   * `requestEventId` is null and `hasPlaceholder` false when a crash came
+   * before the request or the placeholder tool result was journaled.
+   */
+  awaitingAuthorization: Array<{
+    call: ToolCallBlock;
+    turnId: string | null;
+    requestEventId: string | null;
+    hasPlaceholder: boolean;
+  }>;
+  /**
+   * Calls with a journaled deny decision whose model-visible denial was never
+   * journaled. A denial is terminal; recovery repairs the missing tool result
+   * from the decision instead of consulting the gate again.
+   */
+  deniedWithoutResult: Array<{
+    call: ToolCallBlock;
+    turnId: string | null;
+    decisionEventId: string;
+    reason: string;
+  }>;
+}
+
+/** A never-started call in source order, with what the gate last said. */
+interface GatePendingCall {
+  call: ToolCallBlock;
+  turnId: string | null;
+  denied: { decisionEventId: string; reason: string } | null;
+  /** Non-null while the call is deferred; see `awaitingAuthorization`. */
+  hold: CallHold | null;
+  hasPlaceholder: boolean;
+}
+
+interface CallHold {
+  requestEventId: string | null;
+  /** The latest `ask` decision, whose reason and request a repair reuses. */
+  decisionEventId: string | null;
+  reason?: string;
+  request?: Metadata;
 }
 
 /**
@@ -264,6 +390,40 @@ export interface ActionStateInspection {
 export function inspectActionState(
   events: JournalEvent[],
 ): ActionStateInspection {
+  const { neverStarted, unresolved, missingResults } = scanActionState(events);
+  const unstartedCalls: ActionStateInspection["unstartedCalls"] = [];
+  const awaitingAuthorization: ActionStateInspection["awaitingAuthorization"] =
+    [];
+  const deniedWithoutResult: ActionStateInspection["deniedWithoutResult"] = [];
+  for (const item of neverStarted) {
+    const { call, turnId } = item;
+    if (item.denied !== null) {
+      deniedWithoutResult.push({ call, turnId, ...item.denied });
+    } else if (item.hold !== null) {
+      awaitingAuthorization.push({
+        call,
+        turnId,
+        requestEventId: item.hold.requestEventId,
+        hasPlaceholder: item.hasPlaceholder,
+      });
+    } else {
+      unstartedCalls.push({ call, turnId });
+    }
+  }
+  return {
+    unstartedCalls,
+    unresolved,
+    missingResults,
+    awaitingAuthorization,
+    deniedWithoutResult,
+  };
+}
+
+function scanActionState(events: JournalEvent[]): {
+  neverStarted: GatePendingCall[];
+  unresolved: ActionStateInspection["unresolved"];
+  missingResults: ActionStateInspection["missingResults"];
+} {
   const calls = new Map<
     string,
     { call: ToolCallBlock; turnId: string | null }
@@ -272,15 +432,55 @@ export function inspectActionState(
   const receipts = new Map<string, ActionReceipt>();
   const resultCallIds = new Set<string>();
   const resultInvocationStatuses = new Map<string, unknown>();
+  // Authorization facts per call id. A deny is terminal and sticks. An `ask`
+  // holds the call from the moment it is journaled, before its request event
+  // exists, until a later allow or deny answers it.
+  const denials = new Map<
+    string,
+    { decisionEventId: string; reason: string }
+  >();
+  const asks = new Map<string, Omit<CallHold, "requestEventId">>();
+  const openRequests = new Map<string, string>();
+  const placeholderCallIds = new Set<string>();
 
   for (const event of events) {
     const data = eventRecord(event);
-    if (event.type === EVENT_TYPES.messageAppended) {
+    if (event.type === EVENT_TYPES.authorizationDecided) {
+      if (typeof data.callId !== "string") continue;
+      if (data.decision === "ask") {
+        const request = record(data.request);
+        asks.set(data.callId, {
+          decisionEventId: event.id,
+          ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+          ...(request === null ? {} : { request }),
+        });
+      } else if (data.decision === "deny") {
+        asks.delete(data.callId);
+        openRequests.delete(data.callId);
+        if (!denials.has(data.callId)) {
+          denials.set(data.callId, {
+            decisionEventId: event.id,
+            reason: typeof data.reason === "string" ? data.reason : "",
+          });
+        }
+      } else if (data.decision === "allow") {
+        asks.delete(data.callId);
+        openRequests.delete(data.callId);
+      }
+    } else if (event.type === EVENT_TYPES.authorizationRequested) {
+      if (typeof data.callId === "string") {
+        openRequests.set(data.callId, event.id);
+      }
+    } else if (event.type === EVENT_TYPES.messageAppended) {
       const message =
         typeof data.message === "object" && data.message !== null
           ? (data.message as CanonicalMessage)
           : null;
       if (message !== null && Array.isArray(message.content)) {
+        // A placeholder keeps the transcript paired while a call awaits
+        // authorization; it is not the call's result.
+        const placeholder =
+          message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
         for (const candidate of message.content) {
           const block = record(candidate);
           if (
@@ -297,7 +497,9 @@ export function inspectActionState(
             block?.type === "tool_result" &&
             typeof block.toolCallId === "string"
           ) {
-            resultCallIds.add(block.toolCallId);
+            (placeholder ? placeholderCallIds : resultCallIds).add(
+              block.toolCallId,
+            );
           }
         }
         const invocationId = message.metadata?.invocationId;
@@ -322,9 +524,24 @@ export function inspectActionState(
   const startedCallIds = new Set(
     [...starts.values()].map((invocation) => invocation.call.id),
   );
-  const unstartedCalls = [...calls.values()].filter(
-    ({ call }) => !startedCallIds.has(call.id) && !resultCallIds.has(call.id),
-  );
+  const neverStarted: GatePendingCall[] = [...calls.values()]
+    .filter(
+      ({ call }) => !startedCallIds.has(call.id) && !resultCallIds.has(call.id),
+    )
+    .map(({ call, turnId }) => {
+      const ask = asks.get(call.id);
+      const requestEventId = openRequests.get(call.id) ?? null;
+      return {
+        call,
+        turnId,
+        denied: denials.get(call.id) ?? null,
+        hold:
+          ask === undefined && requestEventId === null
+            ? null
+            : { decisionEventId: null, ...ask, requestEventId },
+        hasPlaceholder: placeholderCallIds.has(call.id),
+      };
+    });
   const unresolved: ActionStateInspection["unresolved"] = [];
   const missingResults: ActionStateInspection["missingResults"] = [];
   for (const invocation of starts.values()) {
@@ -349,44 +566,11 @@ export function inspectActionState(
       if (!hasMatchingProjection) missingResults.push({ invocation, receipt });
     }
   }
-  return { unstartedCalls, unresolved, missingResults };
+  return { neverStarted, unresolved, missingResults };
 }
 
-function modelProtocolError(response: NormalizedModelResponse): string | null {
-  try {
-    assertJsonSerializable(response);
-  } catch (error) {
-    return `model response is not durable JSON: ${errorText(error)}`;
-  }
-  const root = record(response);
-  if (root === null) return "model response must be an object";
-  const message = record(root.message);
-  if (message === null) return "model response message must be an object";
-  if (typeof message.id !== "string" || message.id.length === 0)
-    return "model response message id must be a non-empty string";
-  if (message.role !== "assistant")
-    return "model response must use assistant role";
-  if (
-    typeof message.createdAt !== "string" ||
-    Number.isNaN(Date.parse(message.createdAt))
-  ) {
-    return "model response createdAt must be an ISO-compatible timestamp";
-  }
-  if (message.provider !== undefined && typeof message.provider !== "string")
-    return "model response provider must be a string";
-  const contentError = contentProtocolError(message.content);
-  if (contentError !== null) return contentError;
-
-  const ids = new Set<string>();
-  for (const call of toolCalls(response.message)) {
-    if (ids.has(call.id)) return `duplicate tool call id: ${call.id}`;
-    if (call.inputParseError !== undefined) {
-      return `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`;
-    }
-    ids.add(call.id);
-  }
-
-  const telemetry = record(root.telemetry);
+function telemetryProtocolError(value: unknown): string | null {
+  const telemetry = record(value);
   if (telemetry === null) return "model telemetry must be an object";
   if (typeof telemetry.provider !== "string" || telemetry.provider.length === 0)
     return "model telemetry provider must be a non-empty string";
@@ -443,6 +627,61 @@ function modelProtocolError(response: NormalizedModelResponse): string | null {
       return `model telemetry ${key} must be a string`;
     }
   }
+  return null;
+}
+
+/**
+ * The telemetry of a response the loop is about to reject, when that part of
+ * it is sound. A malformed message does not make the provider's usage and
+ * cost figures unreliable, and a budget must not lose them.
+ */
+function usableTelemetry(response: unknown): ModelTelemetry | null {
+  const telemetry = record(response)?.telemetry;
+  if (telemetryProtocolError(telemetry) !== null) return null;
+  try {
+    assertJsonSerializable(telemetry);
+  } catch {
+    return null;
+  }
+  return telemetry as ModelTelemetry;
+}
+
+function modelProtocolError(response: NormalizedModelResponse): string | null {
+  try {
+    assertJsonSerializable(response);
+  } catch (error) {
+    return `model response is not durable JSON: ${errorText(error)}`;
+  }
+  const root = record(response);
+  if (root === null) return "model response must be an object";
+  const message = record(root.message);
+  if (message === null) return "model response message must be an object";
+  if (typeof message.id !== "string" || message.id.length === 0)
+    return "model response message id must be a non-empty string";
+  if (message.role !== "assistant")
+    return "model response must use assistant role";
+  if (
+    typeof message.createdAt !== "string" ||
+    Number.isNaN(Date.parse(message.createdAt))
+  ) {
+    return "model response createdAt must be an ISO-compatible timestamp";
+  }
+  if (message.provider !== undefined && typeof message.provider !== "string")
+    return "model response provider must be a string";
+  const contentError = contentProtocolError(message.content);
+  if (contentError !== null) return contentError;
+
+  const ids = new Set<string>();
+  for (const call of toolCalls(response.message)) {
+    if (ids.has(call.id)) return `duplicate tool call id: ${call.id}`;
+    if (call.inputParseError !== undefined) {
+      return `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`;
+    }
+    ids.add(call.id);
+  }
+
+  const telemetryError = telemetryProtocolError(root.telemetry);
+  if (telemetryError !== null) return telemetryError;
 
   if (root.providerSnapshot !== undefined) {
     const snapshot = record(root.providerSnapshot);
@@ -538,19 +777,40 @@ async function appendOutcome(
   return outcome;
 }
 
-async function executeOne(
+function createInvocation(
   options: AgentLoopOptions,
-  appender: SessionAppender,
   turnId: string | null,
   call: ToolCallBlock,
-): Promise<{ invocation: ActionInvocation; receipt: ActionReceipt }> {
-  const invocation: ActionInvocation = {
+): ActionInvocation {
+  return {
     invocationId: (options.runtime ?? defaultRuntime).createId("invocation"),
     sessionId: options.sessionId,
     turnId: turnId ?? "",
     call,
     idempotencyKey: `${options.sessionId}:${call.id}`,
   };
+}
+
+function executeOne(
+  options: AgentLoopOptions,
+  appender: SessionAppender,
+  turnId: string | null,
+  call: ToolCallBlock,
+): Promise<{ invocation: ActionInvocation; receipt: ActionReceipt }> {
+  return executeInvocation(
+    options,
+    appender,
+    turnId,
+    createInvocation(options, turnId, call),
+  );
+}
+
+async function executeInvocation(
+  options: AgentLoopOptions,
+  appender: SessionAppender,
+  turnId: string | null,
+  invocation: ActionInvocation,
+): Promise<{ invocation: ActionInvocation; receipt: ActionReceipt }> {
   await appender.append({
     category: "trace",
     type: EVENT_TYPES.actionStarted,
@@ -605,6 +865,642 @@ function resultMessage(
       evidenceRefs: receipt.evidenceRefs ?? [],
     },
   };
+}
+
+/**
+ * A guard hook threw or returned something unusable. The run ends `failed`
+ * with this message journaled; a broken gate is never read as permission.
+ */
+class GuardFailure extends Error {}
+
+function authorizationProtocolError(value: unknown): string | null {
+  const decision = record(value);
+  if (decision === null) return "the decision must be an object";
+  const reasonIsOptionalString =
+    decision.reason === undefined || typeof decision.reason === "string";
+  switch (decision.decision) {
+    case "allow":
+      if (
+        decision.grant !== undefined &&
+        (typeof decision.grant !== "string" || decision.grant.length === 0)
+      ) {
+        return "an allow grant must be a non-empty string";
+      }
+      return reasonIsOptionalString ? null : "an allow reason must be a string";
+    case "deny":
+      return typeof decision.reason === "string" && decision.reason.length > 0
+        ? null
+        : "a deny decision requires a non-empty reason";
+    case "ask":
+      if (!reasonIsOptionalString) return "an ask reason must be a string";
+      if (decision.request === undefined) return null;
+      if (record(decision.request) === null)
+        return "an ask request must be an object";
+      try {
+        assertJsonSerializable(decision.request);
+        return null;
+      } catch (error) {
+        return `an ask request must be durable JSON: ${errorText(error)}`;
+      }
+    default:
+      return `unknown decision ${JSON.stringify(decision.decision) ?? "undefined"}`;
+  }
+}
+
+type GateOutcome =
+  | { decision: "allow"; invocation: ActionInvocation }
+  | { decision: "deny"; decisionEventId: string; reason: string }
+  | {
+      decision: "ask";
+      requestEventId: string;
+      requestCreated: boolean;
+      reason?: string;
+    };
+
+/**
+ * Consults the host gate for one never-started call and journals what it
+ * said. `openRequestEventId` is the unanswered authorization.requested event
+ * for this call, if any, so a repeated `ask` does not request twice.
+ */
+async function authorizeCall(
+  options: AgentLoopOptions,
+  authorize: NonNullable<AgentLoopOptions["authorizeAction"]>,
+  appender: SessionAppender,
+  turnId: string | null,
+  call: ToolCallBlock,
+  openRequestEventId: string | null,
+): Promise<GateOutcome> {
+  const invocation = createInvocation(options, turnId, call);
+  const label = `tool call ${call.id} (${call.name})`;
+  let decision: ActionAuthorization;
+  try {
+    // The hook decides; it does not edit. It works on a copy so nothing it
+    // does to the object can change what action.started journals.
+    decision = await authorize(cloneJson(invocation));
+  } catch (error) {
+    throw new GuardFailure(
+      `authorizeAction failed for ${label}: ${errorText(error)}`,
+    );
+  }
+  const problem = authorizationProtocolError(decision);
+  if (problem !== null) {
+    throw new GuardFailure(
+      `authorizeAction returned an invalid decision for ${label}: ${problem}`,
+    );
+  }
+  const decided = await appender.append({
+    category: "trace",
+    type: EVENT_TYPES.authorizationDecided,
+    turnId,
+    data: {
+      callId: call.id,
+      toolName: call.name,
+      invocationId: invocation.invocationId,
+      decision: decision.decision,
+      ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+      ...(decision.decision === "allow" && decision.grant !== undefined
+        ? { grant: decision.grant }
+        : {}),
+      ...(decision.decision === "ask" && decision.request !== undefined
+        ? { request: decision.request }
+        : {}),
+    },
+  });
+  if (decision.decision === "allow") {
+    if (decision.grant !== undefined)
+      invocation.authorityGrant = decision.grant;
+    return { decision: "allow", invocation };
+  }
+  if (decision.decision === "deny") {
+    return {
+      decision: "deny",
+      decisionEventId: decided.id,
+      reason: decision.reason,
+    };
+  }
+  const reason =
+    decision.reason === undefined ? {} : { reason: decision.reason };
+  if (openRequestEventId !== null) {
+    return {
+      decision: "ask",
+      requestEventId: openRequestEventId,
+      requestCreated: false,
+      ...reason,
+    };
+  }
+  const requested = await appendAuthorizationRequest(appender, turnId, call, {
+    decisionEventId: decided.id,
+    ...reason,
+    ...(decision.request === undefined ? {} : { request: decision.request }),
+  });
+  return {
+    decision: "ask",
+    requestEventId: requested.id,
+    requestCreated: true,
+    ...reason,
+  };
+}
+
+function appendAuthorizationRequest(
+  appender: SessionAppender,
+  turnId: string | null,
+  call: ToolCallBlock,
+  ask: Omit<CallHold, "requestEventId">,
+): Promise<JournalEvent> {
+  return appender.append({
+    category: "control",
+    type: EVENT_TYPES.authorizationRequested,
+    turnId,
+    data: {
+      callId: call.id,
+      toolName: call.name,
+      ...(ask.decisionEventId === null
+        ? {}
+        : { decisionEventId: ask.decisionEventId }),
+      ...(ask.reason === undefined ? {} : { reason: ask.reason }),
+      ...(ask.request === undefined ? {} : { request: ask.request }),
+    },
+  });
+}
+
+function gateMessage(
+  call: ToolCallBlock,
+  text: string,
+  metadata: Record<string, unknown>,
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  return {
+    id: runtime.createId("msg"),
+    role: "tool",
+    createdAt: runtime.nowIso(),
+    content: [
+      {
+        type: "tool_result",
+        toolCallId: call.id,
+        name: call.name,
+        isError: true,
+        content: [{ type: "text", text }],
+      },
+    ],
+    metadata,
+  };
+}
+
+/** The model-visible result of a denied call: an error naming the reason. */
+function denialMessage(
+  call: ToolCallBlock,
+  denial: { decisionEventId: string; reason: string },
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  return gateMessage(
+    call,
+    `Authorization denied for tool "${call.name}"; the action was not run.` +
+      (denial.reason.length === 0 ? "" : ` Reason: ${denial.reason}`),
+    { status: "denied", authorizationEventId: denial.decisionEventId },
+    runtime,
+  );
+}
+
+/**
+ * Keeps the transcript paired while a call waits for an out-of-band answer,
+ * the same way a pending receipt does. The real result or the denial is
+ * appended later and supersedes this message in the projected context.
+ */
+function awaitingAuthorizationMessage(
+  call: ToolCallBlock,
+  hold: { requestEventId: string; reason?: string },
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  return gateMessage(
+    call,
+    `Tool "${call.name}" is awaiting authorization; the action has not run.` +
+      (hold.reason === undefined || hold.reason.length === 0
+        ? ""
+        : ` Reason: ${hold.reason}`),
+    {
+      status: AWAITING_AUTHORIZATION_STATUS,
+      authorizationRequestEventId: hold.requestEventId,
+    },
+    runtime,
+  );
+}
+
+/**
+ * The outcome of a turn that cannot continue yet. `awaiting` and
+ * `heldCallIds` let a host route an authorization checkpoint without parsing
+ * `reason`; they are absent when nothing is held.
+ */
+function actionCheckpoint(
+  turns: number,
+  pending: boolean,
+  heldCallIds: string[],
+): LoopOutcome {
+  return {
+    status: "checkpointed",
+    turns,
+    reason: [
+      ...(pending ? ["an action requires postcondition reconciliation"] : []),
+      ...(heldCallIds.length > 0
+        ? [`${heldCallIds.length} action(s) await authorization`]
+        : []),
+    ].join("; "),
+    ...(heldCallIds.length > 0
+      ? { awaiting: "authorization" as const, heldCallIds }
+      : {}),
+  };
+}
+
+export interface BudgetUsage {
+  costUsd: number;
+  /** Sum of `usage.inputTokens + usage.outputTokens` as journaled. */
+  tokens: number;
+  /** `action.started` events. */
+  actions: number;
+  /** `model.call.completed` events, including failed attempts. */
+  modelCalls: number;
+  /** Model calls whose cost could not be established; never counted as 0. */
+  unpriced: Array<{ eventId: string; reason: string }>;
+}
+
+function emptyBudgetUsage(): BudgetUsage {
+  return { costUsd: 0, tokens: 0, actions: 0, modelCalls: 0, unpriced: [] };
+}
+
+type BudgetPricing = Pick<
+  LoopBudget,
+  "scope" | "priceModelCall" | "priceInterruptedCall"
+>;
+
+/** Folds journal events into usage, one event at a time, in journal order. */
+class BudgetMeter {
+  usage = emptyBudgetUsage();
+  private lastStarted: JournalEvent | null = null;
+  /**
+   * A failed completion with no recorded provider telemetry. It is free if
+   * the invocation threw, and unpriced if a model.protocol.error event
+   * follows: that means a response did arrive and was billed.
+   */
+  private unaccountedFailureEventId: string | null = null;
+
+  constructor(private readonly pricing: BudgetPricing) {}
+
+  add(event: JournalEvent): void {
+    const data = eventRecord(event);
+    switch (event.type) {
+      case EVENT_TYPES.runCompleted:
+        if (
+          this.pricing.scope === "run" &&
+          record(data.outcome)?.status !== "checkpointed"
+        ) {
+          this.usage = emptyBudgetUsage();
+          this.lastStarted = null;
+          this.unaccountedFailureEventId = null;
+        }
+        return;
+      case EVENT_TYPES.actionStarted:
+        this.usage.actions += 1;
+        return;
+      case EVENT_TYPES.modelCallStarted:
+        this.lastStarted = event;
+        this.unaccountedFailureEventId = null;
+        return;
+      case EVENT_TYPES.modelCallInterrupted:
+        if (data.phase === "invoke") this.addInterrupted(event, data);
+        return;
+      case EVENT_TYPES.modelProtocolError:
+        if (this.unaccountedFailureEventId !== null) {
+          this.unpriced(
+            this.unaccountedFailureEventId,
+            "its response was rejected as a protocol error and its telemetry was not recorded",
+          );
+          this.unaccountedFailureEventId = null;
+        }
+        return;
+      case EVENT_TYPES.modelCallCompleted:
+        this.addCompleted(event, data);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private unpriced(eventId: string, reason: string): void {
+    this.usage.unpriced.push({ eventId, reason });
+  }
+
+  private addCost(eventId: string, hook: string, price: () => unknown): void {
+    let value: unknown;
+    try {
+      value = price();
+    } catch (error) {
+      this.unpriced(eventId, `${hook} threw: ${errorText(error)}`);
+      return;
+    }
+    if (nonNegativeNumber(value)) this.usage.costUsd += value as number;
+    else
+      this.unpriced(
+        eventId,
+        `${hook} did not return a non-negative finite number`,
+      );
+  }
+
+  /**
+   * The request may have reached the provider and been billed, but the crash
+   * took the response with it. Only the host can say what that cost.
+   */
+  private addInterrupted(
+    event: JournalEvent,
+    data: Record<string, unknown>,
+  ): void {
+    const started =
+      this.lastStarted?.id === data.interruptedEventId
+        ? this.lastStarted
+        : null;
+    const eventId = started?.id ?? event.id;
+    const hook = this.pricing.priceInterruptedCall;
+    if (hook === undefined) {
+      this.unpriced(
+        eventId,
+        "it was interrupted before its completion was journaled and no priceInterruptedCall was supplied",
+      );
+      return;
+    }
+    this.addCost(eventId, "priceInterruptedCall", () =>
+      hook({ interruptionEventId: event.id, started }),
+    );
+  }
+
+  private addCompleted(
+    event: JournalEvent,
+    data: Record<string, unknown>,
+  ): void {
+    this.usage.modelCalls += 1;
+    this.unaccountedFailureEventId = null;
+    const failed = typeof data.error === "string";
+    // A rejected response journals its real telemetry here when a budget was
+    // configured; `telemetry` itself stays the synthetic zeros older readers
+    // expect. Null means the response's telemetry was unusable too.
+    const rejected = failed && "responseTelemetry" in data;
+    const telemetry = record(
+      rejected ? data.responseTelemetry : data.telemetry,
+    );
+    const tokens = record(telemetry?.usage);
+    for (const key of ["inputTokens", "outputTokens"]) {
+      if (tokenCount(tokens?.[key]))
+        this.usage.tokens += tokens![key] as number;
+    }
+    if (telemetry !== null && nonNegativeNumber(telemetry.costUsd)) {
+      this.usage.costUsd += telemetry.costUsd as number;
+      return;
+    }
+    if (failed && !rejected) {
+      this.unaccountedFailureEventId = event.id;
+      return;
+    }
+    if (telemetry === null) {
+      this.unpriced(
+        event.id,
+        rejected
+          ? "its response was rejected as a protocol error and carried no usable telemetry"
+          : "the event carries no telemetry",
+      );
+      return;
+    }
+    const hook = this.pricing.priceModelCall;
+    if (hook === undefined) {
+      this.unpriced(
+        event.id,
+        "its telemetry has no costUsd and no priceModelCall was supplied",
+      );
+      return;
+    }
+    this.addCost(event.id, "priceModelCall", () =>
+      hook(telemetry as unknown as ModelTelemetry),
+    );
+  }
+}
+
+/**
+ * Measures what a journal has spent, the way the loop's budget stop does:
+ * tokens and cost from `model.call.completed` telemetry, actions from
+ * `action.started`. With `scope: "run"` only events after the most recent
+ * `run.completed` whose outcome is not `checkpointed` are counted. A call
+ * with no `costUsd` is priced by `priceModelCall`, and a call lost to a crash
+ * by `priceInterruptedCall`; one that cannot be priced is listed in
+ * `unpriced` rather than counted as free.
+ */
+export function measureBudgetUsage(
+  events: JournalEvent[],
+  options: BudgetPricing = {},
+): BudgetUsage {
+  const meter = new BudgetMeter(options);
+  for (const event of events) meter.add(event);
+  return meter.usage;
+}
+
+function assertLoopBudget(budget: unknown): asserts budget is LoopBudget {
+  const candidate = record(budget);
+  if (candidate === null) throw new TypeError("budget must be an object");
+  if (
+    candidate.maxCostUsd !== undefined &&
+    !nonNegativeNumber(candidate.maxCostUsd)
+  ) {
+    throw new TypeError(
+      "budget.maxCostUsd must be a non-negative finite number",
+    );
+  }
+  for (const key of ["maxTokens", "maxActions"]) {
+    if (candidate[key] !== undefined && !tokenCount(candidate[key])) {
+      throw new TypeError(`budget.${key} must be a non-negative safe integer`);
+    }
+  }
+  if (
+    candidate.scope !== undefined &&
+    candidate.scope !== "session" &&
+    candidate.scope !== "run"
+  ) {
+    throw new TypeError('budget.scope must be "session" or "run"');
+  }
+  for (const key of ["priceModelCall", "priceInterruptedCall"]) {
+    if (candidate[key] !== undefined && typeof candidate[key] !== "function") {
+      throw new TypeError(`budget.${key} must be a function`);
+    }
+  }
+}
+
+interface BudgetTracker {
+  budget: LoopBudget;
+  meter: BudgetMeter;
+  throughSequence: number;
+}
+
+/**
+ * Folds events journaled since the last boundary into the running usage and
+ * ends the run when a bound is reached or the cost bound cannot be measured.
+ */
+async function budgetStop(
+  options: AgentLoopOptions,
+  tracker: BudgetTracker,
+  appender: SessionAppender,
+  turns: number,
+): Promise<LoopOutcome | null> {
+  const { budget } = tracker;
+  const fresh = await options.journal.read(options.sessionId, {
+    afterSequence: tracker.throughSequence,
+  });
+  for (const event of fresh) {
+    // A store that ignores read options returns the whole journal again;
+    // counting an event twice would spend the budget twice.
+    if (event.sequence <= tracker.throughSequence) continue;
+    tracker.meter.add(event);
+    tracker.throughSequence = event.sequence;
+  }
+  const { usage } = tracker.meter;
+  const first = usage.unpriced[0];
+  if (budget.maxCostUsd !== undefined && first !== undefined) {
+    const others = usage.unpriced.length - 1;
+    return appendOutcome(appender, {
+      status: "failed",
+      turns,
+      error:
+        `budget.maxCostUsd cannot be enforced: the cost of model call ${first.eventId} is unknown (${first.reason})` +
+        (others > 0 ? `; ${others} more call(s) are also unpriced` : ""),
+    });
+  }
+  const bounds: Array<[LoopLimitKind, number | undefined, number]> = [
+    ["cost", budget.maxCostUsd, usage.costUsd],
+    ["tokens", budget.maxTokens, usage.tokens],
+    ["actions", budget.maxActions, usage.actions],
+  ];
+  for (const [kind, limit, measured] of bounds) {
+    if (limit === undefined || measured < limit) continue;
+    await appender.append({
+      category: "control",
+      type: EVENT_TYPES.budgetExceeded,
+      data: {
+        kind,
+        limit,
+        measured,
+        scope: budget.scope ?? "session",
+        usage: {
+          costUsd: usage.costUsd,
+          tokens: usage.tokens,
+          actions: usage.actions,
+          modelCalls: usage.modelCalls,
+        },
+      },
+    });
+    return appendOutcome(appender, { status: "limited", turns, limit, kind });
+  }
+  return null;
+}
+
+/**
+ * The `configChange` field for the next model.call.started, or null when the
+ * journal's most recent model call used the same config or there is no
+ * earlier call to compare with.
+ */
+function configChange(
+  events: JournalEvent[],
+  config: ImmutableRunConfig,
+): Record<string, unknown> | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.type !== EVENT_TYPES.modelCallStarted) continue;
+    const previous = eventRecord(event);
+    if (
+      typeof previous.configId !== "string" ||
+      typeof previous.configVersion !== "number" ||
+      (previous.configId === config.id &&
+        previous.configVersion === config.version)
+    ) {
+      return null;
+    }
+    return {
+      previousConfigId: previous.configId,
+      previousConfigVersion: previous.configVersion,
+      previousModelCallEventId: event.id,
+    };
+  }
+  return null;
+}
+
+interface JournaledFingerprint {
+  eventId: string;
+  fingerprint: ContextFingerprint;
+  compactionEventId: string | null;
+}
+
+/** The fingerprint of the most recent model call, if that call recorded one. */
+function latestFingerprint(
+  events: JournalEvent[],
+): JournaledFingerprint | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.type !== EVENT_TYPES.modelCallStarted) continue;
+    const data = eventRecord(event);
+    if (!isContextFingerprint(data.fingerprint)) return null;
+    return {
+      eventId: event.id,
+      fingerprint: data.fingerprint,
+      compactionEventId:
+        typeof data.contextCompactionEventId === "string"
+          ? data.contextCompactionEventId
+          : null,
+    };
+  }
+  return null;
+}
+
+function contextCompactionEventId(context: ContextProjection): string | null {
+  return typeof context.compactionEventId === "string"
+    ? context.compactionEventId
+    : null;
+}
+
+/**
+ * The fingerprint fields for one model.call.started event. Fingerprinting is
+ * a diagnostic and must never cost a run: when the comparison cannot be
+ * computed the fingerprint is still recorded and the reason is journaled.
+ */
+async function fingerprintFields(
+  previous: JournaledFingerprint | null,
+  fingerprint: ContextFingerprint,
+  context: ContextProjection,
+  runtime: RuntimeServices,
+): Promise<Record<string, unknown>> {
+  const compactionEventId = contextCompactionEventId(context);
+  const fields = {
+    fingerprint,
+    contextCompactionEventId: compactionEventId,
+  };
+  if (previous === null) return fields;
+  try {
+    const comparison = await compareFingerprints(
+      previous.fingerprint,
+      fingerprint,
+      context.messages,
+      runtime,
+    );
+    // A compaction adopted since the previous call replaces covered messages
+    // by design; that rewrite is a planned cache rebuild, not drift.
+    const rebuilt =
+      comparison.history === "rewritten" &&
+      compactionEventId !== null &&
+      compactionEventId !== previous.compactionEventId;
+    return {
+      ...fields,
+      fingerprintChange: {
+        ...comparison,
+        previousEventId: previous.eventId,
+        ...(rebuilt
+          ? { expectedRebuild: { cause: "compaction", compactionEventId } }
+          : {}),
+      },
+    };
+  } catch (error) {
+    return { ...fields, fingerprintError: errorText(error) };
+  }
 }
 
 /**
@@ -760,7 +1656,7 @@ async function recoverCrashBoundary(
   appender: SessionAppender,
   events: JournalEvent[],
 ): Promise<LoopOutcome | null> {
-  const actionState = inspectActionState(events);
+  const actionState = scanActionState(events);
   for (const missing of actionState.missingResults) {
     await appender.append(
       messageEvent(
@@ -809,31 +1705,113 @@ async function recoverCrashBoundary(
   }
 
   // Calls journaled before any execution trace never started their side
-  // effect, so executing them now is safe.
+  // effect, so executing them now is safe. With a gate they are authorized
+  // first, all of them before any runs: an allow that never reached
+  // action.started is not carried across the crash, while a journaled denial
+  // is terminal and only needs its model-visible result.
+  const gates = new Map<string, GateOutcome>();
+  if (options.authorizeAction !== undefined) {
+    for (const unstarted of actionState.neverStarted) {
+      if (unstarted.denied !== null) continue;
+      try {
+        gates.set(
+          unstarted.call.id,
+          await authorizeCall(
+            options,
+            options.authorizeAction,
+            appender,
+            unstarted.turnId,
+            unstarted.call,
+            unstarted.hold?.requestEventId ?? null,
+          ),
+        );
+      } catch (error) {
+        if (!(error instanceof GuardFailure)) throw error;
+        return appendOutcome(appender, {
+          status: "failed",
+          turns: 0,
+          error: error.message,
+        });
+      }
+    }
+  }
   let recoveredPending = 0;
-  for (const unstarted of actionState.unstartedCalls) {
-    const { invocation, receipt } = await executeOne(
+  const heldCallIds: string[] = [];
+  for (const unstarted of actionState.neverStarted) {
+    const { call, turnId } = unstarted;
+    const gate = gates.get(call.id) ?? null;
+    const denial =
+      unstarted.denied ?? (gate?.decision === "deny" ? gate : null);
+    if (denial !== null) {
+      await appender.append(
+        messageEvent(denialMessage(call, denial, runtime), turnId),
+      );
+      continue;
+    }
+    // Without a gate a deferred call cannot be answered; executing it would
+    // be a silent allow, so it stays held. The hold begins with the journaled
+    // `ask`, so a crash before its request event is finished here.
+    let hold: {
+      requestEventId: string;
+      requestCreated: boolean;
+      reason?: string;
+    } | null = gate?.decision === "ask" ? gate : null;
+    if (gate === null && unstarted.hold !== null) {
+      const journaled = unstarted.hold;
+      const reason =
+        journaled.reason === undefined ? {} : { reason: journaled.reason };
+      hold =
+        journaled.requestEventId !== null
+          ? {
+              requestEventId: journaled.requestEventId,
+              requestCreated: false,
+              ...reason,
+            }
+          : {
+              requestEventId: (
+                await appendAuthorizationRequest(
+                  appender,
+                  turnId,
+                  call,
+                  journaled,
+                )
+              ).id,
+              requestCreated: true,
+              ...reason,
+            };
+    }
+    if (hold !== null) {
+      if (hold.requestCreated || !unstarted.hasPlaceholder) {
+        await appender.append(
+          messageEvent(
+            awaitingAuthorizationMessage(call, hold, runtime),
+            turnId,
+          ),
+        );
+      }
+      heldCallIds.push(call.id);
+      continue;
+    }
+    const { invocation, receipt } = await executeInvocation(
       options,
       appender,
-      unstarted.turnId,
-      unstarted.call,
+      turnId,
+      gate?.decision === "allow"
+        ? gate.invocation
+        : createInvocation(options, turnId, call),
     );
     await appender.append(
-      messageEvent(
-        resultMessage(invocation, receipt, runtime),
-        unstarted.turnId,
-      ),
+      messageEvent(resultMessage(invocation, receipt, runtime), turnId),
     );
     if (receipt.status === "pending" || receipt.status === "unknown") {
       recoveredPending += 1;
     }
   }
-  if (recoveredPending > 0) {
-    return appendOutcome(appender, {
-      status: "checkpointed",
-      turns: 0,
-      reason: "an action requires postcondition reconciliation",
-    });
+  if (recoveredPending > 0 || heldCallIds.length > 0) {
+    return appendOutcome(
+      appender,
+      actionCheckpoint(0, recoveredPending > 0, heldCallIds),
+    );
   }
 
   const modelState = inspectModelCallState(openRunSegment(events));
@@ -899,6 +1877,10 @@ async function recoverCrashBoundary(
  * - Crash boundaries are repaired on startup: never-started calls execute,
  *   interrupted calls go through `reconcileAction`, lost model responses are
  *   marked and re-invoked, and a finished turn's lost outcome is replayed.
+ * - Guards are opt-in and leave the default event sequence untouched:
+ *   `authorizeAction` gates each call before action.started, `budget` stops
+ *   before a model call, and `markConfigChanges` / `fingerprintContext`
+ *   record config and prompt-prefix drift. See docs/GUARDS.md.
  */
 export async function runAgentLoop(
   options: AgentLoopOptions,
@@ -917,8 +1899,31 @@ export async function runAgentLoop(
       "maxMailboxMessagesPerTurn must be a positive safe integer",
     );
   }
+  if (options.budget !== undefined) assertLoopBudget(options.budget);
+  if (
+    options.authorizeAction !== undefined &&
+    typeof options.authorizeAction !== "function"
+  ) {
+    throw new TypeError("authorizeAction must be a function");
+  }
+  const budget: BudgetTracker | null =
+    options.budget === undefined
+      ? null
+      : {
+          budget: options.budget,
+          meter: new BudgetMeter(options.budget),
+          throughSequence: 0,
+        };
   let turns = 0;
   const priorEvents = await options.journal.read(options.sessionId);
+  // Carried by the first model.call.started of this invocation, so a crash
+  // can never leave a marker without the call it describes.
+  let pendingConfigChange =
+    options.markConfigChanges === true
+      ? configChange(priorEvents, options.config)
+      : null;
+  let previousFingerprint =
+    options.fingerprintContext === true ? latestFingerprint(priorEvents) : null;
   const appender = new SessionAppender(
     options.journal,
     options.sessionId,
@@ -973,6 +1978,10 @@ export async function runAgentLoop(
         reason: checkpointReason,
       });
     }
+    if (budget !== null) {
+      const stopped = await budgetStop(options, budget, appender, turns);
+      if (stopped !== null) return stopped;
+    }
     await options.beforeTurn?.();
     await receive();
 
@@ -985,11 +1994,26 @@ export async function runAgentLoop(
             await options.journal.read(options.sessionId),
           )
         : await options.project();
+    let fingerprint: ContextFingerprint | null = null;
+    let fingerprintError: string | null = null;
+    if (options.fingerprintContext === true) {
+      try {
+        fingerprint = await fingerprintContext(
+          options.config,
+          context.messages,
+          runtime,
+        );
+      } catch (error) {
+        // A context that cannot be fingerprinted still gets its model call.
+        fingerprintError = errorText(error);
+        previousFingerprint = null;
+      }
+    }
 
     let response: NormalizedModelResponse | null = null;
     let attempt = 0;
     while (response === null) {
-      await appender.append({
+      const started = await appender.append({
         category: "trace",
         type: EVENT_TYPES.modelCallStarted,
         turnId,
@@ -998,8 +2022,29 @@ export async function runAgentLoop(
           configVersion: options.config.version,
           provider: options.config.provider,
           contextThroughEventId: context.rawThroughEventId,
+          ...(pendingConfigChange === null
+            ? {}
+            : { configChange: pendingConfigChange }),
+          ...(fingerprint !== null
+            ? await fingerprintFields(
+                previousFingerprint,
+                fingerprint,
+                context,
+                runtime,
+              )
+            : fingerprintError !== null
+              ? { fingerprintError }
+              : {}),
         },
       });
+      pendingConfigChange = null;
+      if (fingerprint !== null) {
+        previousFingerprint = {
+          eventId: started.id,
+          fingerprint,
+          compactionEventId: contextCompactionEventId(context),
+        };
+      }
       try {
         const onModelStream = options.onModelStream;
         response = await options.model.invoke(
@@ -1073,6 +2118,12 @@ export async function runAgentLoop(
             usage: { inputTokens: 0, outputTokens: 0 },
             stopReason: "error",
           },
+          // The provider answered and billed even though the answer is
+          // unusable; a budget needs the real figures, or to know there are
+          // none (null), rather than the zeros above.
+          ...(budget === null
+            ? {}
+            : { responseTelemetry: usableTelemetry(response) }),
         },
       });
       await appender.append({
@@ -1112,30 +2163,96 @@ export async function runAgentLoop(
       );
     }
 
-    const executions = await Promise.all(
-      calls.map((call) => executeOne(options, appender, turnId, call)),
-    );
-    for (const { invocation, receipt } of executions) {
-      await appender.append(
-        messageEvent(resultMessage(invocation, receipt, runtime), turnId),
+    let executions: Array<{
+      invocation: ActionInvocation;
+      receipt: ActionReceipt;
+    }>;
+    const heldCallIds: string[] = [];
+    if (options.authorizeAction === undefined) {
+      executions = await Promise.all(
+        calls.map((call) => executeOne(options, appender, turnId, call)),
       );
+      for (const { invocation, receipt } of executions) {
+        await appender.append(
+          messageEvent(resultMessage(invocation, receipt, runtime), turnId),
+        );
+      }
+    } else {
+      // Every call is decided, in source order, before any side effect of
+      // this turn begins, so a failing gate leaves nothing half-started.
+      const gates: GateOutcome[] = [];
+      for (const call of calls) {
+        try {
+          gates.push(
+            await authorizeCall(
+              options,
+              options.authorizeAction,
+              appender,
+              turnId,
+              call,
+              null,
+            ),
+          );
+        } catch (error) {
+          if (!(error instanceof GuardFailure)) throw error;
+          return appendOutcome(appender, {
+            status: "failed",
+            turns,
+            error: error.message,
+          });
+        }
+      }
+      const settled = await Promise.all(
+        gates.map((gate) =>
+          gate.decision === "allow"
+            ? executeInvocation(options, appender, turnId, gate.invocation)
+            : null,
+        ),
+      );
+      executions = [];
+      for (const [index, call] of calls.entries()) {
+        const gate = gates[index]!;
+        const execution = settled[index] ?? null;
+        let message: CanonicalMessage;
+        if (execution !== null) {
+          executions.push(execution);
+          message = resultMessage(
+            execution.invocation,
+            execution.receipt,
+            runtime,
+          );
+        } else if (gate.decision === "deny") {
+          message = denialMessage(call, gate, runtime);
+        } else {
+          heldCallIds.push(call.id);
+          message = awaitingAuthorizationMessage(
+            call,
+            gate as Extract<GateOutcome, { decision: "ask" }>,
+            runtime,
+          );
+        }
+        await appender.append(messageEvent(message, turnId));
+      }
     }
 
-    if (
-      executions.some(
-        ({ receipt }) =>
-          receipt.status === "pending" || receipt.status === "unknown",
-      )
-    ) {
-      return appendOutcome(appender, {
-        status: "checkpointed",
-        turns,
-        reason: "an action requires postcondition reconciliation",
-      });
+    const pending = executions.some(
+      ({ receipt }) =>
+        receipt.status === "pending" || receipt.status === "unknown",
+    );
+    if (pending || heldCallIds.length > 0) {
+      return appendOutcome(
+        appender,
+        actionCheckpoint(turns, pending, heldCallIds),
+      );
     }
   }
 
-  return appendOutcome(appender, { status: "limited", turns, limit });
+  return appendOutcome(appender, {
+    status: "limited",
+    turns,
+    limit,
+    ...(budget === null ? {} : { kind: "turns" as const }),
+  });
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {

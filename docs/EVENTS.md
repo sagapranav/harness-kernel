@@ -23,25 +23,40 @@ same session. Cross-session relationships live in event data.
 
 ## Core event types
 
-| Event                      | Category | Context | Purpose                                                              |
-| -------------------------- | -------- | ------: | -------------------------------------------------------------------- |
-| `session.started`          | control  |      no | Records the session descriptor (its config is referenced by ID)      |
-| `message.appended`         | context  |     yes | Adds a canonical observation                                         |
-| `context.compacted`        | context  |     yes | Replaces covered messages in the working view                        |
-| `model.call.started`       | trace    |      no | Records config reference, provider, and context boundary             |
-| `model.call.completed`     | trace    |      no | Records usage, termination, latency and errors                       |
-| `model.call.interrupted`   | trace    |      no | Marks a crash window in which the model response was lost            |
-| `model.protocol.error`     | trace    |      no | Records a normalized response that violated the protocol             |
-| `action.started`           | trace    |      no | Records invocation, authority and idempotency                        |
-| `action.completed`         | trace    |      no | Records the side-effect receipt                                      |
-| `child.started`            | trace    |      no | Relates parent, child and immutable fork event                       |
-| `child.completed`          | context  |     yes | Returns conclusion and evidence to the parent                        |
-| `mailbox.message.received` | context  |     yes | Attributed inter-session observation and immutable delivery envelope |
-| `run.completed`            | control  |      no | Records the loop outcome                                             |
+| Event                      | Category | Context | Purpose                                                               |
+| -------------------------- | -------- | ------: | --------------------------------------------------------------------- |
+| `session.started`          | control  |      no | Records the session descriptor (its config is referenced by ID)       |
+| `message.appended`         | context  |     yes | Adds a canonical observation                                          |
+| `context.compacted`        | context  |     yes | Replaces covered messages in the working view                         |
+| `model.call.started`       | trace    |      no | Records config reference, provider, and context boundary              |
+| `model.call.completed`     | trace    |      no | Records usage, termination, latency and errors                        |
+| `model.call.interrupted`   | trace    |      no | Marks a crash window in which the model response was lost             |
+| `model.protocol.error`     | trace    |      no | Records a normalized response that violated the protocol              |
+| `action.started`           | trace    |      no | Records invocation, authority and idempotency                         |
+| `action.completed`         | trace    |      no | Records the side-effect receipt                                       |
+| `authorization.decided`    | trace    |      no | Records one decision of the host's authorization gate for a tool call |
+| `authorization.requested`  | control  |      no | Marks a tool call held until an out-of-band answer arrives            |
+| `budget.exceeded`          | control  |      no | Records the bound and the measurement that stopped a run              |
+| `child.started`            | trace    |      no | Relates parent, child and immutable fork event                        |
+| `child.completed`          | context  |     yes | Returns conclusion and evidence to the parent                         |
+| `mailbox.message.received` | context  |     yes | Attributed inter-session observation and immutable delivery envelope  |
+| `run.completed`            | control  |      no | Records the loop outcome                                              |
+| `environment.recorded`     | trace    |      no | Records the conditions a run started from                             |
+| `workspace.changed`        | trace    |      no | Records one file change and the action that made it                   |
+| `feedback.recorded`        | trace    |      no | Records a rating, label, comment, or correction                       |
+| `evaluation.recorded`      | trace    |      no | Records one verdict from a check or judge, or that it reached none    |
 
 The canonical names are exported as `EVENT_TYPES`. Applications may append
 namespaced types. Unknown types must survive storage round trips and be
 ignored by projections that do not understand them.
+
+The loop writes the three guard events (`authorization.decided`,
+`authorization.requested`, `budget.exceeded`) only when the matching
+`runAgentLoop()` option is set; see [Loop guards](#loop-guards). The other
+two guards add fields to `model.call.started` instead of events. The loop
+never writes the four run-record events; a host appends them with the
+builders in [Run record](#run-record). None of the seven is context-visible,
+so `projectContext()` and readers that predate them are unaffected.
 
 ## Mailbox delivery
 
@@ -121,3 +136,196 @@ The parent records lifecycle events but never embeds the child transcript.
 - explicit completed, failed or cancelled status.
 
 The child’s raw journal remains available for audit.
+
+## Loop guards
+
+Each guard is an opt-in `runAgentLoop()` option. [GUARDS.md](GUARDS.md) has
+the full contract and the crash cases; this section lists the data.
+
+### `authorization.decided`
+
+One per consultation of the `authorizeAction` hook. It carries the tool
+call's `turnId`. Nothing is written for a hook that throws or returns an
+invalid decision; that run ends `failed` instead.
+
+| Field          | Type                         | Meaning                                                                      |
+| -------------- | ---------------------------- | ---------------------------------------------------------------------------- |
+| `callId`       | `string`                     | The tool call's ID                                                           |
+| `toolName`     | `string`                     | The tool call's name                                                         |
+| `invocationId` | `string`                     | The invocation shown to the hook; reused by `action.started` only on allow   |
+| `decision`     | `"allow" \| "deny" \| "ask"` | What the hook returned                                                       |
+| `reason`       | `string`, optional           | As returned; always present for `deny`                                       |
+| `grant`        | `string`, optional           | `allow` only; also copied to `invocation.authorityGrant` in `action.started` |
+| `request`      | `object`, optional           | `ask` only; the host-defined approval payload                                |
+
+### `authorization.requested`
+
+Written once per hold. A repeated `ask` adds another
+`authorization.decided` but no second request. The call is held from its
+`ask` decision, not from this event: the two are separate appends, and if a
+crash falls between them the next run writes the request from the journaled
+decision. The hold ends when a later `authorization.decided` for the same
+`callId` says `allow` or `deny`.
+
+| Field             | Type               | Meaning                                      |
+| ----------------- | ------------------ | -------------------------------------------- |
+| `callId`          | `string`           | The held tool call's ID                      |
+| `toolName`        | `string`           | The held tool call's name                    |
+| `decisionEventId` | `string`           | The `authorization.decided` event that asked |
+| `reason`          | `string`, optional | As returned by the hook                      |
+| `request`         | `object`, optional | As returned by the hook                      |
+
+The gate also appends two kinds of tool-result message. They are ordinary
+`message.appended` events, `isError: true`, told apart by
+`data.message.metadata`:
+
+| `metadata.status`        | Also carries                  | Meaning                                                  |
+| ------------------------ | ----------------------------- | -------------------------------------------------------- |
+| `denied`                 | `authorizationEventId`        | The model-visible denial; the call never runs            |
+| `awaiting_authorization` | `authorizationRequestEventId` | Placeholder for a held call; replaced by the real result |
+
+The placeholder keeps the transcript paired while the run is checkpointed.
+It is not the call's result: `inspectActionState()` does not count it, and a
+compaction boundary may not pass it. When the answer is appended, the raw
+journal keeps both messages in append order, and `projectContext()` shows
+the answer where the placeholder stood, so a message that arrived during the
+hold does not separate the result from its call.
+
+### `budget.exceeded`
+
+Written immediately before the `run.completed` event of a run the `budget`
+option stopped. The outcome is `{ status: "limited", turns, limit, kind }`.
+A crash between the two events makes the next invocation write a second
+`budget.exceeded` before the outcome, so treat the event as "a stop was
+decided here", not as a counter.
+
+| Field      | Type                              | Meaning                                                            |
+| ---------- | --------------------------------- | ------------------------------------------------------------------ |
+| `kind`     | `"cost" \| "tokens" \| "actions"` | The bound that was reached                                         |
+| `limit`    | `number`                          | The configured bound                                               |
+| `measured` | `number`                          | The measured value for that bound; the stop is `measured >= limit` |
+| `scope`    | `"session" \| "run"`              | What was counted                                                   |
+| `usage`    | `object`                          | `{ costUsd, tokens, actions, modelCalls }` at the time of the stop |
+
+`usage.tokens` is the sum of `usage.inputTokens + usage.outputTokens` as each
+provider reported them. Whether that includes cached tokens depends on the
+provider; see [GUARDS.md](GUARDS.md#tokens-and-prompt-caching).
+
+### Fields added to existing events
+
+The remaining guard facts are optional fields on events that already
+existed. Each is absent unless its option is set, so the events are unchanged
+for a session that does not use the guard.
+
+`model.call.started`, with `markConfigChanges`: the first call of an
+invocation whose config `id` or `version` differs from the journal's most
+recent model call gains `configChange`. The event's own `configId` and
+`configVersion` are the new config. There is no separate `config.changed`
+event: the marker and the call are one append, so neither can exist without
+the other.
+
+| `configChange` field       | Type     | Meaning                                          |
+| -------------------------- | -------- | ------------------------------------------------ |
+| `previousConfigId`         | `string` | Config ID of the most recent earlier model call  |
+| `previousConfigVersion`    | `number` | Its version                                      |
+| `previousModelCallEventId` | `string` | The `model.call.started` event that was compared |
+
+`model.call.started`, with `fingerprintContext`:
+
+| Field                      | Type             | Meaning                                                                                         |
+| -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------- |
+| `fingerprint`              | `object`         | `{ tools, system, messages: { count, hash } }` for this request                                 |
+| `contextCompactionEventId` | `string \| null` | The compaction the projected context relied on                                                  |
+| `fingerprintChange`        | `object`         | `{ layer, history, previousEventId, expectedRebuild? }`; absent on the first fingerprinted call |
+| `fingerprintError`         | `string`         | Why the fingerprint or the comparison could not be computed; the model call still proceeds      |
+
+`model.call.completed`, with a `budget` configured: the completion of a
+response the loop rejected as a protocol error gains `responseTelemetry`,
+the response's real telemetry when that part is sound and `null` when it is
+not. `telemetry` keeps the zero placeholder older readers expect.
+
+`run.completed`:
+
+- A `checkpointed` outcome gains `awaiting: "authorization"` and
+  `heldCallIds` (the held tool call IDs) when the gate is holding calls.
+- A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`, or
+  `"turns"`) when a `budget` is configured. A `limited` outcome with no
+  `kind` is a turn limit.
+
+## Run record
+
+Four events a host appends to say what a run started from, what it changed,
+and what was thought of it. Build them with `environmentEvent()`,
+`workspaceChangeEvent()`, `feedbackEvent()`, and `evaluationEvent()`, which
+validate the record and throw a `TypeError` naming the bad field.
+[RECORD.md](RECORD.md) has every rule; this section lists the data.
+
+Each record sits under its own data key, so its evidence references never
+reach the context projection. Append between runs, not while
+`runAgentLoop()` is running the session.
+
+### `environment.recorded`
+
+`data.environment`. Every field is optional; an omitted field means "not
+captured", never a default.
+
+| Field               | Type                                                                 | Meaning                                   |
+| ------------------- | -------------------------------------------------------------------- | ----------------------------------------- |
+| `imageDigest`       | `string`                                                             | Container or VM image digest              |
+| `repository`        | `{ commit: string; url?: string; ref?: string }`                     | The checked-out commit                    |
+| `uncommittedDiff`   | `ArtifactRef`                                                        | Uncommitted changes on top of that commit |
+| `workspaceSnapshot` | `ArtifactRef`                                                        | An archive of the starting workspace      |
+| `resourceLimits`    | `Record<string, number>`                                             | Named non-negative limits                 |
+| `networkPolicy`     | `{ mode: "none" \| "allowlist" \| "open"; allowedHosts?: string[] }` | What the run could reach                  |
+| `harness`           | `{ name: string; version: string }`                                  | The agent system that ran the session     |
+| `metadata`          | `object`                                                             | Anything else, as plain JSON              |
+
+### `workspace.changed`
+
+`data.change`. One event per file.
+
+| Field          | Type                       | Meaning                                                    |
+| -------------- | -------------------------- | ---------------------------------------------------------- |
+| `path`         | `string`, required         | The file                                                   |
+| `invocationId` | `string`, required         | The `ActionInvocation.invocationId` that made the change   |
+| `beforeSha256` | `string \| null`, optional | Content digest before; `null` means the file did not exist |
+| `afterSha256`  | `string \| null`, optional | Content digest after; `null` means the file was deleted    |
+| `diff`         | `ArtifactRef`, optional    | The change itself                                          |
+| `metadata`     | `object`, optional         | Anything else, as plain JSON                               |
+
+An omitted digest means it was not captured, which is different from `null`.
+
+### `feedback.recorded`
+
+`data.feedback`.
+
+| Field             | Type                                                       | Meaning                                              |
+| ----------------- | ---------------------------------------------------------- | ---------------------------------------------------- |
+| `target`          | `{ sessionId: string; eventId?: string; turnId?: string }` | What the feedback is about                           |
+| `author`          | `{ kind: "human" \| "model" \| "code"; id?: string }`      | Who gave it                                          |
+| `kind`            | `"rating" \| "label" \| "comment" \| "correction"`         | What sort of feedback                                |
+| `value`           | `number \| string \| boolean \| null`                      | Always present; `null` states that there is no value |
+| `comment`         | `string`, optional                                         | Free text; required for `comment`                    |
+| `correctedOutput` | `ContentBlock[]`, optional                                 | What the output should have been                     |
+| `correctedAction` | `{ name: string; input: unknown }`, optional               | What the tool call should have been                  |
+| `metadata`        | `object`, optional                                         | Anything else, as plain JSON                         |
+
+### `evaluation.recorded`
+
+`data.evaluation`.
+
+| Field          | Type                                                                       | Meaning                                                  |
+| -------------- | -------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `evaluator`    | `{ kind: "code" \| "model" \| "human"; id; version; model?; promptHash? }` | Who or what judged                                       |
+| `target`       | `{ sessionId: string; eventId?: string; turnId?: string }`                 | What was judged                                          |
+| `outcome`      | `"evaluated" \| "not_evaluated"`                                           | Whether a verdict was reached                            |
+| `scores`       | `Record<string, number \| boolean \| string \| null>`                      | Named scores; `{}` for none; `null` for one not computed |
+| `passed`       | `boolean`, optional                                                        | The pass/fail verdict; never present on `not_evaluated`  |
+| `explanation`  | `string`, optional                                                         | The reasoning; required for `not_evaluated`              |
+| `evidenceRefs` | `ArtifactRef[]`                                                            | Checkable evidence; an explicit `[]` when there is none  |
+| `metadata`     | `object`, optional                                                         | Anything else, as plain JSON                             |
+
+`not_evaluated` is not a failing score. `evaluationProjection` folds these
+events and `feedback.recorded` into counts, the latest verdict per evaluator,
+and an overall `passed` that stays `null` until some evaluator reaches a
+pass/fail verdict.

@@ -1,0 +1,618 @@
+# Loop guards
+
+Four opt-in additions to `runAgentLoop()`: an authorization gate, a budget
+stop, a config change marker, and a context fingerprint. Each one is a host
+hook or flag plus journaled facts. The kernel records what was decided and
+measured; the host still owns the policy, the approval experience, and the
+price list.
+
+With none of these options set, the loop appends exactly the events it did
+before they existed. `test/loop-guards.test.ts` pins that with a digest of a
+whole journal produced by the previous release.
+[`examples/guarded-agent.ts`](../examples/guarded-agent.ts) runs the gate and
+a budget end to end.
+
+| Option               | Events it can add                                  | What ends the run                                   |
+| -------------------- | -------------------------------------------------- | --------------------------------------------------- |
+| `authorizeAction`    | `authorization.decided`, `authorization.requested` | `checkpointed` on `ask`; `failed` if the hook fails |
+| `budget`             | `budget.exceeded`                                  | `limited` with `kind`; `failed` on unknown cost     |
+| `markConfigChanges`  | none (adds a field to `model.call.started`)        | nothing                                             |
+| `fingerprintContext` | none (adds fields to `model.call.started`)         | nothing                                             |
+
+All new event types are in `EVENT_TYPES`. None of them is context-visible, so
+`projectContext()` and any reader that predates them ignore them.
+
+## 1. Authorization gate
+
+```ts
+authorizeAction?: (invocation: ActionInvocation) => Promise<ActionAuthorization>;
+
+type ActionAuthorization =
+  | { decision: "allow"; grant?: string; reason?: string }
+  | { decision: "deny"; reason: string }
+  | { decision: "ask"; reason?: string; request?: Metadata };
+```
+
+The hook is consulted once for every tool call, before that call's
+`action.started` event. That includes calls crash recovery finds journaled
+with no `action.started`: without the hook those are executed on resume, with
+it they pass through the gate first.
+
+Within one turn the calls are decided one at a time in source order, and all
+of them are decided before any of them runs. A gate that blocks (for example
+on an inline prompt) therefore delays the whole turn; return `ask` to defer
+instead.
+
+The invocation the hook receives has a fresh `invocationId` on every
+consultation. Key your approvals on `invocation.call.id` or
+`invocation.idempotencyKey` (`<sessionId>:<callId>`), which are stable.
+
+The hook is given a copy. It decides; it does not edit. Changing the tool
+name, the input, or any other field of the object it receives has no effect
+on what `action.started` journals or what the executor runs. The only way
+the hook influences the invocation is the `grant` it returns.
+
+### What each decision does
+
+- **allow** — the call executes as usual. A `grant` is copied to
+  `invocation.authorityGrant`, so it is journaled in `action.started` and
+  handed to the `ActionExecutor`.
+- **deny** — no `action.started`, no side effect. The loop appends a tool
+  result for the call with `isError: true` and the text
+  `Authorization denied for tool "<name>"; the action was not run. Reason: <reason>`,
+  and the run continues, so the model can react. A denial is terminal for
+  that call.
+- **ask** — the loop appends `authorization.requested`, does not execute that
+  call, still executes the other allowed calls of the turn, and ends the run
+  `checkpointed`. On the next `runAgentLoop()` the gate is consulted again
+  for each held call, and the run proceeds on `allow` or `deny`. Another
+  `ask` checkpoints again without a second request.
+
+An authorization checkpoint is machine-readable, so a host need not parse
+`reason`:
+
+```ts
+{
+  status: "checkpointed",
+  turns: 1,
+  reason: "1 action(s) await authorization",
+  awaiting: "authorization",
+  heldCallIds: ["call_abc"],
+}
+```
+
+`awaiting` and `heldCallIds` are present only when at least one call is
+held. A turn that also has a `pending` or `unknown` receipt still sets them,
+and its `reason` names both conditions, separated by `; `.
+
+A hook that throws, or returns anything that is not one of the three shapes
+(a `deny` with no reason, an empty `grant`, a `request` that is not plain
+JSON), ends the run `failed` with the message in the journaled outcome. It is
+never treated as an allow, and no `authorization.decided` event is written
+for that consultation. Calls of that turn that were already allowed do not
+run either. The failure is not sticky: the next invocation finds the calls
+still unstarted and consults the gate again. The one exception is a call the
+gate had already denied before the failure: its journaled denial stands and
+the gate is not asked about it again.
+
+`authorizeAction` itself must be a function; anything else throws a
+`TypeError` before anything is journaled.
+
+### Events
+
+`authorization.decided` — category `trace`, one per consultation:
+
+| Field          | Meaning                                                                            |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `callId`       | The tool call's id                                                                 |
+| `toolName`     | The tool call's name                                                               |
+| `invocationId` | The invocation shown to the hook; it appears in `action.started` only when allowed |
+| `decision`     | `"allow"`, `"deny"` or `"ask"`                                                     |
+| `reason`       | As returned; always present for `deny`                                             |
+| `grant`        | `allow` only, when given                                                           |
+| `request`      | `ask` only, when given                                                             |
+
+`authorization.requested` — category `control`, once per unanswered hold:
+
+| Field             | Meaning                                      |
+| ----------------- | -------------------------------------------- |
+| `callId`          | The held tool call's id                      |
+| `toolName`        | The held tool call's name                    |
+| `decisionEventId` | The `authorization.decided` event that asked |
+| `reason`          | As returned by the hook                      |
+| `request`         | Host-defined approval payload, as returned   |
+
+A call is _held_ from the moment its `ask` decision is journaled, and stays
+held until a later `authorization.decided` for the same call says `allow` or
+`deny`. The request event is the announcement of the hold, not the hold
+itself: the two are separate appends, and a crash between them leaves a held
+call whose request the next run writes. A repeated `ask` adds another
+`authorization.decided` but no second request. Resume when the answer
+arrives rather than on a timer: every resume with the hook adds a decision
+and a `run.completed` event.
+
+Two tool-result messages belong to the gate. They are ordinary
+`message.appended` events, told apart by `message.metadata`:
+
+| `metadata.status`        | Also carries                  | Meaning                                 |
+| ------------------------ | ----------------------------- | --------------------------------------- |
+| `denied`                 | `authorizationEventId`        | The model-visible denial                |
+| `awaiting_authorization` | `authorizationRequestEventId` | Placeholder for a held call (see below) |
+
+The placeholder status is exported as `AWAITING_AUTHORIZATION_STATUS`.
+
+### The transcript while a call is held
+
+Providers reject an assistant message whose tool calls are not all answered.
+A held call has no result yet, so the loop gives it a placeholder tool result
+(`isError: true`, text
+`Tool "<name>" is awaiting authorization; the action has not run.`, followed
+by ` Reason: <reason>` when the `ask` decision gave one). This is the same
+technique the loop already uses for `pending` and `unknown` receipts. With
+one of two parallel calls held, the checkpointed context is:
+
+```text
+assistant   tool_call A, tool_call B
+tool        A: awaiting authorization      (placeholder)
+tool        B: <real result>
+```
+
+When the hold is answered, the real result or the denial is appended to the
+journal and `projectContext()` shows it **where the placeholder stood**, in
+place of the placeholder. The raw journal keeps both, in append order. The
+loop never calls the model while a call is held, so the model does not see
+the placeholder; it exists so that viewers, forks, and any other reader of
+the checkpointed session see a well-formed transcript.
+
+Position matters because a checkpointed session is a legal write target. A
+user may reply "yes, go ahead", a child may report back through
+`SessionManager.completeChild`, mail may arrive. Those events land in the
+journal before the answer does, and providers reject a tool result that does
+not directly follow its call. With the answer projected at the placeholder's
+position, the context after such a hold is still:
+
+```text
+assistant   tool_call A, tool_call B
+tool        A: <real result or denial>     (appended last, shown here)
+tool        B: <real result>
+user        yes, go ahead                  (arrived during the hold)
+```
+
+This relocation applies only to results that replace a gate placeholder. A
+reconciled result that supersedes a `pending` or `unknown` receipt keeps its
+append position, exactly as before guards existed, so that path still
+depends on nothing else being appended in between.
+
+The placeholder is not the call's result, and two places know it:
+
+- `inspectActionState()` does not count it as resolving the call.
+- `compactionBoundaryError()` and `projectContext()` do not let a compaction
+  boundary pass a held call, because the result that arrives later would be
+  orphaned. Compact after the hold is answered.
+
+### Crash cases
+
+`inspectActionState(events)` now also returns `awaitingAuthorization` (held
+calls, with `hasPlaceholder` and a `requestEventId` that is `null` when the
+request was never journaled) and `deniedWithoutResult` (denied calls whose
+denial message is missing). Held and denied calls are not listed in
+`unstartedCalls`.
+
+| The journal ends after                               | Next run with the hook                                              | Next run without the hook                       |
+| ---------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------- |
+| the assistant message (no decision yet)              | Consults the gate                                                   | Executes the call, as before guards existed     |
+| `authorization.decided` = allow, no `action.started` | Consults the gate again; the old allow and its grant are not reused | Executes the call without a grant               |
+| `authorization.decided` = deny, no denial message    | Appends the denial from the journal; the gate is not consulted      | The same                                        |
+| `authorization.decided` = ask, no request            | Consults the gate; an `ask` records the request and placeholder     | Writes the request and placeholder; checkpoints |
+| `authorization.requested`, no placeholder            | Consults the gate; an `ask` adds only the placeholder               | Writes the placeholder; checkpoints             |
+| the placeholder, no `run.completed`                  | Consults the gate; an `ask` adds only its decision                  | Checkpoints                                     |
+| `action.started` for an allowed call                 | `reconcileAction` or a checkpoint; never re-executed                | The same                                        |
+| a failed outcome from a throwing hook                | Consults the gate for every call of that turn not already denied    | Executes the calls not already denied or held   |
+
+The asymmetry is deliberate. An allow authorizes one start; if the start
+never happened, policy is asked again and may now refuse. A deny is a
+durable fact and is never reopened by a retry.
+
+If a session with a held call is resumed with no `authorizeAction` hook,
+the held call is not executed: the run checkpoints again with the same
+outcome. Removing the gate does not answer the question. This holds from the
+`ask` decision onward, whether or not the request event was written before a
+crash; the hookless run finishes that write from the journaled decision,
+copying its `reason` and `request`.
+
+The two rightmost "executes" cells are the reason to keep the hook
+configured for the life of a gated session: the gate only guards calls it is
+asked about.
+
+### What stays with the host
+
+- The policy itself, and who or what is allowed to approve.
+- Showing the request to someone and storing their answer. The kernel
+  journals that a request exists; it does not deliver it. Watch the journal
+  for `authorization.requested`, or use `awaiting` and `heldCallIds` on the
+  `checkpointed` outcome.
+- Calling `runAgentLoop()` again once there is an answer, with a hook that
+  returns it. A queue worker should not continue an authorization checkpoint
+  immediately; schedule the continuation for when the approval lands.
+- The meaning and verification of `grant`. The kernel only carries it.
+
+```ts
+const approvals = new Map<string, "approved" | "rejected">(); // host-owned
+
+const outcome = await runAgentLoop({
+  sessionId,
+  config,
+  journal,
+  model,
+  actions,
+  authorizeAction: async (invocation) => {
+    if (invocation.call.name !== "deploy") return { decision: "allow" };
+    const answer = approvals.get(invocation.idempotencyKey!);
+    if (answer === "approved")
+      return { decision: "allow", grant: `approval:${invocation.call.id}` };
+    if (answer === "rejected")
+      return { decision: "deny", reason: "the release manager declined" };
+    return { decision: "ask", reason: "deploys need a release manager" };
+  },
+});
+// outcome: { status: "checkpointed", awaiting: "authorization", heldCallIds: [...], ... }
+// Later, after approvals.set(...): call runAgentLoop() again with the same options.
+```
+
+## 2. Budget stop
+
+```ts
+budget?: {
+  maxCostUsd?: number;
+  maxTokens?: number;
+  maxActions?: number;
+  scope?: "session" | "run";
+  priceModelCall?: (telemetry: ModelTelemetry) => number;
+  priceInterruptedCall?: (call: {
+    interruptionEventId: string;
+    started: JournalEvent | null;
+  }) => number;
+};
+```
+
+Usage is measured from the journal, not from process memory, so it survives
+crashes and continuations:
+
+- **cost** — `telemetry.costUsd` of each `model.call.completed`; when absent,
+  `priceModelCall(telemetry)`.
+- **tokens** — `usage.inputTokens + usage.outputTokens` of each
+  `model.call.completed`, exactly as journaled. See
+  [Tokens and prompt caching](#tokens-and-prompt-caching) for what that sum
+  does and does not contain.
+- **actions** — the number of `action.started` events, that is, side effects
+  begun. Denied and held calls do not count.
+
+`scope: "session"` (the default) counts the whole journal. `scope: "run"`
+counts events after the most recent `run.completed` whose outcome is not
+`checkpointed`, so a checkpoint and its continuation share one allowance,
+and a run that ended any other way starts a new one.
+
+That last clause includes `limited` and `failed`. Under `scope: "run"` a
+host that simply calls `runAgentLoop()` again after a `limited` outcome gets
+a fresh allowance every time, which makes the budget a per-attempt cap, not
+a cap on the session. That is the right shape for "each user request may
+spend this much". For a ceiling that retries cannot reset, use
+`scope: "session"`, or do not re-invoke after `limited` without a decision.
+
+A budget measures one journal. A child session created with
+`SessionManager.fork()` has its own journal, so nothing a child spends
+counts against its parent's budget, in either scope. Give each child's loop
+its own `budget`, or have the host sum `measureBudgetUsage()` over the
+parent and its children and stop dispatching when the total is spent.
+
+The check runs at each turn boundary, before a new model call. A limit is
+the amount that may be used: when measured usage **reaches** it
+(`measured >= limit`), no further model call starts. The loop appends
+`budget.exceeded` and returns
+`{ status: "limited", turns, limit, kind }` where `kind` is `"cost"`,
+`"tokens"` or `"actions"`. If several bounds are reached at once the first
+in that order is reported. `maxTurns` behaves as before; when a `budget` is
+configured its `limited` outcome also carries `kind: "turns"`, and otherwise
+it has no `kind`, so read a missing `kind` as turns.
+
+The stop is a boundary check, not a meter inside a turn. The call that
+crosses a bound completes, and its tool calls run, before the next boundary
+sees the total. Size limits with one turn of headroom.
+
+Crash repair runs before the first boundary of an invocation. A call that
+was journaled but never started, including a held call the gate now allows,
+is therefore executed on resume even when the budget is already spent; the
+boundary that follows then stops the run before any further model call. If
+the repair itself ends the invocation (for example with a checkpoint or a
+failed gate), the budget is not measured in that invocation at all.
+
+`budget.exceeded` — category `control`, immediately before `run.completed`:
+
+| Field      | Meaning                                                            |
+| ---------- | ------------------------------------------------------------------ |
+| `kind`     | `"cost"`, `"tokens"` or `"actions"`                                |
+| `limit`    | The configured bound                                               |
+| `measured` | The measured value for that bound                                  |
+| `scope`    | `"session"` or `"run"`                                             |
+| `usage`    | `{ costUsd, tokens, actions, modelCalls }` at the time of the stop |
+
+### Tokens and prompt caching
+
+`maxTokens` bounds the raw sum `usage.inputTokens + usage.outputTokens`. It
+does not read `cacheReadTokens` or `cacheWriteTokens`, and it does not use
+`cacheUsage()` from [CACHING.md](CACHING.md). What the sum contains therefore
+follows the provider's own accounting of `inputTokens`:
+
+| Telemetry from                                       | Accounting        | Cached tokens in the budget's count?                 |
+| ---------------------------------------------------- | ----------------- | ---------------------------------------------------- |
+| `fromOpenAIResponse()`, `fromOpenAIChatCompletion()` | `cache_inclusive` | Yes. Cache reads and writes are inside `inputTokens` |
+| `fromAnthropicMessage()`                             | `cache_exclusive` | No. Only the uncached remainder is counted           |
+
+The same request, a 10,000-token prompt with 7,000 tokens read from cache
+and 2,000 written, adds 10,000 input tokens to the count through OpenRouter
+and 1,000 through the Anthropic API. So `maxTokens` is a bound on reported
+tokens, not on prompt size and not on spend:
+
+- With `cache_exclusive` telemetry a well-cached session uses its token
+  budget far more slowly than its prompts grow.
+- A session that switches provider mid-way sums two different quantities.
+- `budget.exceeded.usage.tokens` and `measureBudgetUsage().tokens` are this
+  same raw sum, not `cache.totalInputTokens` from the telemetry projection.
+  Under `scope: "session"` they equal the projection's top-level
+  `inputTokens + outputTokens`, with one exception: for a rejected response
+  the budget counts the real figures in `responseTelemetry` (see
+  [Unknown cost](#unknown-cost)), while the projection reads the zero
+  placeholder.
+- A call lost to a crash has no telemetry, so it adds no tokens.
+  `priceInterruptedCall` gives it a cost, not a token count.
+
+To bound what a session costs, use `maxCostUsd`. A provider-reported
+`costUsd` is the provider's own figure, and a `priceModelCall` hook receives
+the whole telemetry, so it can price cache reads and writes at their own
+rates (`telemetryCacheUsage(telemetry)` gives it the breakdown). To bound
+whole-prompt tokens across providers, the host folds `telemetryProjection`,
+reads `cache.totalInputTokens`, and stops through `shouldCheckpoint`; the
+kernel has no option for that bound.
+
+### Unknown cost
+
+Unknown cost is never counted as zero. If `maxCostUsd` is set and the cost
+of any model call in scope cannot be established, the run ends `failed` at
+the next boundary, naming the call. Without `maxCostUsd`, cost is not needed
+and its absence is not an error. A call is _unpriced_ when:
+
+- **It completed without a price.** Its telemetry has no `costUsd` and
+  `priceModelCall` is absent, throws, or returns something other than a
+  non-negative finite number.
+- **It was lost to a crash.** The process died after the request was sent
+  and before `model.call.completed` was journaled; recovery marks this with
+  `model.call.interrupted` (`phase: "invoke"`). The provider may have billed
+  the call, and no telemetry exists. `priceInterruptedCall` lets the host
+  put a figure on it: a worst-case estimate, or `0` if it knows such
+  requests are not billed. It receives the interruption's event id and the
+  call's `model.call.started` event (config ids, provider, context
+  boundary). Without that hook the call stays unpriced. Under
+  `scope: "session"` that fails every later run of the session until the
+  hook is supplied; under `scope: "run"` the failed outcome closes the run
+  and the next one starts clean.
+- **Its response was rejected.** A response that violates the protocol
+  (duplicate tool call ids, malformed content) was still produced and
+  billed. When a `budget` is configured, its `model.call.completed` event
+  gains `responseTelemetry`: the response's real telemetry when that part is
+  sound, otherwise `null`. Sound telemetry is counted like any other call's
+  (tokens, and `costUsd` or `priceModelCall`); `null` is unpriced. The
+  event's `telemetry` field keeps the zero placeholder older readers expect.
+  A rejected response journaled with no budget configured has no
+  `responseTelemetry`, and a budget applied later treats it as unpriced
+  rather than guess.
+
+One case is counted as free on purpose: a model invocation that _threw_. No
+response was received, the loop journals zero telemetry with an `error`
+field, and there is nothing to price. If your provider bills for requests
+that fail in transit, account for that outside the kernel.
+
+Nonsense options throw `TypeError` before anything is journaled: a negative
+or non-finite `maxCostUsd`, a non-integer or negative `maxTokens` or
+`maxActions`, an unknown `scope`, a `priceModelCall` or
+`priceInterruptedCall` that is not a function.
+
+### Crash cases
+
+Nothing needs repair. The budget keeps no state of its own; every boundary
+re-derives usage from the events. If the process dies after
+`budget.exceeded` but before `run.completed`, the next invocation measures
+again, appends a second `budget.exceeded`, and then the outcome. Readers
+should treat the event as "a stop was decided here", not as a counter.
+
+The boundary reads only events it has not yet folded
+(`journal.read(sessionId, { afterSequence })`), and skips any event at or
+before that sequence anyway, so a store that ignores read bounds cannot make
+the budget count an event twice. `checkJournalStore()` now checks that a
+store honors `afterSequence` and `throughSequence`.
+
+### What stays with the host
+
+Price tables, currency, per-tenant quotas, and what to do after a `limited`
+outcome (raise the limit, summarize, hand off).
+`measureBudgetUsage(events, { scope, priceModelCall, priceInterruptedCall })`
+exposes the same measurement for dashboards and pre-flight checks; calls it
+could not price are listed in `unpriced`.
+
+```ts
+const outcome = await runAgentLoop({
+  ...options,
+  budget: {
+    maxCostUsd: 2,
+    maxActions: 50,
+    scope: "run",
+    priceModelCall: (t) =>
+      (t.usage.inputTokens * 3 + t.usage.outputTokens * 15) / 1_000_000,
+  },
+});
+if (outcome.status === "limited" && outcome.kind === "cost") {
+  // ask the user whether to keep going
+}
+```
+
+## 3. Config change marker
+
+```ts
+markConfigChanges?: boolean;
+```
+
+When true, and the journal's most recent `model.call.started` used a
+different config `id` or `version` than `options.config`, the first
+`model.call.started` event of this invocation gains a `configChange` field.
+Its own `configId` and `configVersion` are the new config.
+
+| `configChange` field       | Meaning                                          |
+| -------------------------- | ------------------------------------------------ |
+| `previousConfigId`         | Config id of the most recent earlier model call  |
+| `previousConfigVersion`    | Its version                                      |
+| `previousModelCallEventId` | The `model.call.started` event that was compared |
+
+Nothing is recorded when nothing changed, when the session has no earlier
+model call, or when the invocation ends without calling the model. A retry
+of the same turn does not repeat the field: by then the previous call
+already used the new config.
+
+There is no separate `config.changed` event and no crash case. The marker
+and the call it describes are one append, so the journal cannot say a config
+changed without also containing the call that used it. An invocation that
+dies before its first call leaves no trace of its config; if the next one
+runs under the old config again, the journal correctly shows no change.
+
+The marker records that the id or version changed, not what changed.
+Storing configs, diffing them, and deciding whether a change is allowed
+mid-session stay with the host. The flag is separate from the config so
+that existing sessions gain no field they did not ask for.
+
+```ts
+await runAgentLoop({ ...options, config: configV2, markConfigChanges: true });
+
+const switches = (await journal.read(sessionId)).filter(
+  (event) =>
+    event.type === EVENT_TYPES.modelCallStarted &&
+    event.data.configChange !== undefined,
+);
+```
+
+## 4. Context fingerprint
+
+```ts
+fingerprintContext?: boolean;
+```
+
+Prompt caches are keyed on a prefix: tool definitions, then the system
+prompt, then the messages. A fingerprint is a small hash of each layer, so
+two requests can be compared without storing either.
+
+When true, every `model.call.started` event's data gains:
+
+| Field                      | Meaning                                                                     |
+| -------------------------- | --------------------------------------------------------------------------- |
+| `fingerprint`              | `{ tools, system, messages: { count, hash } }` for this request             |
+| `contextCompactionEventId` | The compaction the projected context relied on, or `null`                   |
+| `fingerprintChange`        | How this request differs from the previous model call (absent on the first) |
+| `fingerprintError`         | Why a fingerprint or comparison could not be computed (normally absent)     |
+
+`fingerprintChange` is `{ layer, history, previousEventId, expectedRebuild? }`:
+
+- `layer` — the first layer, in cache order, that differs: `"tools"`,
+  `"system"`, `"history"`, or `"none"` when the request is identical (a
+  retry).
+- `history` — `"unchanged"`, `"extended"` (every earlier message is still
+  there, in place, with new ones after it) or `"rewritten"` (an earlier
+  message changed, moved, or is gone). It is reported whatever `layer` says.
+- `previousEventId` — the `model.call.started` event compared against.
+- `expectedRebuild` — `{ cause: "compaction", compactionEventId }`, present
+  when the history was rewritten and the context now relies on a compaction
+  the previous call did not. That rewrite is planned, not drift.
+
+A healthy growing conversation reads `layer: "history", history: "extended"`
+on every turn. `tools` or `system` means the whole cache was invalidated. A
+`rewritten` history without `expectedRebuild` means something reordered or
+edited earlier context, usually a custom `project()`.
+
+The previous call is read from the journal, so the comparison continues
+across invocations and crashes. If the most recent `model.call.started` has
+no fingerprint (it was made without the option), the next fingerprinted call
+has nothing adjacent to compare with and carries no `fingerprintChange`.
+
+When the option is false, `model.call.started` data is unchanged.
+
+### The module
+
+`src/fingerprint.ts` is portable and exported from the package root and
+from the `/fingerprint` subpath:
+
+- `fingerprintContext(config, messages, runtime?)` returns a
+  `ContextFingerprint`. `tools` is the SHA-256 of the canonical tool list in
+  its configured order, `system` of the canonical system prompt (`null` when
+  absent).
+- `messageChainHash(messages, runtime?, count?)` is the rolling hash behind
+  `messages.hash`: `h_0 = sha256(seed)` and
+  `h_i = sha256(h_{i-1} || canonical(message_i))`. Because each link commits
+  to everything before it, a stored `{ count, hash }` can be checked against
+  a longer list by hashing its first `count` messages.
+- `compareFingerprints(previous, next, nextMessages, runtime?)` returns
+  `{ layer, history }`. `nextMessages` must be the list `next` was computed
+  from: the whole list is re-hashed and must reproduce `next.messages.hash`,
+  otherwise the call throws `TypeError` instead of reporting a list it was
+  not given as a clean extension.
+- `isContextFingerprint(value)` validates a stored fingerprint.
+
+Serialisation is `canonicalJson` (object keys sorted, array order kept) and
+hashing comes from `RuntimeServices`. A message is hashed as its `role` and
+`content` only. `id`, `createdAt`, `provider`, and message-level `metadata`
+never reach a provider, so a projector that re-mints them does not look like
+a rewrite. Block-level `providerMetadata` is part of `content` and is
+hashed.
+
+Values that cannot round-trip through JSON (an explicit `undefined`
+property, a `Date`) have no canonical form, so `fingerprintContext()`
+throws on them. Journaled messages are always clean; a custom `project()`
+or an in-memory config might not be.
+
+The loop option never fails a run over this. If the context cannot be
+fingerprinted, the model call proceeds and its `model.call.started` carries
+`fingerprintError` with the reason and no `fingerprint`; the next
+fingerprinted call then has nothing adjacent to compare with and carries no
+`fingerprintChange`. If only the comparison fails, the event keeps its
+`fingerprint` and carries `fingerprintError` in place of `fingerprintChange`.
+
+The fingerprint describes the canonical request, not provider bytes. An
+invoker that reorders tools or injects text while encoding can still break a
+cache the fingerprint calls stable. Interpreting the signal, alerting on it,
+and placing provider cache breakpoints stay with the host. There is no crash
+case: the fields are written with `model.call.started` in one append.
+
+```ts
+await runAgentLoop({ ...options, fingerprintContext: true });
+
+for (const event of await journal.read(sessionId)) {
+  if (event.type !== EVENT_TYPES.modelCallStarted) continue;
+  const change = event.data.fingerprintChange as
+    { layer: string; history: string; expectedRebuild?: unknown } | undefined;
+  if (change?.history === "rewritten" && change.expectedRebuild === undefined)
+    console.warn("context prefix was rewritten at", event.id);
+}
+```
+
+## Exports added
+
+- `protocol`: `ActionAuthorization`, `LoopLimitKind`; `LoopOutcome`'s
+  `limited` variant gains optional `kind`, and its `checkpointed` variant
+  optional `awaiting` and `heldCallIds`.
+- `projection`: three `EVENT_TYPES` entries (`authorizationDecided`,
+  `authorizationRequested`, `budgetExceeded`), `AWAITING_AUTHORIZATION_STATUS`.
+- `loop`: `LoopBudget` (with `priceInterruptedCall`), `BudgetUsage`,
+  `measureBudgetUsage`; four `AgentLoopOptions` fields; two
+  `ActionStateInspection` fields.
+- `conformance`: `checkJournalStore()` gains "reads honor sequence bounds".
+- `fingerprint` (also the `/fingerprint` subpath): `fingerprintContext`,
+  `compareFingerprints`, `messageChainHash`, `isContextFingerprint`,
+  `ContextFingerprint`, `FingerprintLayer`, `FingerprintComparison`.
+
+[API.md](API.md) lists every export; [EVENTS.md](EVENTS.md) lists the event
+types beside the rest of the journal vocabulary.

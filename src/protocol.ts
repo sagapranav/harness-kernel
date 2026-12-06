@@ -150,12 +150,48 @@ export interface ImmutableRunConfig {
   metadata?: Metadata;
 }
 
+/**
+ * How a provider relates `inputTokens` to its cache counters.
+ *
+ * - `cache_inclusive`: `inputTokens` already contains the tokens read from and
+ *   written to the cache (OpenAI Responses, Chat Completions, OpenRouter).
+ * - `cache_exclusive`: `inputTokens` counts only tokens that were neither read
+ *   from nor written to the cache (Anthropic Messages).
+ */
+export type InputTokenAccounting = "cache_inclusive" | "cache_exclusive";
+
+export interface CacheWriteDetail {
+  /** Cache lifetime the tokens were written with, e.g. `"5m"` or `"1h"`. */
+  ttl: string;
+  tokens: number;
+}
+
 export interface TokenUsage {
+  /**
+   * Input tokens exactly as the provider reported them. Whether this figure
+   * contains cached tokens differs by provider (see `InputTokenAccounting`);
+   * use `cacheUsage()` for a consistent breakdown instead of adding or
+   * subtracting cache counters by hand.
+   */
   inputTokens: number;
   outputTokens: number;
+  /** Tokens served from the prompt cache. */
   cacheReadTokens?: number;
+  /** Total tokens written to the prompt cache, across every lifetime. */
   cacheWriteTokens?: number;
   reasoningTokens?: number;
+  /**
+   * Cache writes split by lifetime, when the provider reports the split. The
+   * entries sum to `cacheWriteTokens`; absent means the split was not
+   * reported, not that nothing was written.
+   */
+  cacheWrites?: CacheWriteDetail[];
+  /**
+   * Declared by adapters whose `ModelTelemetry.provider` name is not one the
+   * kernel recognizes, so cache figures stay derivable from the journal. The
+   * built-in normalizers leave it unset; their provider name identifies it.
+   */
+  inputAccounting?: InputTokenAccounting;
 }
 
 export type ModelStopReason =
@@ -255,6 +291,18 @@ export interface ActionReceipt {
   metadata?: Metadata;
 }
 
+/**
+ * A host policy decision for one tool call, returned by the loop's
+ * `authorizeAction` hook before any `action.started` event. `allow` may carry
+ * an authority grant that is copied onto the invocation; `deny` must say why,
+ * because the model is shown the reason; `ask` defers the call to an
+ * out-of-band approval and checkpoints the run. See docs/GUARDS.md.
+ */
+export type ActionAuthorization =
+  | { decision: "allow"; grant?: string; reason?: string }
+  | { decision: "deny"; reason: string }
+  | { decision: "ask"; reason?: string; request?: Metadata };
+
 export interface EvidenceClaim {
   claimId: string;
   text: string;
@@ -262,6 +310,126 @@ export interface EvidenceClaim {
   evidenceRefs: ArtifactRef[];
   verifiedAt?: string;
   verifier?: string;
+}
+
+/** What a feedback or evaluation record is about. */
+export interface RecordTarget {
+  sessionId: string;
+  /** One event in that session's journal. */
+  eventId?: string;
+  /** One turn in that session. */
+  turnId?: string;
+}
+
+export interface FeedbackAuthor {
+  kind: "human" | "model" | "code";
+  id?: string;
+}
+
+export type FeedbackKind = "rating" | "label" | "comment" | "correction";
+
+export type FeedbackValue = number | string | boolean | null;
+
+/** Data of a `feedback.recorded` event, under `data.feedback`. */
+export interface FeedbackRecord {
+  target: RecordTarget;
+  author: FeedbackAuthor;
+  kind: FeedbackKind;
+  /**
+   * A number or boolean for `rating`, a non-empty string for `label`. Always
+   * present; `null` states that this feedback carries no scalar value.
+   */
+  value: FeedbackValue;
+  comment?: string;
+  /** What the output should have been. */
+  correctedOutput?: ContentBlock[];
+  /** What the action should have been. */
+  correctedAction?: { name: string; input: unknown };
+  metadata?: Metadata;
+}
+
+export interface EvaluatorRef {
+  kind: "code" | "model" | "human";
+  id: string;
+  version: string;
+  /** The judging model, for `kind: "model"`. */
+  model?: ProviderRef;
+  /** Digest of the judge prompt or rubric that produced the verdict. */
+  promptHash?: string;
+}
+
+export type EvaluationScore = number | boolean | string | null;
+
+/** Data of an `evaluation.recorded` event, under `data.evaluation`. */
+export interface EvaluationRecord {
+  evaluator: EvaluatorRef;
+  target: RecordTarget;
+  /**
+   * `not_evaluated` records that the evaluator ran but could not reach a
+   * verdict (missing input, judge error, timeout). It is not a failing score.
+   */
+  outcome: "evaluated" | "not_evaluated";
+  /** Named scores; `null` marks one score that could not be computed. */
+  scores: Record<string, EvaluationScore>;
+  /** Absent when the evaluator reports scores without a verdict. */
+  passed?: boolean;
+  /** Required for `not_evaluated`: why no verdict was reached. */
+  explanation?: string;
+  /** Explicitly empty when the verdict carries no checkable evidence. */
+  evidenceRefs: ArtifactRef[];
+  metadata?: Metadata;
+}
+
+export interface ResourceLimits {
+  cpuCores?: number;
+  memoryBytes?: number;
+  diskBytes?: number;
+  wallClockMs?: number;
+  /** Additional named numeric limits. */
+  [name: string]: number | undefined;
+}
+
+export interface NetworkPolicy {
+  mode: "none" | "allowlist" | "open";
+  /** Required for `allowlist`. */
+  allowedHosts?: string[];
+}
+
+/**
+ * Data of an `environment.recorded` event, under `data.environment`: the
+ * starting conditions of a run. Every field is optional; an omitted field
+ * means it was not captured, never a default.
+ */
+export interface EnvironmentRecord {
+  /** Container or VM image digest, e.g. `sha256:…`. */
+  imageDigest?: string;
+  repository?: { commit: string; url?: string; ref?: string };
+  /** Diff of uncommitted changes on top of `repository.commit`. */
+  uncommittedDiff?: ArtifactRef;
+  workspaceSnapshot?: ArtifactRef;
+  resourceLimits?: ResourceLimits;
+  networkPolicy?: NetworkPolicy;
+  harness?: { name: string; version: string };
+  metadata?: Metadata;
+}
+
+/**
+ * Data of a `workspace.changed` event, under `data.change`: one file change
+ * attributed to the action that made it.
+ */
+export interface WorkspaceChange {
+  path: string;
+  /**
+   * SHA-256 of the file before the action. `null` means the file did not
+   * exist; omitted means the digest was not captured.
+   */
+  beforeSha256?: string | null;
+  /** SHA-256 after the action. `null` means the file was deleted. */
+  afterSha256?: string | null;
+  diff?: ArtifactRef;
+  /** The `ActionInvocation.invocationId` that made the change. */
+  invocationId: string;
+  metadata?: Metadata;
 }
 
 export interface SessionDescriptor {
@@ -307,9 +475,23 @@ export interface ContextCompaction {
   model?: ProviderRef;
 }
 
+/** Which bound ended a `limited` run. Absent on outcomes that predate budgets. */
+export type LoopLimitKind = "turns" | "cost" | "tokens" | "actions";
+
 export type LoopOutcome =
   | { status: "completed"; turns: number }
-  | { status: "checkpointed"; turns: number; reason: string }
+  | {
+      status: "checkpointed";
+      turns: number;
+      reason: string;
+      /**
+       * Set when the run stopped because the authorization gate deferred one
+       * or more tool calls; `heldCallIds` lists them. Resume once the host
+       * has an answer for each.
+       */
+      awaiting?: "authorization";
+      heldCallIds?: string[];
+    }
   | { status: "failed"; turns: number; error: string }
   | { status: "cancelled"; turns: number }
-  | { status: "limited"; turns: number; limit: number };
+  | { status: "limited"; turns: number; limit: number; kind?: LoopLimitKind };

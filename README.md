@@ -2,6 +2,18 @@
 
 Provider-neutral, append-only primitives for building agent harnesses.
 
+A harness is the program around a model: it calls the model, runs its tools,
+and keeps the record. Harness Kernel is the part of that program that has to
+be right and is the same for every agent: the durable record of what
+happened, the loop that writes it, and the contracts for storage, providers,
+and distributed execution. It is a TypeScript library with no runtime
+dependencies. You bring the model call, the tools, and the policy.
+
+Use it if you are building a harness and want sessions that survive crashes,
+can be audited and replayed, and are not tied to one provider, database, or
+queue. You do not need it if you want a ready-made agent, tool catalog, or
+UI: it ships none (see [What this is not](#what-this-is-not)).
+
 Harness Kernel is deliberately smaller than an agent framework. It gives you
 the pieces that remain useful across coding agents, research agents, browser
 agents, scheduled agents, and deterministic multi-agent workflows:
@@ -13,6 +25,12 @@ agents, scheduled agents, and deterministic multi-agent workflows:
 - canonical messages and telemetry with OpenAI, Anthropic, and
   OpenAI-compatible (OpenRouter) adapters, including streaming accumulation;
 - a small provider-neutral agent loop;
+- opt-in loop guards: an authorization gate, a budget stop, a config-change
+  marker, and a context fingerprint, each a host hook or flag plus journaled
+  facts;
+- prompt-cache support: cache usage that reads the same for every provider,
+  cache breakpoints in the encoders on request, and cache health in the
+  telemetry projection;
 - first-class child journals with inherited-context projection;
 - a provider-neutral work queue, worker host, continuations, retries, and DLQ
   semantics;
@@ -23,6 +41,10 @@ agents, scheduled agents, and deterministic multi-agent workflows:
 - crash-boundary recovery: interrupted actions reconcile against external
   postconditions, lost model responses are marked and re-invoked, and lost
   run outcomes are replayed from recorded telemetry;
+- a run-record vocabulary: events for the starting environment, workspace
+  changes, feedback, and evaluations, with a projection over the verdicts;
+- a pure export of one session as an ATIF trajectory for other viewers and
+  dataset tools;
 - a self-contained local transcript viewer that renders a session and its
   sub-agents from the raw logs.
 
@@ -36,15 +58,31 @@ API / CLI ──→ work queue ──→ worker host ──→ browser / sandbox
                   │               │
             retry + lease     fenced session writer
                                   │
-Provider adapter ──→ flat agent loop ──→ immutable raw journal
-       │                                      │
-       └─ canonical message + telemetry       ├─→ artifacts
-                                              ├─→ context
-                                              └─→ cold views / audit / evals
+              host hooks: authorization gate, budget
+                                  │
+Provider adapter ──→ flat agent loop ──→ immutable raw journal ←── host records:
+       │                                      │                    environment, workspace,
+       └─ canonical message + telemetry       ├─→ artifacts        feedback, evaluations
+          (cache usage; cache hints out)      ├─→ context
+                                              ├─→ cold views / audit / evaluation summary
+                                              └─→ ATIF trajectory export
 ```
 
 The raw journal is authoritative. Context, compaction, UI state, telemetry,
-search indexes, and child summaries are replaceable projections.
+search indexes, evaluation summaries, exported trajectories, and child
+summaries are replaceable projections.
+
+## What this is not
+
+Not an agent framework, a tool library, a model gateway, a permission system,
+a sandbox, an evaluation bench, or a UI. Each of those is built on the
+kernel's ports and hooks and lives outside it. Where the kernel touches one
+of them, it stops at the contract: it has an authorization hook but no rules
+and no approval screen, a budget stop but no price table, cache hints but no
+cache-key or keep-alive strategy, evaluation events but no checks or judges.
+
+[docs/SCOPE.md](docs/SCOPE.md) gives the five-part test for what belongs in
+the kernel and a table of where each concern lives.
 
 ## Install
 
@@ -157,6 +195,11 @@ node dist/examples/basic-agent.js
   conclusion returns to the manager as one model-visible observation;
 - [`examples/mailbox-handoff.ts`](examples/mailbox-handoff.ts) — parent notes,
   parallel children, final findings, and persisted bidirectional delivery;
+- [`examples/guarded-agent.ts`](examples/guarded-agent.ts) — the opt-in
+  additions in one session: the authorization gate denies one call and holds
+  another until a second invocation allows it, under a budget; then an
+  environment record, feedback, evaluations and their projection, and an ATIF
+  export;
 - [`examples/durable-worker.ts`](examples/durable-worker.ts) — the full
   durable composition: queue delivery, fenced session lease, lease renewal,
   deadline checkpoint, and a continuation finishing the run;
@@ -171,25 +214,28 @@ node dist/examples/basic-agent.js
 
 ## Package map
 
-| Import                                | Responsibility                                             |
-| ------------------------------------- | ---------------------------------------------------------- |
-| `@sagapranav/harness-kernel/protocol` | Canonical messages, events, configs, receipts and evidence |
-| `…/journal`                           | Portable journal contract and memory implementation        |
-| `…/execution`                         | Fenced single-writer leases for distributed journals       |
-| `…/artifacts`                         | Portable artifact contract and memory implementation       |
-| `…/conformance`                       | Reusable storage and execution-adapter contract checks     |
-| `…/json`                              | Durable JSON validation and defensive cloning              |
-| `…/projection`                        | Context folds, compaction events and cold projections      |
-| `…/providers`                         | OpenAI/Anthropic normalization and outbound encoding       |
-| `…/loop`                              | The flat model → tools → model loop                        |
-| `…/mailbox`                           | Session mail, recipient delivery, waiting, and recovery    |
-| `…/work`                              | Work queue, leases, retries, continuations and worker host |
-| `…/orchestration`                     | Idempotent session and child-run dispatch                  |
-| `…/runtime`                           | Injectable identity, time, and SHA-256 host services       |
-| `…/sessions`                          | Immutable configs, sessions, forks and inherited context   |
-| `…/storage`                           | Complete storage bundles and operational profiles          |
-| `…/telemetry`                         | Rebuildable aggregate usage and action metrics             |
-| `…/node`                              | Node-only filesystem adapters and bundle factory           |
+| Import                                | Responsibility                                                 |
+| ------------------------------------- | -------------------------------------------------------------- |
+| `@sagapranav/harness-kernel/protocol` | Canonical messages, events, configs, receipts and evidence     |
+| `…/journal`                           | Portable journal contract and memory implementation            |
+| `…/execution`                         | Fenced single-writer leases for distributed journals           |
+| `…/artifacts`                         | Portable artifact contract and memory implementation           |
+| `…/conformance`                       | Reusable storage and execution-adapter contract checks         |
+| `…/json`                              | Durable JSON validation and defensive cloning                  |
+| `…/projection`                        | Context folds, compaction events and cold projections          |
+| `…/providers`                         | OpenAI/Anthropic normalization, outbound encoding, cache hints |
+| `…/loop`                              | The flat model → tools → model loop and its opt-in guards      |
+| `…/fingerprint`                       | Context fingerprint for diagnosing prompt-cache drift          |
+| `…/mailbox`                           | Session mail, recipient delivery, waiting, and recovery        |
+| `…/work`                              | Work queue, leases, retries, continuations and worker host     |
+| `…/orchestration`                     | Idempotent session and child-run dispatch                      |
+| `…/runtime`                           | Injectable identity, time, and SHA-256 host services           |
+| `…/sessions`                          | Immutable configs, sessions, forks and inherited context       |
+| `…/storage`                           | Complete storage bundles and operational profiles              |
+| `…/telemetry`                         | Rebuildable usage and action metrics, cache usage and health   |
+| `…/record`                            | Run-record events and the evaluation projection                |
+| `…/atif`                              | ATIF trajectory export                                         |
+| `…/node`                              | Node-only filesystem adapters and bundle factory               |
 
 The root import re-exports the portable public API. Node adapters are only
 available from the explicit `/node` subpath.
@@ -217,6 +263,157 @@ host wake recovery. Scheduling, authorization, durable wait conditions, and
 urgent interruption remain host responsibilities. **Delivered means journaled,
 not necessarily read or acted upon.** Read [docs/MAILBOX.md](docs/MAILBOX.md) for
 the complete handoff contract, crash cases, and integration checklist.
+
+## Loop guards
+
+Four opt-in options on `runAgentLoop()` let a host gate tool calls, bound
+spend, and see config and prompt-prefix drift. Each is a hook or flag plus
+journaled facts; the policy, the approval experience, and the price list stay
+with the host. With none set, the loop appends exactly the events it always
+did.
+
+```ts
+const approvals = new Map<string, "approved" | "rejected">(); // host-owned
+
+const outcome = await runAgentLoop({
+  ...options, // sessionId, config, journal, model, actions
+  authorizeAction: async (invocation) => {
+    if (invocation.call.name !== "deploy") return { decision: "allow" };
+    const answer = approvals.get(invocation.call.id);
+    if (answer === "approved")
+      return { decision: "allow", grant: `approval:${invocation.call.id}` };
+    if (answer === "rejected")
+      return { decision: "deny", reason: "the release manager declined" };
+    return { decision: "ask", reason: "deploys need a release manager" };
+  },
+  budget: {
+    maxCostUsd: 2,
+    maxActions: 50,
+    priceModelCall: (t) =>
+      (t.usage.inputTokens * 3 + t.usage.outputTokens * 15) / 1_000_000,
+  },
+});
+// { status: "checkpointed", turns: 1, reason: "1 action(s) await authorization",
+//   awaiting: "authorization", heldCallIds: ["call_1"] }
+// After approvals.set("call_1", "approved"), call runAgentLoop() again.
+```
+
+A denied call never executes and the model is shown the reason. A held call
+never executes until a later invocation's gate allows it, and the checkpoint
+names the held calls so the host need not parse `reason`. A hook that throws
+fails the run; it is never read as permission. The budget stops before the
+next model call with a `limited` outcome that names the bound, and fails
+rather than count an unpriced call as free, including a call lost to a crash.
+`markConfigChanges` and `fingerprintContext` add fields to
+`model.call.started` that record a changed config and which layer of the
+prompt prefix changed. Read [docs/GUARDS.md](docs/GUARDS.md) for the events, the
+transcript while a call is held, and every crash case.
+
+## Prompt caching
+
+The kernel records cache usage as each provider reports it, gives one helper
+that reads those records the same way for every provider, places cache
+breakpoints in the encoders when asked, and folds cache health into the
+telemetry projection. It sends no requests, so cache keys, keep-alive, and
+the choice of lifetime stay with the host.
+
+```ts
+import {
+  foldProjection,
+  telemetryProjection,
+  toAnthropicInput,
+  toAnthropicTools,
+} from "@sagapranav/harness-kernel";
+
+// In a ModelInvoker: the same hints go to both encoders of one request.
+const cache = { tools: "long", system: "long", tail: "short" } as const;
+const { system, messages } = toAnthropicInput(
+  [systemMessage, ...request.context.messages],
+  { cache },
+);
+const tools = toAnthropicTools(request.config.tools, { cache });
+
+// Afterwards: is the cache being hit?
+const { cache: health } = foldProjection(
+  sessionId,
+  await journal.read(sessionId),
+  telemetryProjection,
+).state;
+// health.hitRatio, health.totalInputTokens, health.callsWithCacheRead, …
+```
+
+Providers disagree on whether an input-token count includes cached tokens, so
+never add or subtract cache counters by hand; use `cacheUsage()` or
+`telemetryCacheUsage()`. Without a `cache` option every encoder's output is
+unchanged, and an encoder that cannot express a hint throws instead of
+dropping it. Read [docs/CACHING.md](docs/CACHING.md) for the usage fields per
+provider, the breakpoint rules, and what stays the host's job.
+
+## Run record
+
+A transcript says what an agent did. Four more event types say what it
+started from, what it changed, and what anyone thought of the result:
+`environment.recorded`, `workspace.changed`, `feedback.recorded`, and
+`evaluation.recorded`. The kernel defines the events, validating builders,
+and one projection. Capturing environments, diffing workspaces, and running
+checks or judges stay with the host.
+
+```ts
+import {
+  evaluationEvent,
+  evaluationProjection,
+  foldProjection,
+} from "@sagapranav/harness-kernel";
+
+await journal.append(
+  sessionId,
+  evaluationEvent({
+    evaluator: { kind: "code", id: "unit-tests", version: "1.4.0" },
+    target: { sessionId },
+    outcome: "evaluated",
+    scores: { passedTests: 41, failedTests: 0 },
+    passed: true,
+    evidenceRefs: [testLogArtifact],
+  }),
+);
+
+const { state } = foldProjection(
+  sessionId,
+  await journal.read(sessionId),
+  evaluationProjection,
+);
+// state.passed is true, false, or null (nothing reached a verdict yet)
+```
+
+An evaluator that crashed or timed out records `outcome: "not_evaluated"`,
+which is never counted as a failure. These events never enter the model's
+context. Append them between runs, not while the loop is running the session.
+Read [docs/RECORD.md](docs/RECORD.md) for every field and rule.
+
+## Trajectory export
+
+`toAtifTrajectory()` converts one session into an
+[ATIF](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
+document, the JSON format Harbor and other trajectory viewers, dataset tools,
+and training pipelines read. It is a pure function with no I/O.
+
+```ts
+import { toAtifTrajectory } from "@sagapranav/harness-kernel";
+
+const trajectory = toAtifTrajectory({
+  session, // the SessionDescriptor
+  events: await journal.read(session.id),
+  config, // the session's ImmutableRunConfig
+  agent: { name: "my-harness", version: "1.2.0" },
+});
+await writeFile("trajectory.json", JSON.stringify(trajectory, null, 2));
+```
+
+The export is lossy by design: the journal stays the authority and cannot be
+rebuilt from an ATIF file. Fields the journal cannot support are omitted, not
+estimated, and events with no ATIF form are counted in the output. Read
+[docs/EXPORT.md](docs/EXPORT.md) for the field mapping, sub-agents, and the
+list of what ATIF cannot carry.
 
 ## Transcript viewer
 
@@ -339,6 +536,22 @@ The page is a disposable projection — the raw events remain authoritative. See
     work finished but before that was recorded — the next start inspects the
     journal and has a defined repair for that exact situation. A crash pauses
     progress; it never leaves a session permanently broken or unusable.
+15. **Guards are opt-in and fail closed.** A guard does nothing unless its
+    option is set, so existing sessions gain no event they did not ask for.
+    Once a gate is set, a denied or held tool call never executes, and a gate
+    that throws or answers nonsense fails the run. A broken policy check is
+    never read as permission.
+16. **Unknown is not zero, and "not evaluated" is not "failed".** A cost
+    budget fails the run rather than count an unpriced model call as free,
+    and the telemetry summary counts the calls that reported no cost so its
+    total is not mistaken for a complete one.
+    Cache figures leave out a call whose accounting is unknown instead of
+    guessing. An evaluator that could not reach a verdict records exactly
+    that, so one crashed judge cannot drag down an aggregate.
+17. **Exports and hints say what they could not do.** An encoder given a
+    cache hint it cannot express throws. The ATIF export omits a field it
+    cannot support and counts every event it left out. Nothing is estimated
+    and nothing disappears silently.
 
 ## Images, files, and other large payloads
 
@@ -482,6 +695,26 @@ Read [docs/ADOPTION.md](docs/ADOPTION.md) for recipes that add the kernel to an
 existing harness, database, retrieval layer, or workflow engine.
 [docs/API.md](docs/API.md) indexes every exported symbol by module. Use
 [AGENTS.md](AGENTS.md) when asking an implementation agent to adopt the library.
+
+## Documentation
+
+| Document                                       | Read it when                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------- |
+| [AGENTS.md](AGENTS.md)                         | You, or a coding agent, are about to change or adopt the library     |
+| [ARCHITECTURE.md](ARCHITECTURE.md)             | You want the boundary, the state layers, the loop, and the non-goals |
+| [docs/SCOPE.md](docs/SCOPE.md)                 | You are deciding whether something belongs in the kernel             |
+| [docs/EVENTS.md](docs/EVENTS.md)               | You read or write journal events                                     |
+| [docs/API.md](docs/API.md)                     | You are looking for an export                                        |
+| [docs/GUARDS.md](docs/GUARDS.md)               | You add approvals, spend limits, or prompt-prefix diagnostics        |
+| [docs/CACHING.md](docs/CACHING.md)             | You place cache breakpoints or read cache and token figures          |
+| [docs/RECORD.md](docs/RECORD.md)               | You record environments, file changes, feedback, or evaluations      |
+| [docs/EXPORT.md](docs/EXPORT.md)               | You export sessions to other trajectory tools                        |
+| [docs/PROVIDERS.md](docs/PROVIDERS.md)         | You write or change a provider adapter                               |
+| [docs/STORAGE.md](docs/STORAGE.md)             | You implement a storage or runtime adapter                           |
+| [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) | You build a worker pool, queue adapter, or multi-machine deployment  |
+| [docs/MAILBOX.md](docs/MAILBOX.md)             | Sessions send each other notes or results                            |
+| [docs/ADOPTION.md](docs/ADOPTION.md)           | You add the kernel to an existing harness                            |
+| [CHANGELOG.md](CHANGELOG.md)                   | You want to know what a version added                                |
 
 ## Development
 
