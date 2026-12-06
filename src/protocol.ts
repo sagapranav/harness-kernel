@@ -300,6 +300,126 @@ export interface EvidenceClaim {
   verifier?: string;
 }
 
+/** What a feedback or evaluation record is about. */
+export interface RecordTarget {
+  sessionId: string;
+  /** One event in that session's journal. */
+  eventId?: string;
+  /** One turn in that session. */
+  turnId?: string;
+}
+
+export interface FeedbackAuthor {
+  kind: "human" | "model" | "code";
+  id?: string;
+}
+
+export type FeedbackKind = "rating" | "label" | "comment" | "correction";
+
+export type FeedbackValue = number | string | boolean | null;
+
+/** Data of a `feedback.recorded` event, under `data.feedback`. */
+export interface FeedbackRecord {
+  target: RecordTarget;
+  author: FeedbackAuthor;
+  kind: FeedbackKind;
+  /**
+   * A number or boolean for `rating`, a non-empty string for `label`. Always
+   * present; `null` states that this feedback carries no scalar value.
+   */
+  value: FeedbackValue;
+  comment?: string;
+  /** What the output should have been. */
+  correctedOutput?: ContentBlock[];
+  /** What the action should have been. */
+  correctedAction?: { name: string; input: unknown };
+  metadata?: Metadata;
+}
+
+export interface EvaluatorRef {
+  kind: "code" | "model" | "human";
+  id: string;
+  version: string;
+  /** The judging model, for `kind: "model"`. */
+  model?: ProviderRef;
+  /** Digest of the judge prompt or rubric that produced the verdict. */
+  promptHash?: string;
+}
+
+export type EvaluationScore = number | boolean | string | null;
+
+/** Data of an `evaluation.recorded` event, under `data.evaluation`. */
+export interface EvaluationRecord {
+  evaluator: EvaluatorRef;
+  target: RecordTarget;
+  /**
+   * `not_evaluated` records that the evaluator ran but could not reach a
+   * verdict (missing input, judge error, timeout). It is not a failing score.
+   */
+  outcome: "evaluated" | "not_evaluated";
+  /** Named scores; `null` marks one score that could not be computed. */
+  scores: Record<string, EvaluationScore>;
+  /** Absent when the evaluator reports scores without a verdict. */
+  passed?: boolean;
+  /** Required for `not_evaluated`: why no verdict was reached. */
+  explanation?: string;
+  /** Explicitly empty when the verdict carries no checkable evidence. */
+  evidenceRefs: ArtifactRef[];
+  metadata?: Metadata;
+}
+
+export interface ResourceLimits {
+  cpuCores?: number;
+  memoryBytes?: number;
+  diskBytes?: number;
+  wallClockMs?: number;
+  /** Additional named numeric limits. */
+  [name: string]: number | undefined;
+}
+
+export interface NetworkPolicy {
+  mode: "none" | "allowlist" | "open";
+  /** Required for `allowlist`. */
+  allowedHosts?: string[];
+}
+
+/**
+ * Data of an `environment.recorded` event, under `data.environment`: the
+ * starting conditions of a run. Every field is optional; an omitted field
+ * means it was not captured, never a default.
+ */
+export interface EnvironmentRecord {
+  /** Container or VM image digest, e.g. `sha256:…`. */
+  imageDigest?: string;
+  repository?: { commit: string; url?: string; ref?: string };
+  /** Diff of uncommitted changes on top of `repository.commit`. */
+  uncommittedDiff?: ArtifactRef;
+  workspaceSnapshot?: ArtifactRef;
+  resourceLimits?: ResourceLimits;
+  networkPolicy?: NetworkPolicy;
+  harness?: { name: string; version: string };
+  metadata?: Metadata;
+}
+
+/**
+ * Data of a `workspace.changed` event, under `data.change`: one file change
+ * attributed to the action that made it.
+ */
+export interface WorkspaceChange {
+  path: string;
+  /**
+   * SHA-256 of the file before the action. `null` means the file did not
+   * exist; omitted means the digest was not captured.
+   */
+  beforeSha256?: string | null;
+  /** SHA-256 after the action. `null` means the file was deleted. */
+  afterSha256?: string | null;
+  diff?: ArtifactRef;
+  /** The `ActionInvocation.invocationId` that made the change. */
+  invocationId: string;
+  metadata?: Metadata;
+}
+
 export interface SessionDescriptor {
   id: string;
   configId: string;

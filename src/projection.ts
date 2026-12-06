@@ -23,6 +23,10 @@ export const EVENT_TYPES = {
   childCompleted: "child.completed",
   mailboxMessageReceived: "mailbox.message.received",
   runCompleted: "run.completed",
+  feedbackRecorded: "feedback.recorded",
+  evaluationRecorded: "evaluation.recorded",
+  environmentRecorded: "environment.recorded",
+  workspaceChanged: "workspace.changed",
 } as const;
 
 function dataRecord(event: JournalEvent): Record<string, unknown> {

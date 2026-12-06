@@ -9,6 +9,7 @@ export * from "./orchestration.js";
 export * from "./projection.js";
 export * from "./protocol.js";
 export * from "./providers.js";
+export * from "./record.js";
 export * from "./runtime.js";
 export * from "./sessions.js";
 export * from "./storage.js";
