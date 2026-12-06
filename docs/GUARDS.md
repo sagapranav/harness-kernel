@@ -1,10 +1,12 @@
 # Loop guards
 
-Five opt-in additions to `runAgentLoop()`: an authorization gate, a budget
-stop, a config change marker, a context fingerprint, and run completion by a
-tool. Each one is a host hook or flag plus journaled facts. The kernel
+Seven opt-in additions to `runAgentLoop()`: an authorization gate, a budget
+stop, a config change marker, a context fingerprint, run completion by a
+tool, recovery from a cut-off tool call, and continuation after the output
+limit. Each one is a host hook or flag plus journaled facts. The kernel
 records what was decided and measured; the host still owns the policy, the
-approval experience, the price list, and which tool is allowed to finish.
+approval experience, the price list, which tool is allowed to finish, and
+how often a cut-off model gets another go.
 
 With none of these options set, the loop appends exactly the events it did
 before they existed. `test/loop-guards.test.ts` pins that with a digest of a
@@ -12,13 +14,15 @@ whole journal produced by the previous release.
 [`examples/guarded-agent.ts`](../examples/guarded-agent.ts) runs the gate and
 a budget end to end.
 
-| Option               | Events it can add                                  | What ends the run                                   |
-| -------------------- | -------------------------------------------------- | --------------------------------------------------- |
-| `authorizeAction`    | `authorization.decided`, `authorization.requested` | `checkpointed` on `ask`; `failed` if the hook fails |
-| `budget`             | `budget.exceeded`                                  | `limited` with `kind`; `failed` on unknown cost     |
-| `markConfigChanges`  | none (adds a field to `model.call.started`)        | nothing                                             |
-| `fingerprintContext` | none (adds fields to `model.call.started`)         | nothing                                             |
-| `completeOnReceipt`  | none (adds a field to the `completed` outcome)     | `completed` when a marked receipt settles the turn  |
+| Option                      | Events it can add                                    | What ends the run                                   |
+| --------------------------- | ---------------------------------------------------- | --------------------------------------------------- |
+| `authorizeAction`           | `authorization.decided`, `authorization.requested`   | `checkpointed` on `ask`; `failed` if the hook fails |
+| `budget`                    | `budget.exceeded`                                    | `limited` with `kind`; `failed` on unknown cost     |
+| `markConfigChanges`         | none (adds a field to `model.call.started`)          | nothing                                             |
+| `fingerprintContext`        | none (adds fields to `model.call.started`)           | nothing                                             |
+| `completeOnReceipt`         | none (adds a field to the `completed` outcome)       | `completed` when a marked receipt settles the turn  |
+| `recoverMalformedToolCalls` | none (journals the message and an error tool result) | `limited` with `kind` at its `maxConsecutive`       |
+| `continueAfterOutputLimit`  | none (appends a user message)                        | `limited` with `kind` at its `maxConsecutive`       |
 
 All new event types are in `EVENT_TYPES`. None of them is context-visible, so
 `projectContext()` and any reader that predates them ignore them.
@@ -832,6 +836,298 @@ names. A finishing tool that should be approved first goes through
 finishing tool's result as the transcript records it; where the final answer
 lives (the call's input, the receipt, an artifact) is the host's design.
 
+## 6. Cut-off tool calls
+
+```ts
+recoverMalformedToolCalls?: boolean | { maxConsecutive?: number }; // AgentLoopOptions
+malformedToolCalls?: "throw" | "encode";                           // ProviderEncodeOptions
+```
+
+A model whose output stops inside a tool call, because it reached the output
+limit or because the provider ended the stream, leaves a call whose
+arguments are not valid JSON. The normalizers keep what arrived: the block's
+`input` is `{ raw: "<the unparsed text>" }` and its `inputParseError` is the
+parser's message ([PROVIDERS.md](PROVIDERS.md)).
+
+By default the loop rejects such a response as a protocol error. The run
+ends `failed`, the assistant message is not journaled, and the model is
+never told what happened, so the host has to repair the session outside the
+loop. With `recoverMalformedToolCalls` the loop accepts the response and
+lets the model try again:
+
+1. `model.call.completed` is the ordinary completion: the response's real
+   telemetry, no `error`, and no `model.protocol.error` after it.
+2. The assistant message is journaled as it arrived, including the malformed
+   block with its `input` and `inputParseError`.
+3. The malformed call is not shown to `authorizeAction` and is not executed.
+   The journal has no `authorization.decided` and no `action.started` for
+   it, and it does not count toward `budget.maxActions`.
+4. It gets a tool result, an ordinary `message.appended` with
+   `isError: true` and the text below, so every call of the turn is
+   answered.
+5. The other calls of the turn are authorized and executed as they always
+   are. The loop appends the turn's results in source order, the malformed
+   call's among them. (Crash repair appends the results it restores in its
+   own order, as it always has; every call still gets exactly one.)
+6. The run goes on to the next model call, subject to
+   [the bound](#the-bound-on-cut-off-turns).
+
+```text
+Tool "<name>" was not run: its arguments were incomplete or not valid JSON
+(<inputParseError>). The model output stopped with reason "<stopReason>".
+Send the call again with complete arguments. If the output limit cut it off,
+do the work in smaller steps.
+```
+
+The result's `metadata` is
+`{ status: "malformed_call", parseError, stopReason }`. `stopReason` is the
+`telemetry.stopReason` of the response that issued the call, exactly as the
+adapter reported it: `length` from `fromOpenAIChatCompletion()` for
+`finish_reason: "length"`, `unknown` for a stream that ended without a
+finish reason, and `tool_use` from `fromOpenAIResponse()`, which reports
+that for any response containing a function call, an incomplete one
+included. The sentence and the field are left out when the journal does not
+record a stop reason (a message the host appended by hand); the loop does
+not guess.
+
+Only `inputParseError` is tolerated. A response with duplicate tool call
+ids, malformed content, or bad telemetry is still a protocol error under the
+option.
+
+`true` uses the default bound; `false` and unset are the default behaviour.
+Anything that is not a boolean or an object with a valid `maxConsecutive`
+throws `TypeError` before anything is journaled, and so does an unknown key.
+
+### Why the valid calls of the turn still run
+
+A cut-off always falls at the end of the output, so the usual shape is one
+or more complete calls followed by one incomplete call. The loop treats each
+call on its own, the way it does for a denied or held call: the complete
+ones run, the incomplete one is answered with the error. The model then has
+to resend only the call that was lost, which is the smaller step the error
+asks for. A host that wants the whole turn held back when any call is
+malformed cannot get that from this option; it can use `maxConsecutive: 0`
+(below) to stop after the turn and decide for itself.
+
+### The bound on cut-off turns
+
+A model that is cut off once is often cut off again, and every such turn
+costs a full output allowance. `maxConsecutive` bounds that.
+
+- A **cut-off turn** is a model turn the loop answered instead of
+  accepting: one whose assistant message carries a tool call whose arguments
+  did not parse, or one with no tool call that stopped with reason `length`
+  and that `continueAfterOutputLimit`
+  ([section 7](#7-continuation-after-the-output-limit)) followed with its
+  continuation message. A cut-off answer that ended the run `checkpointed`,
+  as it does without that option, is not one: the host decided what
+  happened next.
+- The **streak** is the number of cut-off turns in a row at the end of the
+  journal. Any other model turn ends it: a turn whose calls all parsed, a
+  finished answer, an answer the loop did not continue. Nothing else does.
+  A user message, mail, a checkpoint, a turn limit, a failed or cancelled
+  run between two cut-off turns leaves the streak where it was.
+- `maxConsecutive` is how many cut-off turns in a row the loop answers and
+  follows with another model call. When one more arrives, the loop journals
+  it and its results as usual and then ends the run with
+  `{ status: "limited", turns, limit: maxConsecutive, kind: "malformed_tool_calls" }`
+  in `run.completed`. No event is added for the stop; the outcome is the
+  record.
+- That stop is the one outcome that restarts the count. Invoking the loop
+  again after it is the host's decision to allow another round, for
+  example under a config with a larger output limit, and the new round has
+  the full allowance.
+
+The default is 3: three cut-off turns in a row each get another model call,
+and a fourth ends the run, after four calls. One retry is enough when the
+model takes the advice. The second and third cover a model that first
+resends the same call, or that has to split the work more than once before
+a piece fits. Past that, each further turn is another full output allowance
+spent with no sign of progress. `0` never retries: the turn and its error
+results are journaled and the run ends `limited`, which is the mode for a
+host that wants to write its own instruction to the model before invoking
+again.
+
+The streak is read from the journal at the start of every invocation and
+advanced in step with the turns that invocation appends. A host that runs
+the loop in slices, `maxTurns: 2` at a time or one checkpoint after another,
+therefore gets one allowance across the slices, not one per slice, and a
+crash or a failed model call in the middle changes nothing. This differs
+from a run-scoped budget on purpose: a `limited` outcome from `maxTurns` is
+routinely continued by a queue worker
+([ORCHESTRATION.md](ORCHESTRATION.md)), and a bound that such a
+continuation reset would not be a bound.
+
+`continueAfterOutputLimit` counts the same streak, so a model that
+alternates between a cut-off call and a cut-off answer still reaches a
+bound. Each option applies its own `maxConsecutive` to the turns it
+handles.
+
+`maxTurns` and `budget` apply as they always do. Each cut-off turn is a
+turn, its model call is priced and counted like any other, and whichever
+bound is reached first ends the run.
+
+### With the other guards
+
+| Also in use                      | What happens                                                                                                                                                                                       |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `authorizeAction`                | Consulted for the valid calls only, all of them before any runs. A denied sibling gets its denial; a held sibling checkpoints the run with `heldCallIds`, and the malformed call is not among them |
+| A gate that throws               | The run ends `failed` and nothing of the turn has a result yet. The next invocation gives the malformed call its result without asking, and consults the gate for the rest                         |
+| `budget`                         | The cut-off turn's model call is measured from its real telemetry. The malformed call starts no action. The budget is checked at the next boundary, after the turn's results are journaled         |
+| `completeOnReceipt`              | A turn with a malformed call never completes the run: that call has no succeeded receipt, and the model has not seen its error                                                                     |
+| A `pending` or `unknown` sibling | The run checkpoints for reconciliation first. When the turn settles on a later invocation, the bound is applied from the journal                                                                   |
+| `reconcileAction`, `maxTurns`    | Unchanged                                                                                                                                                                                          |
+
+### Encoding the transcript
+
+The next request contains the assistant message with the malformed call and
+the tool result that answers it. The kernel's encoders reject a tool call
+with `inputParseError` unless told otherwise, so an invoker that uses them
+passes `malformedToolCalls: "encode"`:
+
+```ts
+toOpenAIChatInput(context.messages, { malformedToolCalls: "encode" });
+```
+
+The call is then sent with the `input` it was journaled with. For a call the
+kernel's normalizers produced that is `{ raw: "<the unparsed text>" }`:
+`arguments: "{\"raw\":\"…\"}"` on the two OpenAI encoders and
+`input: { raw: "…" }` on `toAnthropicInput()`. The provider receives a
+well-formed call, and the model sees what it sent and the error that
+answered it. `inputParseError` itself is not sent. Without the encoder
+option the encode throws `ProviderEncodingError` (`cannot encode malformed
+tool arguments`), the invocation fails, and the run ends `failed` with that
+message; nothing is sent in a weaker form.
+
+### Crash cases for a cut-off tool call
+
+Nothing is kept in memory. Whether a call is malformed is on the journaled
+block, the stop reason is on the turn's `model.call.completed`, and the
+streak is counted from the journal.
+
+| The journal ends after                                                         | Next run with `recoverMalformedToolCalls`                                                                                          | Next run without it                                                         |
+| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `model.call.started` or `model.call.completed`                                 | The response was lost before its message was journaled: marked `model.call.interrupted` and requested again                        | The same                                                                    |
+| the assistant message                                                          | The malformed call gets its error result; it is not shown to the gate and not run. The other calls are authorized and executed     | Every never-started call is executed, or shown to the gate, as before 0.3.2 |
+| a sibling's `action.started`, no `action.completed`                            | `reconcileAction` or a checkpoint, as always; never re-executed. The malformed call gets its result on the invocation that settles | The same for the sibling; the malformed call is executed                    |
+| a sibling's result, the malformed call's result missing                        | The result is appended from the journaled block and stop reason                                                                    | The malformed call is executed, or shown to the gate                        |
+| every result of the turn                                                       | The bound is applied from the journal: under it, the model is called; at it, `limited` with `turns: 0` and no model call           | The model is called                                                         |
+| a `checkpointed` outcome for a held or pending sibling                         | Once the turn settles, the same                                                                                                    | Once the turn settles, the model is called                                  |
+| any other outcome that is not this bound's (`maxTurns`, `failed`, `cancelled`) | The same as "every result of the turn": the streak carries over                                                                    | The model is called                                                         |
+| this bound's `limited` outcome                                                 | The model is called, with the full allowance                                                                                       | The model is called                                                         |
+
+Recovery applies the bound only while the cut-off turn is the last thing
+that happened: no `model.call.started` follows it, and nothing
+context-visible follows it except its own tool results. If the host
+appended a message to the session, that message is answered, and the next
+cut-off turn is judged against the streak then.
+
+The bound is applied together with crash repair, before the invocation's
+first turn boundary. Like the rest of repair it does not wait for the
+abort signal or `maxTurns` to be consulted: an invocation that starts with
+an aborted signal still returns the `limited` outcome for a turn that
+reached the bound, where it would otherwise return `cancelled`.
+
+The right-hand column is why the option should stay set for the life of a
+session that uses it. The option is what makes the loop treat a journaled
+`inputParseError` as "do not run": without it a never-started call is
+executed whatever its input, exactly as in 0.3.1, and
+`inspectActionState()` lists it in `unstartedCalls` with
+`call.inputParseError` set.
+
+`test/loop-cutoff.test.ts` kills the loop before every append of a turn with
+one valid and one malformed call, with and without a gate, and before every
+append of a run that reaches the bound. Each resumed run must end as the
+uncrashed one did, with the valid call executed at most once, the malformed
+call never executed, exactly one error result, a paired transcript, and no
+model call beyond the ones a lost response required.
+
+### What stays with the host
+
+- Whether to retry at all, and how often (`maxConsecutive`).
+- What to do after `limited`: raise `maxOutputTokens` in a new config,
+  reword the task, or stop.
+- Telling the encoder to send the call (`malformedToolCalls: "encode"`).
+- Detecting a cut-off the provider did not report as unparsable text. The
+  loop acts on `inputParseError` and nothing else. `fromOpenAIResponse()`
+  and `fromOpenAIChatCompletion()` set it; `fromAnthropicMessage()` does
+  not, because that API returns tool input as an object. An adapter that
+  can tell a call was truncated sets the field itself.
+
+## 7. Continuation after the output limit
+
+```ts
+continueAfterOutputLimit?: boolean | { maxConsecutive?: number; message?: string };
+```
+
+A turn with no tool call whose model call stopped with reason `length` is an
+answer that was cut off. By default the loop journals the message and ends
+the run `checkpointed` with the reason `model output limit reached`. That
+default is unchanged.
+
+With `continueAfterOutputLimit` the loop appends a user message that asks
+for the rest and takes another turn:
+
+```ts
+{
+  role: "user",
+  content: [{ type: "text", text: "<message>" }],
+  metadata: {
+    status: "output_limit_continuation",
+    continuesMessageId: "<id of the cut-off assistant message>",
+  },
+}
+```
+
+It is an ordinary context-visible `message.appended` event in the cut-off
+turn. `message` is the host's wording; the default is
+`Your previous message reached the output limit and was cut off. Continue exactly where it stopped.`
+The model's continuation is a new assistant message. The loop does not
+join the pieces: the journal keeps what the model sent, and stitching them
+for display is the host's.
+
+The bound is the one described under
+[cut-off tool calls](#the-bound-on-cut-off-turns), over the same streak:
+`maxConsecutive` cut-off turns in a row are continued, and one more ends the
+run with `{ status: "limited", turns, limit, kind: "output_limit" }`. The
+default is 3. `0` never continues; it only changes the outcome of a cut-off
+answer from `checkpointed` to `limited`. Only the turns this option
+continued count: with the option unset a cut-off answer ends the run
+`checkpointed` and adds nothing to the streak, whatever the host does next.
+
+Only a `length` stop with no tool call is continued. `pause`, `unknown`
+(which is what a stream that ended without a finish reason gives) and
+`tool_use` without a call still end the run `checkpointed`, and a turn with
+tool calls runs them whatever its stop reason, as before. A cut-off message
+with no content at all (the limit was spent before any text) is continued
+like any other; the continuation asks for output the model has not started,
+and an encoder may refuse the empty assistant message, which fails the run
+with that error.
+
+### Crash cases for a continued answer
+
+The decision is read from the journal at the start of every invocation:
+when the option is set and the context still ends with a cut-off answer,
+the loop does then what it would have done at the end of that turn.
+
+| The journal ends after                                              | Next run with `continueAfterOutputLimit`                                                                                      | Next run without it                                             |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| the cut-off assistant message                                       | Under the bound, appends the continuation and calls the model; at it, `limited` with `turns: 0`                               | Replays `checkpointed`, `model output limit reached`, as before |
+| the continuation message                                            | Calls the model. The continuation is not appended twice                                                                       | Calls the model                                                 |
+| a `checkpointed` outcome from an invocation that had no such option | The same as the first row: the cut-off answer is the first turn the option answers                                            | Calls the model on a context that ends with the cut-off message |
+| a failed or interrupted model call made on the cut-off context      | The same as the first row: an attempt that produced no message answered nothing                                               | Calls the model on a context that ends with the cut-off message |
+| this bound's `limited` outcome                                      | With the full allowance: appends the continuation and calls the model. With a bound of 0, appends nothing and calls the model | Calls the model on a context that ends with the cut-off message |
+
+As for a cut-off tool call, the decision is made with crash repair, before
+the first turn boundary: an invocation that starts with an aborted signal
+or `maxTurns: 0` still appends the continuation, or returns the `limited`
+outcome, before it returns `cancelled` or its turn limit.
+
+`test/loop-cutoff.test.ts` kills the loop before every append of a
+continued answer and of a run that reaches the bound, and checks that each
+resumed run ends as the uncrashed one did with exactly the continuations it
+had.
+
 ## Exports added
 
 - `protocol`: `ActionAuthorization`, `LoopLimitKind`; `LoopOutcome`'s
@@ -846,6 +1142,10 @@ lives (the call's input, the receipt, an artifact) is the host's design.
 - 0.3.1, run completion by a tool: `AgentLoopOptions.completeOnReceipt`,
   `ActionReceipt.completesRun`, and `completedByCallIds` on `LoopOutcome`'s
   `completed` variant.
+- 0.3.2, cut-off output: `AgentLoopOptions.recoverMalformedToolCalls` and
+  `continueAfterOutputLimit`, with `MalformedToolCallRecovery` and
+  `OutputLimitContinuation`; `LoopLimitKind` gains `malformed_tool_calls`
+  and `output_limit`; `ProviderEncodeOptions.malformedToolCalls`.
 - 0.3.2, model-call bound: `LoopBudget.maxModelCalls`,
   `BudgetUsage.modelCallsStarted`, and the `model_calls` `LoopLimitKind`.
 - `fingerprint` (also the `/fingerprint` subpath): `fingerprintContext`,

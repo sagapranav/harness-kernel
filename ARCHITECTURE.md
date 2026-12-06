@@ -165,6 +165,21 @@ rule to the journal during step 1, so a crash between the receipt and
 `run.completed` does not cost a model call either. A turn with a failed,
 denied, pending, unknown, or held call is never completed this way.
 
+Two opt-in options change what step 5 accepts and what step 9 does with a
+response the model did not finish. By default a tool call whose arguments
+did not parse makes the whole response a protocol error, and an answer that
+stopped at the output limit ends the run `checkpointed`. With
+`recoverMalformedToolCalls` the response is journaled as it arrived; in
+step 6 the unparsable call is neither authorized nor executed, and in step 8
+it gets an error result, so the transcript stays paired and the model can
+send the call again. With `continueAfterOutputLimit` the loop appends a
+user message asking for the rest and repeats. Both are bounded by a streak
+of cut-off turns that is counted from the journal, and step 1 applies the
+same rules to a turn a crash interrupted: a journaled unparsable call is
+given its result rather than executed. The kernel supplies the mechanism
+and a fixed, factual error text; whether to retry and how often is the
+host's setting.
+
 Every append the loop makes is an expected-head compare-and-append serialized
 behind the head it last observed. A concurrent foreign writer therefore
 surfaces as a `JournalConflictError` instead of an interleaved transcript,

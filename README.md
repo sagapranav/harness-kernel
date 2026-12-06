@@ -28,6 +28,9 @@ agents, scheduled agents, and deterministic multi-agent workflows:
 - opt-in loop guards: an authorization gate, a budget stop, a config-change
   marker, and a context fingerprint, each a host hook or flag plus journaled
   facts;
+- opt-in recovery when a model's output is cut off: a tool call whose
+  arguments did not parse is answered with an error instead of failing the
+  run, and an answer that hit the output limit is continued, both bounded;
 - prompt-cache support: cache usage that reads the same for every provider,
   cache breakpoints in the encoders on request, and cache health in the
   telemetry projection;
@@ -310,6 +313,18 @@ prompt prefix changed. A fifth option, `completeOnReceipt`, lets a tool end
 the run: when every call of a turn succeeded and a receipt is marked
 `completesRun: true`, the loop appends the tool results and returns
 `completed` without paying for one more model call.
+
+Two more options deal with output the model did not finish. By default a
+response cut off inside a tool call ends the run `failed` and its message
+is not journaled, and an answer cut off at the output limit ends the run
+`checkpointed`. With `recoverMalformedToolCalls` the cut-off message is
+journaled as it arrived, the unparsable call is never run and gets an error
+result telling the model to send it again in smaller steps, and the run
+continues. With `continueAfterOutputLimit` the loop appends a user message
+asking for the rest and takes another turn. Each answers at most
+`maxConsecutive` cut-off turns in a row (default 3); one more ends the run
+with a `limited` outcome. The count is read from the journal, so a crash, a
+checkpoint, or a turn limit does not reset it.
 
 `maxTurns` bounds one invocation of the loop and starts again on every
 call. `budget.maxModelCalls` bounds the model calls of a session or a run,

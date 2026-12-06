@@ -148,6 +148,17 @@ Each rule is short. The reason is in the linked document.
   config, not a separate event a crash could leave behind.
 - Never measure a budget from process memory. Usage is derived from the
   journal so it survives crashes and continuations.
+- Never execute, or show to the gate, a tool call the loop accepted under
+  `recoverMalformedToolCalls` with `inputParseError` set. It gets exactly
+  one error result, live or in recovery, and the option is what makes that
+  so: without it the loop treats a journaled call as it did before the
+  option existed.
+- Never count a cut-off streak from process memory, and never let a
+  cut-off option continue without a bound. The streak is the cut-off turns
+  in a row at the end of the journal, shared by `recoverMalformedToolCalls`
+  and `continueAfterOutputLimit`. Only a model turn that was not cut off
+  ends it, and only the bound's own `limited` outcome restarts it: a
+  checkpoint, a turn limit, a failure, or a crash does not.
 - Never fold `maxTurns` and `budget.maxModelCalls` into one. `maxTurns`
   counts the turns of one invocation; `maxModelCalls` counts
   `model.call.started` events from the journal, including a call lost to a

@@ -297,6 +297,33 @@ tool results with unresolved image/file artifacts. Structural errors (invalid
 canonical envelopes, malformed tool arguments, blocks on impossible roles)
 still throw under either setting.
 
+### Tool calls whose arguments did not parse
+
+A normalizer that cannot parse a tool call's arguments keeps the call: its
+`input` is `{ raw: "<the unparsed text>" }` and `inputParseError` holds the
+parser's message. That is what a response cut off inside a tool call looks
+like. All three encoders reject such a block with `ProviderEncodingError`
+(`cannot encode malformed tool arguments`) by default.
+
+`malformedToolCalls: "encode"` sends it instead, with the `input` the block
+carries and nothing else changed:
+
+| Encoder               | What is sent for the call                                                        |
+| --------------------- | -------------------------------------------------------------------------------- |
+| `toOpenAIInput()`     | `function_call` with `arguments: JSON.stringify(input)`, e.g. `{"raw":"{\"pa…"}` |
+| `toOpenAIChatInput()` | `tool_calls[]` entry with the same `arguments` string                            |
+| `toAnthropicInput()`  | `tool_use` with `input` as journaled, e.g. `{ raw: "{\"pa…" }`                   |
+
+The arguments are valid JSON and the Anthropic input is an object, so the
+request is well-formed, and the model sees the text it sent. `inputParseError`
+is not sent. The option exists for the loop's `recoverMalformedToolCalls`,
+which journals the call and answers it with an error tool result
+([GUARDS.md](GUARDS.md#6-cut-off-tool-calls)); the encoder does not check
+that the result is there, the provider does. An adapter that stores
+something other than an object as the `input` of an unparsed call has it
+passed to Anthropic as it is. Any other value of the option throws
+`TypeError`.
+
 ## Adding another provider
 
 1. Normalize provider output into canonical blocks.

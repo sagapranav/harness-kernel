@@ -54,7 +54,10 @@ The loop writes the three guard events (`authorization.decided`,
 `authorization.requested`, `budget.exceeded`) only when the matching
 `runAgentLoop()` option is set; see [Loop guards](#loop-guards). Two more
 guards add fields to `model.call.started` instead of events, and
-`completeOnReceipt` adds a field to the `run.completed` outcome. The loop
+`completeOnReceipt` adds a field to the `run.completed` outcome.
+`recoverMalformedToolCalls` and `continueAfterOutputLimit` add no event type
+either: they append ordinary `message.appended` events and end a run with a
+`limited` outcome ([Cut-off output](#cut-off-output)). The loop
 never writes the four run-record events; a host appends them with the
 builders in [Run record](#run-record). None of the seven is context-visible,
 so `projectContext()` and readers that predate them are unaffected.
@@ -143,6 +146,15 @@ At loop startup, the kernel inspects raw events before calling the model
   `completesRun`, and whose `run.completed` append was lost, is completed
   from the journaled receipts without re-invoking the model
   ([GUARDS.md](GUARDS.md#crash-cases-for-run-completion)).
+- With `recoverMalformedToolCalls`, a journaled tool call whose arguments
+  did not parse is never executed: it is given its error result, and a turn
+  that reached the option's bound is closed from the journal without
+  re-invoking the model
+  ([GUARDS.md](GUARDS.md#crash-cases-for-a-cut-off-tool-call)).
+- With `continueAfterOutputLimit`, a context that still ends with an answer
+  cut off at the output limit gets its continuation message before the next
+  model call, or the `limited` outcome if the bound was reached
+  ([GUARDS.md](GUARDS.md#crash-cases-for-a-continued-answer)).
 
 When a reconciled receipt supersedes an earlier `pending` result, the raw
 journal keeps both receipts, but `projectContext()` keeps only the latest
@@ -286,6 +298,11 @@ does not inspect either: telemetry from another adapter that carries some
 other value under `upstreamProvider` is journaled as it is, so a reader
 treats anything but a string as "not reported".
 
+`model.call.completed`, with `recoverMalformedToolCalls`: a response that
+carries a tool call whose arguments did not parse is journaled as an
+ordinary completion, with the response's telemetry and no `error`, instead
+of as a rejected response followed by `model.protocol.error`.
+
 `action.completed`, from 0.3.1: `receipt` may carry `completesRun: true`, an
 executor's statement that this result ends the run. It is journaled with the
 receipt whatever the loop's options are, and acted on only under
@@ -302,6 +319,29 @@ receipt whatever the loop's options are, and acted on only under
 - A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`,
   `"model_calls"`, or `"turns"`) when a `budget` is configured. A `limited`
   outcome with no `kind` is a turn limit.
+- A `limited` outcome with `kind: "malformed_tool_calls"` or
+  `kind: "output_limit"` was ended by the `maxConsecutive` bound of
+  `recoverMalformedToolCalls` or `continueAfterOutputLimit`; `limit` is that
+  bound. No other event records the stop.
+
+### Cut-off output
+
+`recoverMalformedToolCalls` and `continueAfterOutputLimit` add no event
+type. What they journal is in `message.appended`, told apart by
+`data.message`:
+
+| Message                                           | `metadata.status`           | Also carries               | Written when                                                              |
+| ------------------------------------------------- | --------------------------- | -------------------------- | ------------------------------------------------------------------------- |
+| `assistant`, a `tool_call` with `inputParseError` | none                        | none                       | The response is accepted under `recoverMalformedToolCalls`, as it arrived |
+| `tool`, one `tool_result` with `isError: true`    | `malformed_call`            | `parseError`, `stopReason` | Once for each such call; the call has no `action.started`                 |
+| `user`, one text block                            | `output_limit_continuation` | `continuesMessageId`       | After an answer cut off at the output limit, under the second option      |
+
+`stopReason` is the `telemetry.stopReason` of the response that issued the
+call and is omitted when the journal does not record one. An assistant
+message with a malformed tool call exists in a journal only if the option
+was set when it was written, or a host appended it. All three messages are
+context-visible. [GUARDS.md](GUARDS.md#6-cut-off-tool-calls) has the rules
+and the crash cases.
 
 ## Run record
 

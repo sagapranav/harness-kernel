@@ -33,6 +33,32 @@ import type {
   ToolCallBlock,
 } from "./protocol.js";
 
+/**
+ * Opt-in recovery from a tool call whose arguments did not parse, usually
+ * because the model's output was cut off part-way through the call.
+ */
+export interface MalformedToolCallRecovery {
+  /**
+   * How many cut-off turns in a row the loop answers and follows with
+   * another model call. One more ends the run `limited` with
+   * `kind: "malformed_tool_calls"`. Default 3; 0 journals the turn and its
+   * error results and ends the run without asking the model again.
+   */
+  maxConsecutive?: number;
+}
+
+/** Opt-in continuation of plain text that stopped at the output limit. */
+export interface OutputLimitContinuation {
+  /**
+   * How many cut-off turns in a row the loop follows with a continuation
+   * message and another model call. One more ends the run `limited` with
+   * `kind: "output_limit"`. Default 3.
+   */
+  maxConsecutive?: number;
+  /** Text of the user message that asks the model to go on. */
+  message?: string;
+}
+
 export interface ModelRequest {
   sessionId: string;
   turnId: string;
@@ -199,6 +225,27 @@ export interface AgentLoopOptions {
    * cost a model call either. Unset, `completesRun` is ignored.
    */
   completeOnReceipt?: boolean;
+  /**
+   * Keep going when a tool call's arguments did not parse (`inputParseError`
+   * on the block), which is what a response cut off inside a tool call looks
+   * like. Unset, such a response is a protocol error: the run ends `failed`
+   * and the assistant message is not journaled. Set, the message is
+   * journaled as it arrived, the malformed call is never shown to the gate
+   * and never executed, and it gets an error tool result that names the
+   * parse error and the stop reason, so the model can send the call again.
+   * The other calls of the turn run as usual. `maxConsecutive` bounds how
+   * many cut-off turns in a row are answered this way; `true` uses the
+   * default of 3.
+   */
+  recoverMalformedToolCalls?: boolean | MalformedToolCallRecovery;
+  /**
+   * Keep going when a turn with no tool call stops with reason `length`.
+   * Unset, that ends the run `checkpointed` with the reason "model output
+   * limit reached". Set, the loop appends a user message asking the model
+   * to continue and takes another turn, at most `maxConsecutive` cut-off
+   * turns in a row; `true` uses the default of 3 and the default text.
+   */
+  continueAfterOutputLimit?: boolean | OutputLimitContinuation;
 }
 
 /** Reads through a function call so control flow narrowing cannot cache it. */
@@ -392,6 +439,8 @@ interface GatePendingCall {
   turnId: string | null;
   /** Which issuance of this call id this is; 1 unless the id was reused. */
   ordinal: number;
+  /** Stop reason of the model call that issued it, when the journal says. */
+  stopReason: string | null;
   denied: { decisionEventId: string; reason: string } | null;
   /** Non-null while the call is deferred; see `awaitingAuthorization`. */
   hold: CallHold | null;
@@ -456,6 +505,7 @@ interface CallIssuance {
   turnId: string | null;
   /** 1 for the first issuance of this id in the journal, 2 for the next. */
   ordinal: number;
+  stopReason: string | null;
   started: boolean;
   hasResult: boolean;
   hasPlaceholder: boolean;
@@ -516,6 +566,7 @@ function scanActionState(events: JournalEvent[]): {
         call: null,
         turnId: null,
         ordinal: 1,
+        stopReason: null,
         started: false,
         hasResult: false,
         hasPlaceholder: false,
@@ -527,6 +578,12 @@ function scanActionState(events: JournalEvent[]): {
     }
     return issuance;
   };
+  // The latest accepted model response, until the message it produced is
+  // seen: the loop appends the two back to back under one turn id.
+  let completedCall: {
+    turnId: string | null;
+    stopReason: string | null;
+  } | null = null;
   const starts = new Map<string, ActionInvocation>();
   const invocationIssuance = new Map<string, CallIssuance>();
   const receipts = new Map<string, ActionReceipt>();
@@ -582,6 +639,11 @@ function scanActionState(events: JournalEvent[]): {
         const placeholder =
           message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
         const invocationId = message.metadata?.invocationId;
+        const issuedStopReason =
+          completedCall !== null && completedCall.turnId === event.turnId
+            ? completedCall.stopReason
+            : null;
+        if (message.role === "assistant") completedCall = null;
         for (const candidate of message.content) {
           const block = record(candidate);
           if (
@@ -601,6 +663,7 @@ function scanActionState(events: JournalEvent[]): {
             issuance.call = block as unknown as ToolCallBlock;
             issuance.turnId = event.turnId;
             issuance.ordinal = ordinal;
+            issuance.stopReason = issuedStopReason;
             issued.push(issuance);
           }
           if (
@@ -621,6 +684,15 @@ function scanActionState(events: JournalEvent[]): {
           resultInvocationStatuses.set(invocationId, message.metadata?.status);
         }
       }
+    } else if (event.type === EVENT_TYPES.modelCallCompleted) {
+      const stopReason = record(data.telemetry)?.stopReason;
+      completedCall =
+        typeof data.error === "string"
+          ? null
+          : {
+              turnId: event.turnId,
+              stopReason: typeof stopReason === "string" ? stopReason : null,
+            };
     } else if (event.type === EVENT_TYPES.actionStarted) {
       const invocation = data.invocation as ActionInvocation | undefined;
       if (invocation?.invocationId !== undefined) start(invocation);
@@ -639,6 +711,7 @@ function scanActionState(events: JournalEvent[]): {
       call: issuance.call!,
       turnId: issuance.turnId,
       ordinal: issuance.ordinal,
+      stopReason: issuance.stopReason,
       denied: issuance.denied,
       hold:
         issuance.ask === null && issuance.openRequestEventId === null
@@ -754,7 +827,10 @@ function usableTelemetry(response: unknown): ModelTelemetry | null {
   return telemetry as ModelTelemetry;
 }
 
-function modelProtocolError(response: NormalizedModelResponse): string | null {
+function modelProtocolError(
+  response: NormalizedModelResponse,
+  acceptMalformedToolCalls = false,
+): string | null {
   try {
     assertJsonSerializable(response);
   } catch (error) {
@@ -782,7 +858,7 @@ function modelProtocolError(response: NormalizedModelResponse): string | null {
   const ids = new Set<string>();
   for (const call of toolCalls(response.message)) {
     if (ids.has(call.id)) return `duplicate tool call id: ${call.id}`;
-    if (call.inputParseError !== undefined) {
+    if (call.inputParseError !== undefined && !acceptMalformedToolCalls) {
       return `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`;
     }
     ids.add(call.id);
@@ -1232,6 +1308,351 @@ function actionCheckpoint(
   };
 }
 
+/** `maxConsecutive` when the host does not give one. */
+const DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS = 3;
+
+const DEFAULT_CONTINUATION_TEXT =
+  "Your previous message reached the output limit and was cut off. Continue exactly where it stopped.";
+
+/** `metadata.status` of the user message that continues a cut-off answer. */
+const OUTPUT_LIMIT_CONTINUATION_STATUS = "output_limit_continuation";
+
+/** The validated form of either cut-off option; null when it is not set. */
+interface CutOffRecovery {
+  maxConsecutive: number;
+  /** Text of the continuation message; unused for malformed calls. */
+  message: string;
+}
+
+function cutOffRecovery(
+  name: "recoverMalformedToolCalls" | "continueAfterOutputLimit",
+  value: unknown,
+): CutOffRecovery | null {
+  if (value === undefined || value === false) return null;
+  const settings = value === true ? {} : record(value);
+  const prototype = settings === null ? null : Object.getPrototypeOf(settings);
+  if (
+    settings === null ||
+    (prototype !== Object.prototype && prototype !== null)
+  ) {
+    throw new TypeError(`${name} must be a boolean or a plain object`);
+  }
+  const known =
+    name === "continueAfterOutputLimit"
+      ? ["maxConsecutive", "message"]
+      : ["maxConsecutive"];
+  for (const key of Object.keys(settings)) {
+    if (!known.includes(key)) {
+      throw new TypeError(`${name}.${key} is not an option`);
+    }
+  }
+  if (
+    settings.maxConsecutive !== undefined &&
+    !tokenCount(settings.maxConsecutive)
+  ) {
+    throw new TypeError(
+      `${name}.maxConsecutive must be a non-negative safe integer`,
+    );
+  }
+  if (
+    settings.message !== undefined &&
+    (typeof settings.message !== "string" || settings.message.length === 0)
+  ) {
+    throw new TypeError(`${name}.message must be a non-empty string`);
+  }
+  return {
+    maxConsecutive:
+      (settings.maxConsecutive as number | undefined) ??
+      DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS,
+    message:
+      (settings.message as string | undefined) ?? DEFAULT_CONTINUATION_TEXT,
+  };
+}
+
+function isMalformedCall(call: ToolCallBlock): boolean {
+  return typeof call.inputParseError === "string";
+}
+
+/**
+ * The model-visible result of a call whose arguments did not parse: an error
+ * that says the call was not run and why, so the model can send it again.
+ * `stopReason` is the issuing response's, or null when the journal does not
+ * say; it is never guessed.
+ */
+function malformedCallMessage(
+  call: ToolCallBlock,
+  stopReason: string | null,
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  return gateMessage(
+    call,
+    `Tool "${call.name}" was not run: its arguments were incomplete or not valid JSON (${call.inputParseError}).` +
+      (stopReason === null
+        ? ""
+        : ` The model output stopped with reason "${stopReason}".`) +
+      " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps.",
+    {
+      status: "malformed_call",
+      parseError: call.inputParseError,
+      ...(stopReason === null ? {} : { stopReason }),
+    },
+    runtime,
+  );
+}
+
+/** The user message that asks the model to go on after a cut-off answer. */
+function continuationMessage(
+  cutOff: CanonicalMessage,
+  text: string,
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  return {
+    id: runtime.createId("msg"),
+    role: "user",
+    createdAt: runtime.nowIso(),
+    content: [{ type: "text", text }],
+    metadata: {
+      status: OUTPUT_LIMIT_CONTINUATION_STATUS,
+      continuesMessageId: cutOff.id,
+    },
+  };
+}
+
+function cutOffLimit(
+  kind: "malformed_tool_calls" | "output_limit",
+  recovery: CutOffRecovery,
+  turns: number,
+): LoopOutcome {
+  return { status: "limited", turns, limit: recovery.maxConsecutive, kind };
+}
+
+/**
+ * Index of the first event of the current run: the part of the journal
+ * after the most recent run.completed whose outcome is not `checkpointed`.
+ */
+function currentRunStart(events: JournalEvent[]): number {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (
+      event.type === EVENT_TYPES.runCompleted &&
+      record(eventRecord(event).outcome)?.status !== "checkpointed"
+    ) {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Index of the first event the cut-off streak counts: the one after the most
+ * recent run.completed that the bound itself wrote. Invoking the loop again
+ * after that stop is the host's decision to allow another round. No other
+ * outcome restarts the count, so a turn limit, a failure, or a cancellation
+ * between cut-off turns does not hand the model a fresh allowance.
+ */
+function cutOffSpanStart(events: JournalEvent[]): number {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.type !== EVENT_TYPES.runCompleted) continue;
+    const outcome = record(eventRecord(event).outcome);
+    if (
+      outcome?.status === "limited" &&
+      (outcome.kind === "malformed_tool_calls" ||
+        outcome.kind === "output_limit")
+    ) {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
+interface CutOffScan {
+  /** Cut-off turns in a row at the end of the journal, within the span. */
+  streak: number;
+  /** The journal's last assistant message, when that turn was cut off. */
+  last: {
+    kind: "malformed_tool_calls" | "output_limit";
+    message: CanonicalMessage;
+    turnId: string | null;
+    /** False for a turn the bound has already stopped a run on. */
+    inSpan: boolean;
+    /**
+     * True while nothing has answered the turn. For a turn with a malformed
+     * call that means it is the last thing that happened: no model call has
+     * started since and nothing context-visible follows except its own tool
+     * results. For a cut-off answer it means the context still ends with
+     * it, whether or not a model call was attempted since.
+     */
+    unanswered: boolean;
+  } | null;
+}
+
+/**
+ * Finds the cut-off turns at the end of a journal: the turns in a row that
+ * the loop answered instead of accepting. A turn with a tool call whose
+ * arguments did not parse is one; only `recoverMalformedToolCalls` journals
+ * such a message, and it always answers it. An answer that stopped with
+ * reason `length` and no tool call is one when the loop's continuation
+ * message follows it, or while it is still the end of the context and may
+ * yet be continued. A cut-off answer that something else followed (the
+ * default checkpoint and a host's reply, say) was not continued by the loop
+ * and ends the streak like any other turn. All of this is read from the
+ * journal, so the streak never depends on process memory.
+ */
+function scanCutOffTurns(events: JournalEvent[]): CutOffScan {
+  const spanStart = cutOffSpanStart(events);
+  let streak = 0;
+  let last: CutOffScan["last"] = null;
+  let lastCallIds = new Set<string>();
+  // The last turn is a cut-off answer with nothing context-visible after it.
+  let awaitingContinuation = false;
+  let completedCall: {
+    turnId: string | null;
+    stopReason: string | null;
+  } | null = null;
+  for (const [index, event] of events.entries()) {
+    const data = eventRecord(event);
+    if (event.type === EVENT_TYPES.modelCallStarted) {
+      completedCall = null;
+      if (last?.kind === "malformed_tool_calls") last.unanswered = false;
+      continue;
+    }
+    if (event.type === EVENT_TYPES.modelCallCompleted) {
+      const stopReason = record(data.telemetry)?.stopReason;
+      completedCall =
+        typeof data.error === "string"
+          ? null
+          : {
+              turnId: event.turnId,
+              stopReason: typeof stopReason === "string" ? stopReason : null,
+            };
+      continue;
+    }
+    if (!event.affectsContext) continue;
+    const message = record(data.message) as CanonicalMessage | null;
+    if (awaitingContinuation) {
+      awaitingContinuation = false;
+      const metadata = record(message?.metadata);
+      const continued =
+        event.type === EVENT_TYPES.messageAppended &&
+        message?.role === "user" &&
+        metadata?.status === OUTPUT_LIMIT_CONTINUATION_STATUS;
+      // Anything else after a cut-off answer means the loop did not
+      // continue it, so it does not count as a turn the loop answered.
+      if (!continued) streak = 0;
+    }
+    if (
+      event.type !== EVENT_TYPES.messageAppended ||
+      message?.role !== "assistant"
+    ) {
+      const ownResults =
+        message?.role === "tool" &&
+        Array.isArray(message.content) &&
+        message.content.length > 0 &&
+        message.content.every(
+          (block) =>
+            record(block)?.type === "tool_result" &&
+            lastCallIds.has((block as { toolCallId: string }).toolCallId),
+        );
+      if (last !== null && !ownResults) last.unanswered = false;
+      continue;
+    }
+    const calls = toolCalls(message);
+    const stopReason =
+      completedCall !== null && completedCall.turnId === event.turnId
+        ? completedCall.stopReason
+        : null;
+    completedCall = null;
+    const kind = calls.some(isMalformedCall)
+      ? ("malformed_tool_calls" as const)
+      : calls.length === 0 && stopReason === "length"
+        ? ("output_limit" as const)
+        : null;
+    if (kind === null) {
+      streak = 0;
+      last = null;
+      continue;
+    }
+    if (index >= spanStart) streak += 1;
+    else streak = 0;
+    awaitingContinuation = kind === "output_limit";
+    lastCallIds = new Set(calls.map((call) => call.id));
+    last = {
+      kind,
+      message,
+      turnId: event.turnId,
+      inSpan: index >= spanStart,
+      unanswered: true,
+    };
+  }
+  return { streak, last };
+}
+
+/**
+ * Applies the cut-off options to a turn an earlier invocation left as the
+ * last thing that happened: after a crash, a checkpoint, or a run that ended
+ * before either option was set. The decision is the one the live loop makes
+ * at the end of such a turn, read from the journal. Like the rest of crash
+ * repair it runs before the first turn boundary.
+ */
+async function settleCutOffTurn(
+  options: AgentLoopOptions,
+  runtime: RuntimeServices,
+  appender: SessionAppender,
+  malformed: CutOffRecovery | null,
+  continuation: CutOffRecovery | null,
+): Promise<{ outcome: LoopOutcome | null; streak: number }> {
+  const { streak, last } = scanCutOffTurns(
+    await options.journal.read(options.sessionId),
+  );
+  const proceed = { outcome: null, streak };
+  if (last === null || !last.unanswered) return proceed;
+  // Cut-off turns in a row before this one, each already answered.
+  const prior = last.inSpan ? streak - 1 : 0;
+  if (last.kind === "malformed_tool_calls") {
+    // Its error results are journaled; only the bound is left to apply, and
+    // not to a turn the bound has already stopped a run on.
+    if (
+      malformed === null ||
+      !last.inSpan ||
+      prior < malformed.maxConsecutive
+    ) {
+      return proceed;
+    }
+    return {
+      outcome: await appendOutcome(
+        appender,
+        cutOffLimit("malformed_tool_calls", malformed, 0),
+      ),
+      streak,
+    };
+  }
+  // A cut-off answer this invocation does not continue is followed by a
+  // model call or by whatever the host appends next. Either way the journal
+  // will show it was not continued, and it will not count.
+  const uncontinued = { outcome: null, streak: 0 };
+  if (continuation === null) return uncontinued;
+  if (prior >= continuation.maxConsecutive) {
+    // The bound has stopped a run on this turn once; it does not do so
+    // again. With a bound of 0 the model is called with no continuation.
+    if (!last.inSpan) return uncontinued;
+    return {
+      outcome: await appendOutcome(
+        appender,
+        cutOffLimit("output_limit", continuation, 0),
+      ),
+      streak,
+    };
+  }
+  await appender.append(
+    messageEvent(
+      continuationMessage(last.message, continuation.message, runtime),
+      last.turnId,
+    ),
+  );
+  return proceed;
+}
+
 /**
  * The calls whose receipts end the run, in source order, or null when the
  * turn does not end it. A receipt can end a run only when every call of its
@@ -1265,17 +1686,7 @@ function completingCallIds(
  * closed does not end a later one.
  */
 function journaledReceiptCompletion(events: JournalEvent[]): string[] | null {
-  let runStart = 0;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (
-      event.type === EVENT_TYPES.runCompleted &&
-      record(eventRecord(event).outcome)?.status !== "checkpointed"
-    ) {
-      runStart = index + 1;
-      break;
-    }
-  }
+  const runStart = currentRunStart(events);
   const messageOf = (event: JournalEvent): CanonicalMessage | null => {
     const message = record(eventRecord(event).message);
     return event.type === EVENT_TYPES.messageAppended && message !== null
@@ -1933,7 +2344,13 @@ async function recoverCrashBoundary(
   runtime: RuntimeServices,
   appender: SessionAppender,
   events: JournalEvent[],
+  malformed: CutOffRecovery | null,
+  continuation: CutOffRecovery | null,
 ): Promise<LoopOutcome | null> {
+  // Under recoverMalformedToolCalls a call whose arguments did not parse is
+  // never shown to the gate and never executed; it only needs its result.
+  const repairsAsMalformed = (call: ToolCallBlock): boolean =>
+    malformed !== null && isMalformedCall(call);
   const actionState = scanActionState(events);
   for (const missing of actionState.missingResults) {
     await appender.append(
@@ -1995,6 +2412,7 @@ async function recoverCrashBoundary(
   if (options.authorizeAction !== undefined) {
     for (const unstarted of actionState.neverStarted) {
       if (unstarted.denied !== null) continue;
+      if (repairsAsMalformed(unstarted.call)) continue;
       try {
         gates.set(
           unstarted,
@@ -2028,6 +2446,15 @@ async function recoverCrashBoundary(
     if (denial !== null) {
       await appender.append(
         messageEvent(denialMessage(call, denial, runtime), turnId),
+      );
+      continue;
+    }
+    if (repairsAsMalformed(call)) {
+      await appender.append(
+        messageEvent(
+          malformedCallMessage(call, unstarted.stopReason, runtime),
+          turnId,
+        ),
       );
       continue;
     }
@@ -2151,6 +2578,14 @@ async function recoverCrashBoundary(
       toolCalls(modelState.assistantAfterLastCompleted).length === 0 &&
       modelState.lastCompleted.stopReason !== null
     ) {
+      // Under continueAfterOutputLimit an answer cut off at the output limit
+      // is not final: the caller continues it or applies the bound.
+      if (
+        continuation !== null &&
+        modelState.lastCompleted.stopReason === "length"
+      ) {
+        return null;
+      }
       // The turn finished; only the outcome append was lost. Replay it from
       // the recorded stop reason instead of re-invoking the model.
       return appendOutcome(
@@ -2180,7 +2615,10 @@ async function recoverCrashBoundary(
  *   before a model call, and `markConfigChanges` / `fingerprintContext`
  *   record config and prompt-prefix drift. `completeOnReceipt` lets a
  *   succeeded receipt marked `completesRun` end the run without another
- *   model call. See docs/GUARDS.md.
+ *   model call. `recoverMalformedToolCalls` answers a tool call whose
+ *   arguments did not parse with an error result instead of failing the
+ *   run, and `continueAfterOutputLimit` asks for the rest of an answer cut
+ *   off at the output limit; both are bounded. See docs/GUARDS.md.
  */
 export async function runAgentLoop(
   options: AgentLoopOptions,
@@ -2212,6 +2650,14 @@ export async function runAgentLoop(
   ) {
     throw new TypeError("authorizeAction must be a function");
   }
+  const malformedRecovery = cutOffRecovery(
+    "recoverMalformedToolCalls",
+    options.recoverMalformedToolCalls,
+  );
+  const outputContinuation = cutOffRecovery(
+    "continueAfterOutputLimit",
+    options.continueAfterOutputLimit,
+  );
   const budget: BudgetTracker | null =
     options.budget === undefined
       ? null
@@ -2254,6 +2700,8 @@ export async function runAgentLoop(
     runtime,
     appender,
     priorEvents,
+    malformedRecovery,
+    outputContinuation,
   );
   if (recovered !== null) {
     // A recovered final outcome closes the old run, but pending observations
@@ -2270,6 +2718,24 @@ export async function runAgentLoop(
     ) {
       return recovered;
     }
+  }
+  // Cut-off turns in a row at the end of the journal. Seeded from the
+  // journal and advanced with each turn of this invocation, so a checkpoint,
+  // a turn limit, or a crash does not hand the model a fresh allowance.
+  let cutOffStreak = 0;
+  if (
+    recovered === null &&
+    (malformedRecovery !== null || outputContinuation !== null)
+  ) {
+    const settled = await settleCutOffTurn(
+      options,
+      runtime,
+      appender,
+      malformedRecovery,
+      outputContinuation,
+    );
+    if (settled.outcome !== null) return settled.outcome;
+    cutOffStreak = settled.streak;
   }
 
   while (turns < limit) {
@@ -2412,7 +2878,10 @@ export async function runAgentLoop(
       }
     }
 
-    const protocolError = modelProtocolError(response);
+    const protocolError = modelProtocolError(
+      response,
+      malformedRecovery !== null,
+    );
     if (protocolError !== null) {
       await appender.append({
         category: "trace",
@@ -2471,8 +2940,35 @@ export async function runAgentLoop(
     if (calls.length === 0) {
       // A final answer may have raced incoming mail. Save both observations,
       // then let the next turn consider the mail within this run's turn budget.
-      if (response.telemetry.stopReason === "end" && (await receive()) > 0)
+      if (response.telemetry.stopReason === "end" && (await receive()) > 0) {
+        cutOffStreak = 0;
         continue;
+      }
+      if (
+        outputContinuation !== null &&
+        response.telemetry.stopReason === "length"
+      ) {
+        // The answer was cut off, not finished. Ask for the rest, unless
+        // that has already been done `maxConsecutive` times in a row.
+        if (cutOffStreak >= outputContinuation.maxConsecutive) {
+          return appendOutcome(
+            appender,
+            cutOffLimit("output_limit", outputContinuation, turns),
+          );
+        }
+        cutOffStreak += 1;
+        await appender.append(
+          messageEvent(
+            continuationMessage(
+              response.message,
+              outputContinuation.message,
+              runtime,
+            ),
+            turnId,
+          ),
+        );
+        continue;
+      }
       return appendOutcome(
         appender,
         outcomeForFinalStop(response.telemetry.stopReason, turns),
@@ -2484,22 +2980,46 @@ export async function runAgentLoop(
       receipt: ActionReceipt;
     }>;
     const heldCallIds: string[] = [];
+    // Only under recoverMalformedToolCalls can a call whose arguments did
+    // not parse get this far. It is not authorized and not executed; its
+    // result, in source order with the others, says why.
+    const malformedCalls = calls.filter(
+      (call) => malformedRecovery !== null && isMalformedCall(call),
+    );
+    const malformedResult = (call: ToolCallBlock): CanonicalMessage | null =>
+      malformedCalls.includes(call)
+        ? malformedCallMessage(call, response.telemetry.stopReason, runtime)
+        : null;
     if (options.authorizeAction === undefined) {
-      executions = await Promise.all(
+      const settled = await Promise.all(
         calls.map((call, index) =>
-          executeOne(options, appender, turnId, call, ordinals[index]!),
+          malformedCalls.includes(call)
+            ? null
+            : executeOne(options, appender, turnId, call, ordinals[index]!),
         ),
       );
-      for (const { invocation, receipt } of executions) {
+      executions = [];
+      for (const [index, call] of calls.entries()) {
+        const execution = settled[index] ?? null;
+        if (execution !== null) executions.push(execution);
         await appender.append(
-          messageEvent(resultMessage(invocation, receipt, runtime), turnId),
+          messageEvent(
+            execution === null
+              ? malformedResult(call)!
+              : resultMessage(execution.invocation, execution.receipt, runtime),
+            turnId,
+          ),
         );
       }
     } else {
       // Every call is decided, in source order, before any side effect of
       // this turn begins, so a failing gate leaves nothing half-started.
-      const gates: GateOutcome[] = [];
+      const gates: Array<GateOutcome | null> = [];
       for (const [index, call] of calls.entries()) {
+        if (malformedCalls.includes(call)) {
+          gates.push(null);
+          continue;
+        }
         try {
           gates.push(
             await authorizeCall(
@@ -2523,17 +3043,19 @@ export async function runAgentLoop(
       }
       const settled = await Promise.all(
         gates.map((gate) =>
-          gate.decision === "allow"
+          gate?.decision === "allow"
             ? executeInvocation(options, appender, turnId, gate.invocation)
             : null,
         ),
       );
       executions = [];
       for (const [index, call] of calls.entries()) {
-        const gate = gates[index]!;
+        const gate = gates[index] ?? null;
         const execution = settled[index] ?? null;
         let message: CanonicalMessage;
-        if (execution !== null) {
+        if (gate === null) {
+          message = malformedResult(call)!;
+        } else if (execution !== null) {
           executions.push(execution);
           message = resultMessage(
             execution.invocation,
@@ -2563,6 +3085,19 @@ export async function runAgentLoop(
         appender,
         actionCheckpoint(turns, pending, heldCallIds),
       );
+    }
+    if (malformedRecovery !== null && malformedCalls.length > 0) {
+      // Every call of the turn has its result, so the transcript is whole
+      // either way; the bound decides whether the model gets another go.
+      if (cutOffStreak >= malformedRecovery.maxConsecutive) {
+        return appendOutcome(
+          appender,
+          cutOffLimit("malformed_tool_calls", malformedRecovery, turns),
+        );
+      }
+      cutOffStreak += 1;
+    } else {
+      cutOffStreak = 0;
     }
     if (options.completeOnReceipt === true) {
       const completedByCallIds = completingCallIds(

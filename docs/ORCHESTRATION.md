@@ -357,6 +357,7 @@ retry:
 | unresolved action checkpoint    | pause for reconciliation                           |
 | `awaiting: "authorization"`     | pause until the approval is recorded, then resume  |
 | `limited` with a budget `kind`  | stop; raising the budget is a host decision        |
+| `limited` by a cut-off bound    | stop; the model could not finish its output        |
 | transient model/network failure | retryable `failed`                                 |
 | policy refusal or invalid task  | non-retryable `failed`                             |
 | cancelled                       | `cancelled`                                        |

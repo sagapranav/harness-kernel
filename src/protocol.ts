@@ -499,9 +499,18 @@ export interface ContextCompaction {
  * - `turns`: the loop's `maxTurns`, reported with a `kind` only when a
  *   `budget` is configured.
  * - `cost`, `tokens`, `actions`, `model_calls`: a `budget` bound.
+ * - `malformed_tool_calls`, `output_limit`: the `maxConsecutive` bound of
+ *   `recoverMalformedToolCalls` or `continueAfterOutputLimit`; `limit` is
+ *   that bound.
  */
 export type LoopLimitKind =
-  "turns" | "cost" | "tokens" | "actions" | "model_calls";
+  | "turns"
+  | "cost"
+  | "tokens"
+  | "actions"
+  | "model_calls"
+  | "malformed_tool_calls"
+  | "output_limit";
 
 export type LoopOutcome =
   | {

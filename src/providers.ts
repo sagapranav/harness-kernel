@@ -51,6 +51,17 @@ export interface ProviderEncodeOptions {
    * (`auto`). Has no effect on models that do not accept images.
    */
   imageDetail?: "auto" | "low" | "high";
+  /**
+   * What to do with a tool call whose `inputParseError` is set: one whose
+   * arguments did not parse, usually because the output was cut off inside
+   * the call. The default, `"throw"`, rejects the encode. `"encode"` sends
+   * the call with the `input` it was journaled with, which the kernel's
+   * normalizers set to `{ raw: "<the unparsed text>" }`, so the provider
+   * sees a well-formed call and the tool result that answers it. Use it
+   * with the loop's `recoverMalformedToolCalls`, which journals such calls
+   * and gives each an error result.
+   */
+  malformedToolCalls?: "throw" | "encode";
 }
 
 type UnencodableMode = NonNullable<ProviderEncodeOptions["unencodable"]>;
@@ -833,6 +844,17 @@ function encodeMode(options: ProviderEncodeOptions): UnencodableMode {
   return options.unencodable ?? "throw";
 }
 
+function encodesMalformedToolCalls(options: ProviderEncodeOptions): boolean {
+  if (
+    options.malformedToolCalls !== undefined &&
+    options.malformedToolCalls !== "throw" &&
+    options.malformedToolCalls !== "encode"
+  ) {
+    throw new TypeError('malformedToolCalls must be "throw" or "encode"');
+  }
+  return options.malformedToolCalls === "encode";
+}
+
 function blockArtifact(block: ContentBlock): ArtifactRef | undefined {
   switch (block.type) {
     case "image":
@@ -1025,7 +1047,9 @@ function anthropicResultContent(
 function assertCanonicalForEncoding(
   provider: string,
   messages: CanonicalMessage[],
+  options: ProviderEncodeOptions,
 ): void {
+  const encodeMalformed = encodesMalformedToolCalls(options);
   try {
     assertJsonSerializable(messages);
   } catch (error) {
@@ -1093,7 +1117,7 @@ function assertCanonicalForEncoding(
             fail("name must be a non-empty string");
           if (!Object.prototype.hasOwnProperty.call(block, "input"))
             fail("input is required");
-          if (block.inputParseError !== undefined)
+          if (block.inputParseError !== undefined && !encodeMalformed)
             fail("cannot encode malformed tool arguments");
           break;
         case "tool_result":
@@ -1204,7 +1228,7 @@ export function toOpenAIInput(
       "toOpenAIInput does not relay tool-result images; toolResultImages is an option of toOpenAIChatInput",
     );
   }
-  assertCanonicalForEncoding("openai", messages);
+  assertCanonicalForEncoding("openai", messages, options);
   const items: UnknownRecord[] = [];
 
   for (const source of messages) {
@@ -1505,7 +1529,7 @@ export function toAnthropicInput(
       "toAnthropicInput places an image inside its tool_result and has no relay; toolResultImages is an option of toOpenAIChatInput",
     );
   }
-  assertCanonicalForEncoding("anthropic", messages);
+  assertCanonicalForEncoding("anthropic", messages, options);
   const systemParts: string[] = [];
   for (const source of messages.filter(
     (message) => message.role === "system",
@@ -1755,7 +1779,7 @@ export function toOpenAIChatInput(
     throw new TypeError('toolResultImages must be "reject" or "relay"');
   }
   const relay = options.toolResultImages === "relay";
-  assertCanonicalForEncoding("openai-chat", messages);
+  assertCanonicalForEncoding("openai-chat", messages, options);
   const wire: UnknownRecord[] = [];
   // Images taken out of the tool results of the turn being encoded. Every
   // tool message answering one assistant turn must directly follow it, so

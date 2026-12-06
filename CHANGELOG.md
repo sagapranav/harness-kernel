@@ -6,13 +6,48 @@ earlier version read the same.
 
 ## 0.3.2 — 2026-12-06
 
-Additions found by running fleets of agents on 0.3.1. Each is opt-in: with
-no new option set, the loop appends the events it did in 0.3.1, a budget
-journals the `budget.exceeded` data it did, and every encoder's output is
-the same.
+Two additions found by running fleets of agents on 0.3.1. Both are opt-in:
+with no new option set, the loop appends the events it did in 0.3.1, a
+budget journals the `budget.exceeded` data it did, and every encoder's
+output is the same.
 
 ### Added
 
+- **Recovery from a cut-off tool call**
+  ([docs/GUARDS.md](docs/GUARDS.md#6-cut-off-tool-calls)). When a model's
+  output is cut off inside a tool call, the normalized message carries a
+  `tool_call` with `inputParseError`. The loop rejects that response as a
+  protocol error: the run ends `failed` and the assistant message is lost,
+  so the model cannot be told to send the call again. That stays the
+  default. With the new loop option `recoverMalformedToolCalls`, the
+  message is journaled as it arrived; the malformed call is not shown to
+  the gate and not executed, and gets an error tool result
+  (`metadata.status: "malformed_call"`) that states the parse error and the
+  stop reason and advises smaller steps; the other calls of the turn run as
+  usual; and the run continues. `maxConsecutive` (default 3) bounds the
+  cut-off turns in a row that are answered this way; one more ends the run
+  `limited` with `kind: "malformed_tool_calls"`. The streak is read from
+  the journal, so a checkpoint, a turn limit, a failed model call, or a
+  crash does not reset it, and crash recovery gives a malformed call its
+  result instead of executing it.
+- **Continuation after the output limit**
+  ([docs/GUARDS.md](docs/GUARDS.md#7-continuation-after-the-output-limit)).
+  A turn with no tool call that stops with reason `length` still ends the
+  run `checkpointed` by default. With `continueAfterOutputLimit` the loop
+  appends a user message asking the model to continue
+  (`metadata.status: "output_limit_continuation"`, text from the option's
+  `message` or a default) and takes another turn, under the same streak
+  and its own `maxConsecutive` (default 3); one more cut-off turn ends the
+  run `limited` with `kind: "output_limit"`. A session that checkpointed at
+  the output limit is continued when it is resumed with the option.
+- **`malformedToolCalls: "encode"` on the encoders**
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#tool-calls-whose-arguments-did-not-parse)).
+  `toOpenAIInput()`, `toOpenAIChatInput()` and `toAnthropicInput()` reject
+  a tool call that has `inputParseError`, as before. With the new
+  `ProviderEncodeOptions.malformedToolCalls: "encode"` they send it with
+  the `input` it was journaled with (`{ raw: "<the unparsed text>" }` from
+  the kernel's normalizers), so a transcript the loop recovered can be sent
+  back to the provider.
 - **`budget.maxModelCalls`**
   ([docs/GUARDS.md](docs/GUARDS.md#maxturns-and-maxmodelcalls)). `maxTurns`
   counts the turns of one `runAgentLoop()` invocation in memory, so a host
@@ -27,8 +62,9 @@ the same.
 
 ### Changed
 
-- `LoopLimitKind` gains `model_calls`. A `switch` over the kinds that is
-  checked for exhaustiveness needs the new case.
+- `LoopLimitKind` gains `model_calls`, `malformed_tool_calls` and
+  `output_limit`. A `switch` over the kinds that is checked for
+  exhaustiveness needs the three new cases.
 - `BudgetUsage` has a new required field, `modelCallsStarted`. Code that
   only reads the value `measureBudgetUsage()` returns is unaffected; code
   that builds a `BudgetUsage` itself must supply it. `modelCalls` still
