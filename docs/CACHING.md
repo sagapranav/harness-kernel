@@ -121,18 +121,18 @@ tokens are counted as unattributed.
 `telemetryProjection` (version 2) adds a `cache` section built on
 `telemetryCacheUsage()`:
 
-| Field                   | Meaning                                                                          |
-| ----------------------- | -------------------------------------------------------------------------------- |
-| `attributedCalls`       | Model calls included in the figures below                                        |
-| `unattributedCalls`     | Calls with cache tokens whose accounting was unknown or contradictory; excluded  |
-| `uncachedInputTokens`   | Input tokens neither read from nor written to the cache                          |
-| `cacheReadTokens`       | Tokens served from the cache                                                     |
-| `cacheWriteTokens`      | Tokens written to the cache                                                      |
-| `totalInputTokens`      | Whole-prompt tokens across attributed calls                                      |
-| `hitRatio`              | `cacheReadTokens / totalInputTokens`; `null` with no input                       |
-| `callsWithCacheRead`    | Attributed calls that read at least one cached token                             |
-| `callsWithCacheWrite`   | Attributed calls that wrote at least one token                                   |
-| `cacheWriteTokensByTtl` | Writes by lifetime, e.g. `{ "5m": 80, "1h": 900 }`, where the split was reported |
+| Field                   | Meaning                                                                                          |
+| ----------------------- | ------------------------------------------------------------------------------------------------ |
+| `attributedCalls`       | Model calls included in the figures below                                                        |
+| `unattributedCalls`     | Calls with cache tokens whose accounting was unknown or contradictory; excluded                  |
+| `uncachedInputTokens`   | Input tokens neither read from nor written to the cache                                          |
+| `cacheReadTokens`       | Tokens served from the cache                                                                     |
+| `cacheWriteTokens`      | Tokens written to the cache                                                                      |
+| `totalInputTokens`      | Whole-prompt tokens across attributed calls                                                      |
+| `hitRatio`              | `cacheReadTokens / totalInputTokens`; `null` with no input                                       |
+| `callsWithCacheRead`    | Attributed calls that read at least one cached token                                             |
+| `callsWithCacheWrite`   | Attributed calls that wrote at least one token                                                   |
+| `cacheWriteTokensByTtl` | Writes by lifetime, e.g. `{ "5m": 80, "1h": 900 }`, for attributed calls that reported the split |
 
 The older top-level sums (`inputTokens`, `cacheReadTokens`,
 `cacheWriteTokens`) keep their meaning: raw sums of what each provider
@@ -185,7 +185,12 @@ encodes as `{ "type": "ephemeral", "ttl": "1h" }`. `cacheControl(ttl)` returns
 the same value for hosts that need it elsewhere in a request.
 
 Pass **the same hints object** to the tool encoder and the message encoder of
-one request. Each checks the whole plan.
+one request: to both `toAnthropicTools()` and `toAnthropicInput()`, or to both
+`toOpenAIChatTools()` and `toOpenAIChatInput()`. The two calls are separate
+pure functions and cannot see each other. The message encoder learns that a
+tools breakpoint exists, and what its lifetime is, only from `cache.tools` in
+the object it receives. Give `tools` to the tool encoder alone and the message
+encoder will neither count that breakpoint nor check the lifetimes after it.
 
 ### Anthropic
 
@@ -223,11 +228,15 @@ Rules the encoders enforce, all from Anthropic's documentation:
 - **Longer lifetimes come first.** The cached prefix is built in the order
   tools, system, messages, and a one-hour breakpoint may not follow a
   five-minute one. `{ system: "short", tail: "long" }` throws a `TypeError`
-  from every encoder that receives it.
-- **At most four breakpoints** (`MAX_CACHE_BREAKPOINTS`). The message encoder
-  counts the breakpoints it places, the planned `tools` breakpoint, and any
-  `cache_control` already present on blocks (carried in
-  `providerMetadata.raw`). Above four it throws `ProviderEncodingError`.
+  from every encoder that receives it. The message encoder also checks the
+  whole sequence the provider will see: the `tools` hint, the system
+  breakpoint, then every marked block in order, including blocks that arrived
+  with their own `cache_control` (carried in `providerMetadata.raw`). A
+  one-hour tail after a block already marked for five minutes, or a
+  five-minute system hint before a block already marked for one hour, throws
+  `ProviderEncodingError`.
+- **At most four breakpoints** (`MAX_CACHE_BREAKPOINTS`), counted over that
+  same sequence. Above four it throws `ProviderEncodingError`.
 - **Never on a thinking block.** `thinking` and `redacted_thinking` blocks
   cannot carry `cache_control`, and empty text blocks cannot be cached. The
   tail search walks backward past them, and past provider-native blocks the
