@@ -1,4 +1,5 @@
 export * from "./artifacts.js";
+export * from "./atif.js";
 export * from "./conformance.js";
 export * from "./execution.js";
 export * from "./json.js";
