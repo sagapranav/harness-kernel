@@ -270,6 +270,10 @@ session separately should fold its own projection or use one ID per target.
 `not_evaluated` never makes the flag `false`. Read `evaluations.notEvaluated`
 and `latestByEvaluator` to see which evaluators abstained.
 
+[`examples/guarded-agent.ts`](../examples/guarded-agent.ts) records an
+environment, a rating, a passing check, and a judge that abstained, then
+prints this state.
+
 Like every projection, this is a pure fold. It is derived, never
 authoritative, and can be rebuilt from the journal at any time. Events of
 other types, including types written by a newer version of the kernel or by

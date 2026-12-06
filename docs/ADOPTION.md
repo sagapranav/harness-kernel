@@ -41,12 +41,45 @@ matter for debugging or evaluation.
 
 ## Add policy and approvals
 
-Put a host-side gate in front of `ActionExecutor.execute()`. Denied calls should
-return a failed receipt with a repair-oriented explanation. Approval decisions
-should be journal events.
+Pass an `authorizeAction` hook to `runAgentLoop()`. It is consulted for every
+tool call before the call starts and returns `allow`, `deny`, or `ask`. The
+loop journals each decision, shows the model the reason for a denial, and
+holds an `ask` call behind a checkpoint until a later invocation's hook
+answers it. Your rules, your approval store, and the screen that shows a
+request stay in the host. Write denial reasons the model can act on.
+
+Do not put a second gate inside `ActionExecutor.execute()` for the same
+decision: by then `action.started` is journaled, and a refusal is a failed
+action rather than a call that never began.
 
 Credentials should not enter messages or action parameters. Resolve them at the
-executor boundary from an authority grant.
+executor boundary from an authority grant; an `allow` decision's `grant` is
+copied to `invocation.authorityGrant` for that purpose.
+
+Add a `budget` to stop a session before it overspends. See
+[GUARDS.md](GUARDS.md) for both.
+
+## Add prompt caching
+
+Pass the same `cache` hints to the tool encoder and the message encoder in
+your `ModelInvoker`, set any request-level cache key yourself, and watch
+`telemetryProjection`'s `cache` section. If a custom adapter reports cache
+tokens, have it declare `usage.inputAccounting`. See [CACHING.md](CACHING.md).
+
+## Add feedback and evaluation
+
+Record the starting environment once before the first turn. After a run,
+append `feedback.recorded` and `evaluation.recorded` events with the builders
+and read them back with `evaluationProjection`. Run the checks and judges in
+your own code or in a separate library; an evaluator that could not reach a
+verdict records `not_evaluated`, not a failing score. See
+[RECORD.md](RECORD.md).
+
+## Export sessions to other tools
+
+Call `toAtifTrajectory()` with the session descriptor, its events, and its
+config, and write the result yourself. Keep the journal: the export is a
+lossy view. See [EXPORT.md](EXPORT.md).
 
 ## Add workflows
 

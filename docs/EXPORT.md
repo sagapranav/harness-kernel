@@ -26,7 +26,8 @@ Two rules shape every mapping below:
 import { toAtifTrajectory } from "@sagapranav/harness-kernel";
 
 const session = await catalog.getSession(sessionId);
-const config = await catalog.getConfig(session.configId);
+const config = session && (await catalog.getConfig(session.configId));
+if (!session || !config) throw new Error(`unknown session ${sessionId}`);
 const trajectory = toAtifTrajectory({
   session,
   events: await journal.read(sessionId),
@@ -134,9 +135,15 @@ Details that needed a decision:
 - **Failed tool calls.** ATIF has no error flag. Each result carries
   `extra.harness_kernel.is_error`, plus the receipt `status` and
   `invocation_id` when the tool-result message recorded them.
+- **Gated tool calls.** A call the authorization gate denied exports the
+  denial text as its result, with `status: "denied"` and no `invocation_id`,
+  since nothing ran. A call still held when the export is taken exports its
+  placeholder, with `status: "awaiting_authorization"`. See
+  [GUARDS.md](GUARDS.md).
 - **Reconciled actions.** When a later receipt supersedes a `pending` one,
-  the journal holds two results for one call. The export keeps the latest,
-  as the projected context does.
+  or a real result supersedes an awaiting-authorization placeholder, the
+  journal holds two results for one call. The export keeps the latest, as
+  the projected context does.
 - **Results without a call.** A tool result whose call is not in the
   trajectory cannot use `source_call_id`, which must name a call of the same
   step. It becomes a `system` step with an observation and the ID in
@@ -376,7 +383,9 @@ row says otherwise.
 | Action receipts (`action.started`, `action.completed`)                                           | Lost, except `status` and `invocation_id` on the observation result                 |
 | Authority grants, idempotency keys, expected and observed postconditions, external operation IDs | Lost                                                                                |
 | Evidence references on receipts, child results, and compactions                                  | Lost                                                                                |
-| Superseded `pending` or `unknown` tool results                                                   | Lost; the latest result per call is kept                                            |
+| Superseded `pending` or `unknown` tool results, and answered authorization placeholders          | Lost; the latest result per call is kept                                            |
+| Authorization decisions and requests, budget stops, config change markers                        | Lost; counted in `omitted_events`. A denial survives as its tool result             |
+| Context fingerprints on `model.call.started`                                                     | Lost                                                                                |
 | Tool-call input that is not a JSON object                                                        | `arguments: {}`; the value is in the tool call's `extra`                            |
 | Feedback and evaluations (`feedback.recorded`, `evaluation.recorded`)                            | Lost; counted in `omitted_events`. Join on `event_id` and `turn_id` in step `extra` |
 | Environment and workspace records                                                                | Lost, except the harness name and version when used for `agent`                     |
@@ -396,6 +405,8 @@ row says otherwise.
 of events of that type that produced no step and no metrics, for example
 `{ "action.started": 2, "action.completed": 2, "feedback.recorded": 1 }`. It
 is the export's own account of what it left behind.
+[`examples/guarded-agent.ts`](../examples/guarded-agent.ts) prints a complete
+trajectory, including a denied call and this map.
 
 ## Validating
 

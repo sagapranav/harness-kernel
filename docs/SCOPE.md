@@ -25,20 +25,25 @@ it change freely.
 
 ## Where each concern lives
 
-| Concern           | In the kernel                                                                                | Outside the kernel                                                        |
-| ----------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| Permissions       | The authorization hook in the loop and the journaled decision                                | Rules, modes, approval screens, classifiers                               |
-| Budgets           | The budget stop and its event                                                                | Price tables, per-user quotas                                             |
-| Prompt caching    | Normalized cache usage, cache hints in encoders, the context fingerprint                     | Request-level cache keys, keep-alive pings, lifetime strategy             |
-| Providers         | Normalizing responses and encoding canonical messages per provider family                    | SDK lifecycle, retry policy, model registries and prices                  |
-| Tools             | `ToolDefinition`, `ActionExecutor`, invocations and receipts                                 | Every actual tool: files, shell, web, browser, MCP clients                |
-| Run record        | Events for feedback, evaluations, the starting environment and workspace changes; projections | Checks, judges, datasets, benchmarks                                      |
-| Export            | The ATIF trajectory projection                                                               | Importers for other tools' transcripts; exporters that need a dependency  |
-| Viewing           | The static reference viewer under `/node`                                                    | Interactive viewers and dashboards                                        |
-| Storage           | The ports, the memory and filesystem references, the conformance suites                      | SQLite, Postgres, object stores, browser storage                          |
-| Execution         | The work queue contract, leases, fencing, continuations, mailboxes                           | Schedulers, autoscaling, workflow engines                                 |
-| Sandbox, secrets  | Nothing                                                                                      | Sandboxes, credential vaults, network policy                              |
-| Channels and apps | Nothing                                                                                      | Chat bridges, remote control, web and mobile front ends                   |
+| Concern           | In the kernel                                                                                               | Outside the kernel                                                       |
+| ----------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Permissions       | The authorization hook in the loop and the journaled decision                                               | Rules, modes, approval screens, classifiers                              |
+| Budgets           | The budget stop and its event                                                                               | Price tables, per-user quotas                                            |
+| Prompt caching    | Normalized cache usage, cache hints in encoders, the context fingerprint                                    | Request-level cache keys, keep-alive pings, lifetime strategy            |
+| Providers         | Normalizing responses and encoding canonical messages per provider family                                   | SDK lifecycle, retry policy, model registries and prices                 |
+| Tools             | `ToolDefinition`, `ActionExecutor`, invocations and receipts                                                | Every actual tool: files, shell, web, browser, MCP clients               |
+| Run record        | Events for feedback, evaluations, the starting environment and workspace changes; the evaluation projection | Checks, judges, datasets, benchmarks                                     |
+| Export            | The ATIF trajectory projection                                                                              | Importers for other tools' transcripts; exporters that need a dependency |
+| Viewing           | The static reference viewer under `/node`                                                                   | Interactive viewers and dashboards                                       |
+| Storage           | The ports, the memory and filesystem references, the conformance suites                                     | SQLite, Postgres, object stores, browser storage                         |
+| Execution         | The work queue contract, leases, fencing, continuations, mailboxes                                          | Schedulers, autoscaling, workflow engines                                |
+| Sandbox, secrets  | Nothing                                                                                                     | Sandboxes, credential vaults, network policy                             |
+| Channels and apps | Nothing                                                                                                     | Chat bridges, remote control, web and mobile front ends                  |
+
+The kernel side of these rows is specified in [GUARDS.md](GUARDS.md)
+(permissions, budgets, the context fingerprint), [CACHING.md](CACHING.md),
+[PROVIDERS.md](PROVIDERS.md), [RECORD.md](RECORD.md), [EXPORT.md](EXPORT.md),
+[STORAGE.md](STORAGE.md), and [ORCHESTRATION.md](ORCHESTRATION.md).
 
 ## Sibling libraries
 
@@ -71,4 +76,8 @@ hook, which is an addition.
 - **Fail loud.** A new encoder path either encodes or throws. A new hook that
   throws ends the run with the error journaled.
 - **Absence is representable.** A new result type can say "nothing found" or
-  "could not evaluate" as a value distinct from failure.
+  "could not evaluate" as a value distinct from failure. A new measurement
+  reports an unknown quantity as unknown, never as zero.
+
+[AGENTS.md](../AGENTS.md) turns these rules into steps for adding an event, a
+loop hook, a projection, or an export.

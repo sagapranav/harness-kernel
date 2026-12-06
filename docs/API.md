@@ -2,7 +2,8 @@
 
 One line per exported symbol, grouped by subpath. The root import re-exports
 every portable module below; `/node` must be imported explicitly. Full
-signatures live in the shipped source and `.d.ts` files.
+signatures live in the shipped source and `.d.ts` files. Each section names
+the guide that specifies the behavior.
 
 ## `…/protocol` — canonical types (no runtime code)
 
@@ -12,13 +13,21 @@ signatures live in the shipped source and `.d.ts` files.
 - `ArtifactRef` — SHA-256 content address (`sha256`, `uri`, `bytes`, `mediaType`).
 - `ToolDefinition`, `ProviderRef`, `ImmutableRunConfig` — versioned run configuration.
 - `NormalizedModelResponse`, `ModelTelemetry`, `TokenUsage`, `ModelStopReason` — normalized model output.
+- `InputTokenAccounting`, `CacheWriteDetail` — whether `TokenUsage.inputTokens` contains cached tokens (`cache_inclusive` | `cache_exclusive`), and one cache write by lifetime; `TokenUsage` carries them as optional `inputAccounting` and `cacheWrites` (docs/CACHING.md).
 - `ModelStreamEvent` — incremental model output deltas for live projections (text, reasoning, tool-call deltas, completion).
 - `JournalEvent`, `AppendEventInput`, `EventCategory` — event envelope.
 - `ActionInvocation`, `ActionReceipt`, `ActionStatus` — tool-effect intent and receipt.
+- `ActionAuthorization` — the `authorizeAction` hook's decision: `allow` (optional `grant`), `deny` (required `reason`), or `ask` (optional `request`) (docs/GUARDS.md).
 - `EvidenceClaim` — verifiable claim with evidence references.
 - `SessionDescriptor`, `ChildResult` — session identity and child conclusions (`noneFound` supported).
 - `ContextProjection`, `ContextCompaction` — model-facing context shapes.
-- `LoopOutcome` — `completed` | `checkpointed` | `failed` | `cancelled` | `limited`.
+- `LoopOutcome` — `completed` | `checkpointed` | `failed` | `cancelled` | `limited`; `limited` carries an optional `kind`.
+- `LoopLimitKind` — which bound ended a `limited` run: `turns` | `cost` | `tokens` | `actions`; absent `kind` means turns.
+- `RecordTarget` — what a feedback or evaluation record is about: a session, optionally one event or turn (docs/RECORD.md).
+- `FeedbackRecord`, `FeedbackAuthor`, `FeedbackKind`, `FeedbackValue` — data of `feedback.recorded`: a rating, label, comment, or correction from a human, model, or code.
+- `EvaluationRecord`, `EvaluatorRef`, `EvaluationScore` — data of `evaluation.recorded`: one verdict with evaluator identity, named scores, and evidence; `outcome: "not_evaluated"` and `null` scores keep "could not evaluate" distinct from failing.
+- `EnvironmentRecord`, `ResourceLimits`, `NetworkPolicy` — data of `environment.recorded`: the starting conditions of a run; every field optional, omitted means not captured.
+- `WorkspaceChange` — data of `workspace.changed`: one file change attributed to an `invocationId`; a `null` digest means the file did not exist.
 
 ## `…/journal` — append-only session log
 
@@ -61,6 +70,7 @@ signatures live in the shipped source and `.d.ts` files.
 ## `…/projection` — context and cold views
 
 - `EVENT_TYPES` — canonical event-name constants (see docs/EVENTS.md).
+- `AWAITING_AUTHORIZATION_STATUS` — `metadata.status` of the placeholder tool result for a call held by an open `authorization.requested`; never counts as the call's result.
 - `projectContext(sessionId, events, options?)` — model-facing context; honors the latest valid, boundary-safe compaction and keeps only the latest tool result per call.
 - `messageEvent`, `compactionEvent` — append-input factories.
 - `compactionBoundaryError(sessionId, events, throughEventId)` — null when a compaction boundary is safe.
@@ -73,6 +83,12 @@ signatures live in the shipped source and `.d.ts` files.
 - `fromOpenAIResponse`, `fromOpenAIChatCompletion`, `fromAnthropicMessage` — normalize provider payloads (options: `preserveRawResponse`, `rawArtifact`, `preserveProviderMetadata`, `runtime`).
 - `toOpenAIInput`, `toAnthropicInput` — encode canonical messages to wire shapes; consecutive tool messages merge into one Anthropic user message.
 - `toOpenAIChatInput`, `toOpenAIChatTools` — encode messages and tool definitions for Chat Completions / OpenRouter requests.
+- `toAnthropicTools(tools, options?)` — encode tool definitions for the Anthropic Messages `tools` array, in the given order.
+- `CacheHints`, `CacheTtl` — opt-in prompt-cache breakpoints (`tools`, `system`, `tail`; `"short"` | `"long"`) accepted as `cache` by `toAnthropicInput`, `toAnthropicTools`, `toOpenAIChatInput`, and `toOpenAIChatTools`; `toOpenAIInput` throws if given one (docs/CACHING.md).
+- `cacheControl(ttl)` / `CacheControl` — the `cache_control` wire value for a lifetime, for request-level fields the encoders do not build.
+- `MAX_CACHE_BREAKPOINTS` — 4; the Anthropic message encoder throws `ProviderEncodingError` above it.
+- `AnthropicEncodeOptions`, `OpenAIChatEncodeOptions`, `ToolEncodeOptions` — encoder options that add `cache` to `ProviderEncodeOptions` (the tool encoders take `cache` only).
+- `AnthropicCachedInput`, `AnthropicSystemBlock` — `toAnthropicInput()` result when cache hints were passed: `system` may be a one-element block array carrying `cache_control`.
 - `inlineArtifactBytes(messages, artifacts)` — resolve image/file `ArtifactRef`s to inline base64 (including images nested in tool results) so the encoders can emit a provider image payload; call it in a `ModelInvoker` before encoding.
 - `sseJsonEvents(byteStream)` — parse an SSE byte stream into JSON chunks (skips heartbeats, ends on `[DONE]`).
 - `createChatCompletionStreamAccumulator()` / `ChatCompletionStreamAccumulator` — fold OpenAI-style stream chunks into the complete response shape while emitting `ModelStreamEvent`s.
@@ -90,8 +106,11 @@ signatures live in the shipped source and `.d.ts` files.
 - `runAgentLoop(options)` — repair crash boundaries, then model → tools → model with compare-and-append writes; throws `JournalConflictError` on a foreign write.
 - Mailbox loop options: `mailbox`, `maxMailboxMessagesPerTurn` (default 100); messages enter through the loop writer at turn boundaries.
 - `AgentLoopOptions` — `sessionId`, `config`, `journal`, `model`, `actions`, plus hooks: `maxTurns` (default 100), `signal`, `beforeTurn`, `shouldCheckpoint`, `project`, `runtime`, `reconcileAction`, `modelRetryDelayMs`, `onModelStream`.
+- Guard loop options, all opt-in (docs/GUARDS.md): `authorizeAction` (gate each tool call before `action.started`), `budget`, `markConfigChanges`, `fingerprintContext`. With none set the event sequence is unchanged.
+- `LoopBudget` — `maxCostUsd`, `maxTokens`, `maxActions`, `scope` (`"session"` default | `"run"`), `priceModelCall`; checked before each model call.
+- `measureBudgetUsage(events, options?)` / `BudgetUsage` — the budget's own measurement of a journal (`costUsd`, `tokens`, `actions`, `modelCalls`); calls it could not price are listed in `unpriced`, never counted as free.
 - `ModelInvoker`, `ModelRequest`, `ActionExecutor` — the injected policy and action surfaces; `ModelRequest.onStream` is the sink a streaming invoker forwards deltas to.
-- `inspectActionState(events)` / `ActionStateInspection` — crash-boundary inspection (`unstartedCalls`, `unresolved`, `missingResults`).
+- `inspectActionState(events)` / `ActionStateInspection` — crash-boundary inspection (`unstartedCalls`, `unresolved`, `missingResults`, plus `awaitingAuthorization` and `deniedWithoutResult` for gated calls).
 - `appendActionReconciliation(journal, invocation, receipt)` — record a host-established terminal receipt outside the loop.
 
 ## `…/mailbox` — session communication and handoff
@@ -138,7 +157,31 @@ signatures live in the shipped source and `.d.ts` files.
 
 ## `…/telemetry` — built-in cold projection
 
-- `telemetryProjection` / `TelemetrySummary` — rebuildable usage/action/outcome aggregates for `foldProjection`.
+- `telemetryProjection` / `TelemetrySummary` — rebuildable usage/action/outcome aggregates for `foldProjection`; version 2 adds the `cache` section.
+- `CacheHealthSummary` — the `cache` section: attributed and unattributed calls, uncached/read/write/total input tokens, `hitRatio`, writes by lifetime (docs/CACHING.md).
+- `cacheUsage(usage, accounting)` / `CacheUsage` — one call's input split into uncached, cache-read, and cache-write tokens that mean the same for every provider; `null` when the figures contradict the accounting.
+- `inputTokenAccounting(telemetry)` — the accounting of recorded telemetry: declared `usage.inputAccounting`, else the built-in normalizer's convention, else `null`.
+- `telemetryCacheUsage(telemetry)` — `cacheUsage()` with the accounting resolved from the telemetry; `null` when a call has cache tokens and no known accounting.
+
+## `…/fingerprint` — context fingerprint for prompt-cache drift
+
+- `fingerprintContext(config, messages, runtime?)` / `ContextFingerprint` — SHA-256 identity of a request by cache layer: `tools`, `system`, `messages: { count, hash }` (docs/GUARDS.md).
+- `compareFingerprints(previous, next, nextMessages, runtime?)` / `FingerprintComparison`, `FingerprintLayer` — the first layer that differs (`none` | `tools` | `system` | `history`) and whether history is `unchanged`, `extended`, or `rewritten`.
+- `messageChainHash(messages, runtime?, count?)` — the rolling hash behind `messages.hash`; a stored `{ count, hash }` can be checked against a longer list.
+- `isContextFingerprint(value)` — validates a stored fingerprint.
+
+## `…/record` — run-record events and the evaluation projection
+
+- `environmentEvent`, `workspaceChangeEvent`, `feedbackEvent`, `evaluationEvent` — validating append-input factories for the four run-record events; all `trace`, never context-visible (docs/RECORD.md).
+- `assertEnvironmentRecord`, `assertWorkspaceChange`, `assertFeedbackRecord`, `assertEvaluationRecord` — the same validation on its own; throws `TypeError` naming the field.
+- `evaluationProjection` / `EvaluationSummary`, `EvaluationVerdict` — rebuildable fold of the feedback and evaluations about a session: counts, the latest verdict per evaluator ID, and an overall `passed` that is `null` when nothing reached a verdict.
+
+## `…/atif` — trajectory export
+
+- `toAtifTrajectory(input)` — pure, lossy export of one session as an ATIF trajectory; omits what the journal cannot support and counts events it left out (docs/EXPORT.md).
+- `AtifExportInput`, `AtifChildReference` — export input (`session`, `events`, `config`, optional `agent`, `children`, `inherited`, `artifactPath`, `notes`) and where a child session's trajectory can be found.
+- `ATIF_SCHEMA_VERSION`, `ATIF_EXTRA_KEY` — `"ATIF-v1.8"`; the `harness_kernel` key that holds kernel-specific data inside ATIF `extra` objects.
+- `AtifTrajectory`, `AtifAgent`, `AtifStep`, `AtifToolCall`, `AtifObservation`, `AtifObservationResult`, `AtifSubagentTrajectoryRef`, `AtifMetrics`, `AtifFinalMetrics`, `AtifContent`, `AtifContentPart`, `AtifMediaSource` — the output document's shapes.
 
 ## `…/node` — Node-only filesystem adapters
 

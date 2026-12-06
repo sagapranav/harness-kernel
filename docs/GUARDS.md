@@ -9,6 +9,8 @@ price list.
 With none of these options set, the loop appends exactly the events it did
 before they existed. `test/loop-guards.test.ts` pins that with a digest of a
 whole journal produced by the previous release.
+[`examples/guarded-agent.ts`](../examples/guarded-agent.ts) runs the gate and
+a budget end to end.
 
 | Option               | Events it can add                                  | What ends the run                                   |
 | -------------------- | -------------------------------------------------- | --------------------------------------------------- |
@@ -57,7 +59,9 @@ consultation. Key your approvals on `invocation.call.id` or
   that call.
 - **ask** — the loop appends `authorization.requested`, does not execute that
   call, still executes the other allowed calls of the turn, and ends the run
-  `checkpointed` with reason `N action(s) await authorization`. On the next
+  `checkpointed` with reason `N action(s) await authorization`. (When an
+  allowed call of the same turn also returned a `pending` or `unknown`
+  receipt, the reason names both, separated by `; `.) On the next
   `runAgentLoop()` the gate is consulted again for each held call, and the
   run proceeds on `allow` or `deny`. Another `ask` checkpoints again without
   a second request.
@@ -65,9 +69,15 @@ consultation. Key your approvals on `invocation.call.id` or
 A hook that throws, or returns anything that is not one of the three shapes
 (a `deny` with no reason, an empty `grant`, a `request` that is not plain
 JSON), ends the run `failed` with the message in the journaled outcome. It is
-never treated as an allow. Calls of that turn that were already allowed do
-not run either. The failure is not sticky: the next invocation finds the
-calls still unstarted and consults the gate again.
+never treated as an allow, and no `authorization.decided` event is written
+for that consultation. Calls of that turn that were already allowed do not
+run either. The failure is not sticky: the next invocation finds the calls
+still unstarted and consults the gate again. The one exception is a call the
+gate had already denied before the failure: its journaled denial stands and
+the gate is not asked about it again.
+
+`authorizeAction` itself must be a function; anything else throws a
+`TypeError` before anything is journaled.
 
 ### Events
 
@@ -113,9 +123,10 @@ The placeholder status is exported as `AWAITING_AUTHORIZATION_STATUS`.
 Providers reject an assistant message whose tool calls are not all answered.
 A held call has no result yet, so the loop gives it a placeholder tool result
 (`isError: true`, text
-`Tool "<name>" is awaiting authorization; the action has not run.`). This
-is the same technique the loop already uses for `pending` and `unknown`
-receipts. With one of two parallel calls held, the checkpointed context is:
+`Tool "<name>" is awaiting authorization; the action has not run.`, followed
+by ` Reason: <reason>` when the hook gave one). This is the same technique
+the loop already uses for `pending` and `unknown` receipts. With one of two
+parallel calls held, the checkpointed context is:
 
 ```text
 assistant   tool_call A, tool_call B
@@ -158,7 +169,7 @@ and denied calls are not listed in `unstartedCalls`.
 | `authorization.requested`, no placeholder            | Consults the gate; an `ask` adds only the missing placeholder               |
 | the placeholder, no `run.completed`                  | Consults the gate; an `ask` checkpoints with nothing new but the decision   |
 | `action.started` for an allowed call                 | Unchanged: `reconcileAction` or a checkpoint; the call is never re-executed |
-| a failed outcome from a throwing hook                | Consults the gate for every call of that turn                               |
+| a failed outcome from a throwing hook                | Consults the gate for every call of that turn it had not already denied     |
 
 The asymmetry is deliberate. An allow authorizes one start; if the start
 never happened, policy is asked again and may now refuse. A deny is a
@@ -220,10 +231,9 @@ crashes and continuations:
 - **cost** — `telemetry.costUsd` of each `model.call.completed`; when absent,
   `priceModelCall(telemetry)`.
 - **tokens** — `usage.inputTokens + usage.outputTokens` of each
-  `model.call.completed`, exactly as journaled. Providers disagree on whether
-  cached tokens are inside `inputTokens` (OpenAI includes them, Anthropic
-  reports them separately), so this is not a billing figure. Use `maxCostUsd`
-  with `priceModelCall` when that difference matters.
+  `model.call.completed`, exactly as journaled. See
+  [Tokens and prompt caching](#tokens-and-prompt-caching) for what that sum
+  does and does not contain.
 - **actions** — the number of `action.started` events, that is, side effects
   begun. Denied and held calls do not count.
 
@@ -245,6 +255,46 @@ it has no `kind`, so read a missing `kind` as turns.
 The stop is a boundary check, not a meter inside a turn. The call that
 crosses a bound completes, and its tool calls run, before the next boundary
 sees the total. Size limits with one turn of headroom.
+
+Crash repair runs before the first boundary of an invocation. A call that
+was journaled but never started, including a held call the gate now allows,
+is therefore executed on resume even when the budget is already spent; the
+boundary that follows then stops the run before any further model call. If
+the repair itself ends the invocation (for example with a checkpoint or a
+failed gate), the budget is not measured in that invocation at all.
+
+### Tokens and prompt caching
+
+`maxTokens` bounds the raw sum `usage.inputTokens + usage.outputTokens`. It
+does not read `cacheReadTokens` or `cacheWriteTokens`, and it does not use
+`cacheUsage()` from [CACHING.md](CACHING.md). What the sum contains therefore
+follows the provider's own accounting of `inputTokens`:
+
+| Telemetry from                                       | Accounting        | Cached tokens in the budget's count?                 |
+| ---------------------------------------------------- | ----------------- | ---------------------------------------------------- |
+| `fromOpenAIResponse()`, `fromOpenAIChatCompletion()` | `cache_inclusive` | Yes. Cache reads and writes are inside `inputTokens` |
+| `fromAnthropicMessage()`                             | `cache_exclusive` | No. Only the uncached remainder is counted           |
+
+The same request, a 10,000-token prompt with 7,000 tokens read from cache
+and 2,000 written, adds 10,000 input tokens to the count through OpenRouter
+and 1,000 through the Anthropic API. So `maxTokens` is a bound on reported
+tokens, not on prompt size and not on spend:
+
+- With `cache_exclusive` telemetry a well-cached session uses its token
+  budget far more slowly than its prompts grow.
+- A session that switches provider mid-way sums two different quantities.
+- `budget.exceeded.usage.tokens` and `measureBudgetUsage().tokens` are this
+  same raw sum. Under `scope: "session"` they equal the telemetry
+  projection's top-level `inputTokens + outputTokens`. They are not
+  `cache.totalInputTokens`.
+
+To bound what a session costs, use `maxCostUsd`. A provider-reported
+`costUsd` is the provider's own figure, and a `priceModelCall` hook receives
+the whole telemetry, so it can price cache reads and writes at their own
+rates (`telemetryCacheUsage(telemetry)` gives it the breakdown).
+To bound whole-prompt tokens across providers, the host folds
+`telemetryProjection`, reads `cache.totalInputTokens`, and stops through
+`shouldCheckpoint`; the kernel has no option for that bound.
 
 `budget.exceeded` — category `control`, immediately before `run.completed`:
 
@@ -386,7 +436,8 @@ When the option is false, `model.call.started` data is unchanged.
 
 ### The module
 
-`src/fingerprint.ts` is portable and exported from the package root:
+`src/fingerprint.ts` is portable and exported from the package root and
+from the `/fingerprint` subpath:
 
 - `fingerprintContext(config, messages, runtime?)` returns a
   `ContextFingerprint`. `tools` is the SHA-256 of the canonical tool list in
@@ -439,7 +490,9 @@ for (const event of await journal.read(sessionId)) {
 - `projection`: four `EVENT_TYPES` entries, `AWAITING_AUTHORIZATION_STATUS`.
 - `loop`: `LoopBudget`, `BudgetUsage`, `measureBudgetUsage`; four
   `AgentLoopOptions` fields; two `ActionStateInspection` fields.
-- `fingerprint` (package root only until a subpath export is added):
-  `fingerprintContext`, `compareFingerprints`, `messageChainHash`,
-  `isContextFingerprint`, `ContextFingerprint`, `FingerprintLayer`,
-  `FingerprintComparison`.
+- `fingerprint` (also the `/fingerprint` subpath): `fingerprintContext`,
+  `compareFingerprints`, `messageChainHash`, `isContextFingerprint`,
+  `ContextFingerprint`, `FingerprintLayer`, `FingerprintComparison`.
+
+[API.md](API.md) lists every export; [EVENTS.md](EVENTS.md) lists the event
+types beside the rest of the journal vocabulary.

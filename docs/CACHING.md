@@ -95,7 +95,8 @@ The three parts are disjoint and sum to `totalInputTokens`. `hitRatio` is
 
 `cacheUsage()` returns `null` instead of a guess when the usage is not a set
 of non-negative integers, or when `cache_inclusive` usage reports more cache
-tokens than input tokens (the figures contradict the accounting).
+tokens than input tokens (the figures contradict the accounting). An
+accounting other than the two names throws a `TypeError`.
 
 `telemetryCacheUsage(telemetry)` picks the accounting from recorded
 telemetry with `inputTokenAccounting(telemetry)`:
@@ -115,6 +116,19 @@ which carries the config's provider name.
 `"cache_inclusive"` or `"cache_exclusive"` in the telemetry you return, or
 use one of the built-in provider names. Otherwise calls that report cache
 tokens are counted as unattributed.
+
+### Where the raw figure is still used
+
+Two readers take `inputTokens` as reported, without `cacheUsage()`:
+
+- The loop's token budget (`budget.maxTokens`, see
+  [GUARDS.md](GUARDS.md#tokens-and-prompt-caching)) sums
+  `inputTokens + outputTokens`. Cached tokens count toward it under
+  `cache_inclusive` telemetry and do not under `cache_exclusive` telemetry.
+  It bounds reported tokens, not prompt size. Bound cost with
+  `budget.maxCostUsd` when caching matters.
+- The telemetry projection's top-level `inputTokens` is the same raw sum;
+  see [Cache health](#cache-health) for the figure to use instead.
 
 ## Cache health
 
@@ -164,6 +178,12 @@ const { cache } = foldProjection(sessionId, events, telemetryProjection).state;
 - **`unattributedCalls > 0`.** An adapter reported cache tokens without a
   known accounting. Fix the adapter; the figures exclude those calls.
 
+Cache health says that a prefix stopped being reused. To find out which part
+of the request changed, run the loop with `fingerprintContext: true`: each
+`model.call.started` event then names the first layer (tools, system, or
+history) that differs from the previous call. See
+[GUARDS.md](GUARDS.md#4-context-fingerprint).
+
 ## Cache hints in the encoders
 
 Hints are opt-in. Without a `cache` option every encoder's output is
@@ -185,7 +205,9 @@ encodes as `{ "type": "ephemeral", "ttl": "1h" }`. `cacheControl(ttl)` returns
 the same value for hosts that need it elsewhere in a request.
 
 Pass **the same hints object** to the tool encoder and the message encoder of
-one request. Each checks the whole plan.
+one request. Each checks the whole plan. A key other than `tools`, `system`,
+or `tail`, or a lifetime other than `"short"` or `"long"`, throws a
+`TypeError`.
 
 ### Anthropic
 
@@ -298,9 +320,9 @@ DeepSeek) needs no markers at all. Send hints only to endpoints documented to
 accept `cache_control`; a strict OpenAI-compatible server may reject the
 unknown field.
 
-`toOpenAIInput()` (Responses API) throws if given a `cache` option. OpenRouter
-documents that per-block `cache_control` is not exposed through the Responses
-API, and the kernel does not silently ignore a hint.
+`toOpenAIInput()` (Responses API) throws a `TypeError` if given a `cache`
+option. OpenRouter documents that per-block `cache_control` is not exposed
+through the Responses API, and the kernel does not silently ignore a hint.
 
 ## What stays the host's job
 
@@ -329,7 +351,11 @@ API, and the kernel does not silently ignore a hint.
   response starts. Parallel children that share a prefix all pay the write
   unless the host staggers them.
 - **Cost.** The kernel records token counts and the provider-reported
-  `costUsd` when there is one. It holds no price table.
+  `costUsd` when there is one. It holds no price table. The telemetry
+  projection's `costUsd` is the sum of the costs providers reported; a call
+  with no `costUsd` adds nothing to it, so read it as a lower bound. To price
+  the rest, give `measureBudgetUsage()` a `priceModelCall`; it lists the
+  calls it still could not price ([GUARDS.md](GUARDS.md#unknown-cost)).
 
 ## Sources
 
