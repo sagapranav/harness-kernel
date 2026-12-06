@@ -84,11 +84,12 @@ the guide that specifies the behavior.
 - `fromOpenAIResponse`, `fromOpenAIChatCompletion`, `fromAnthropicMessage` — normalize provider payloads (options: `preserveRawResponse`, `rawArtifact`, `preserveProviderMetadata`, `runtime`); the Chat Completions normalizer records OpenRouter's `provider` as `telemetry.upstreamProvider` and `usage.cost_details` as `telemetry.providerMetadata.costDetails`.
 - `toOpenAIInput`, `toAnthropicInput` — encode canonical messages to wire shapes; consecutive tool messages merge into one Anthropic user message.
 - `toOpenAIChatInput`, `toOpenAIChatTools` — encode messages and tool definitions for Chat Completions / OpenRouter requests.
+- `ToolResultImageMode` — `"reject"` (default) | `"relay"`; `toOpenAIChatInput(messages, { toolResultImages: "relay" })` keeps a tool result as text and attaches its images to a user message after the turn's last tool message (docs/PROVIDERS.md).
 - `toAnthropicTools(tools, options?)` — encode tool definitions for the Anthropic Messages `tools` array, in the given order.
 - `CacheHints`, `CacheTtl` — opt-in prompt-cache breakpoints (`tools`, `system`, `tail`; `"short"` | `"long"`) accepted as `cache` by `toAnthropicInput`, `toAnthropicTools`, `toOpenAIChatInput`, and `toOpenAIChatTools`; `toOpenAIInput` throws if given one (docs/CACHING.md).
 - `cacheControl(ttl)` / `CacheControl` — the `cache_control` wire value for a lifetime, for request-level fields the encoders do not build.
 - `MAX_CACHE_BREAKPOINTS` — 4; the Anthropic message encoder throws `ProviderEncodingError` above it.
-- `AnthropicEncodeOptions`, `OpenAIChatEncodeOptions`, `ToolEncodeOptions` — encoder options that add `cache` to `ProviderEncodeOptions` (the tool encoders take `cache` only).
+- `AnthropicEncodeOptions`, `OpenAIChatEncodeOptions`, `ToolEncodeOptions` — encoder options that add `cache` to `ProviderEncodeOptions` (the tool encoders take `cache` only); `OpenAIChatEncodeOptions` also has `toolResultImages`.
 - `AnthropicCachedInput`, `AnthropicSystemBlock` — `toAnthropicInput()` result when cache hints were passed: `system` may be a one-element block array carrying `cache_control`.
 - `inlineArtifactBytes(messages, artifacts)` — resolve image/file `ArtifactRef`s to inline base64 (including images nested in tool results) so the encoders can emit a provider image payload; call it in a `ModelInvoker` before encoding.
 - `sseJsonEvents(byteStream)` — parse an SSE byte stream into JSON chunks (skips heartbeats, ends on `[DONE]`).

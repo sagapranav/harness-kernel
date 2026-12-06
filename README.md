@@ -597,14 +597,17 @@ const model: ModelInvoker = {
 };
 ```
 
-One provider difference is unavoidable and enforced by their APIs: **Anthropic**
-accepts an image directly inside the tool result, so this just works. **OpenAI**
-(Chat Completions and Responses) cannot put an image in a tool message, so the
-tool result stays text ("screenshot captured") and your handler relays the image
-as a following `user` message — where inlining turns it into a data-URL image
-part. If you skip resolution entirely, the encoders throw (or emit an explicit
-`[unencodable …]` placeholder under `{ unencodable: "describe" }`) rather than
-silently dropping the image.
+One provider difference is enforced by the APIs: **Anthropic** accepts an image
+directly inside the tool result, so this just works. A **Chat Completions**
+tool message (OpenAI and OpenRouter) carries text only, so the image has to
+follow in a `user` message. Pass `{ toolResultImages: "relay" }` to
+`toOpenAIChatInput` and the encoder does that: the tool message keeps its text
+with a marker where the image stood, and the image is attached to one user
+message after the turn's last tool message. Without the option the encode
+throws, as before. `toOpenAIInput` (Responses) also throws on an image in a
+tool result. If you skip resolution entirely, the encoders throw (or emit an
+explicit `[unencodable …]` placeholder under `{ unencodable: "describe" }`)
+rather than silently dropping the image.
 
 Images are sent as a real `image_url`/`input_image`, not base64 text, so the
 provider processes them as images. Pass `{ imageDetail: "low" }` to

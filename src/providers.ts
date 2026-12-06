@@ -89,8 +89,23 @@ export interface AnthropicEncodeOptions extends ProviderEncodeOptions {
   cache?: CacheHints;
 }
 
+/**
+ * What `toOpenAIChatInput()` does with an image inside a tool result. A Chat
+ * Completions tool message carries text only.
+ *
+ * - `"reject"` (default): the image is unencodable there. The encode throws,
+ *   or under `unencodable: "describe"` leaves a placeholder.
+ * - `"relay"`: the tool message keeps its text, with a numbered marker where
+ *   each image stood, and the images are attached to one `user` message
+ *   placed after the last tool message of that turn, each under a label
+ *   naming its number and tool call.
+ */
+export type ToolResultImageMode = "reject" | "relay";
+
 export interface OpenAIChatEncodeOptions extends ProviderEncodeOptions {
   cache?: CacheHints;
+  /** See `ToolResultImageMode`. Omitted means `"reject"`. */
+  toolResultImages?: ToolResultImageMode;
 }
 
 export interface ToolEncodeOptions {
@@ -875,10 +890,11 @@ function dataUrl(mediaType: string, base64: string): string {
  * `providerMetadata.inlineBase64`; blocks that already have inline or native
  * provider data are left untouched. Call it in a ModelInvoker before
  * toAnthropicInput()/toOpenAIInput()/toOpenAIChatInput() when a session may
- * carry tool-produced images. Note: the OpenAI APIs cannot place an image
- * inside a tool result, so an image returned by a tool must be relayed to
- * those providers as a following user message; Anthropic accepts it in the
- * tool result directly.
+ * carry tool-produced images. Anthropic accepts an image in the tool result
+ * directly. A Chat Completions tool message carries text only, so there the
+ * image has to follow in a user message: `toOpenAIChatInput()` does that
+ * with `toolResultImages: "relay"`, and otherwise throws. `toOpenAIInput()`
+ * also throws on an image inside a tool result. See docs/PROVIDERS.md.
  */
 export async function inlineArtifactBytes(
   messages: CanonicalMessage[],
@@ -925,7 +941,11 @@ function openAIResultOutput(
             block,
             mode,
             block.type === "image"
-              ? `${provider} cannot place an image in a tool result; relay tool-produced images as a user message`
+              ? `${provider} cannot place an image in a tool result; relay tool-produced images as a user message${
+                  provider === "openai-chat"
+                    ? ' (toOpenAIChatInput does this with toolResultImages: "relay")'
+                    : ""
+                }`
               : `${provider} tool-result encoding requires text-only content or an application resolver`,
           ),
     )
@@ -1175,6 +1195,13 @@ export function toOpenAIInput(
   if ((options as { cache?: unknown }).cache !== undefined) {
     throw new TypeError(
       "toOpenAIInput does not place cache breakpoints; use toOpenAIChatInput or toAnthropicInput",
+    );
+  }
+  if (
+    (options as { toolResultImages?: unknown }).toolResultImages !== undefined
+  ) {
+    throw new TypeError(
+      "toOpenAIInput does not relay tool-result images; toolResultImages is an option of toOpenAIChatInput",
     );
   }
   assertCanonicalForEncoding("openai", messages);
@@ -1713,8 +1740,26 @@ export function toOpenAIChatInput(
   const mode = encodeMode(options);
   const detail = imageDetail(options);
   const hints = cacheHints(options);
+  if (
+    options.toolResultImages !== undefined &&
+    options.toolResultImages !== "reject" &&
+    options.toolResultImages !== "relay"
+  ) {
+    throw new TypeError('toolResultImages must be "reject" or "relay"');
+  }
+  const relay = options.toolResultImages === "relay";
   assertCanonicalForEncoding("openai-chat", messages);
   const wire: UnknownRecord[] = [];
+  // Images taken out of the tool results of the turn being encoded. Every
+  // tool message answering one assistant turn must directly follow it, so
+  // the user message that carries them waits until that run of tool
+  // messages has ended.
+  let relayed: UnknownRecord[] = [];
+  const flushRelay = (): void => {
+    if (relayed.length === 0) return;
+    wire.push({ role: "user", content: relayed });
+    relayed = [];
+  };
 
   for (const source of messages) {
     if (source.role === "tool") {
@@ -1727,14 +1772,57 @@ export function toOpenAIChatInput(
             "tool messages must contain tool_result blocks",
           );
         }
+        if (!relay) {
+          wire.push({
+            role: "tool",
+            tool_call_id: block.toolCallId,
+            content: openAIResultOutput(block.content, mode, "openai-chat"),
+          });
+          continue;
+        }
+        const text = block.content.map((part) => {
+          if (part.type !== "image") {
+            return openAIResultOutput([part], mode, "openai-chat");
+          }
+          const base64 = inlineBase64Of(part);
+          if (base64 === null) {
+            return unencodableText(
+              "openai-chat",
+              part,
+              mode,
+              "a tool-result image can be relayed only once inlineArtifactBytes() has resolved its bytes",
+            );
+          }
+          const number = relayed.length / 2 + 1;
+          relayed.push(
+            {
+              type: "text",
+              text:
+                `Image ${number} from the result of tool call ${block.toolCallId}` +
+                (block.name === undefined ? "" : ` (${block.name})`) +
+                (part.alt === undefined || part.alt.length === 0
+                  ? ":"
+                  : `, described as: ${part.alt}`),
+            },
+            {
+              type: "image_url",
+              image_url: {
+                url: dataUrl(part.artifact.mediaType, base64),
+                ...(detail === undefined ? {} : { detail }),
+              },
+            },
+          );
+          return `[image ${number}: attached to the following user message]`;
+        });
         wire.push({
           role: "tool",
           tool_call_id: block.toolCallId,
-          content: openAIResultOutput(block.content, mode, "openai-chat"),
+          content: text.join("\n"),
         });
       }
       continue;
     }
+    flushRelay();
 
     if (source.role === "assistant") {
       const text: string[] = [];
@@ -1834,6 +1922,7 @@ export function toOpenAIChatInput(
     );
     wire.push({ role: source.role, content: text.join("\n") });
   }
+  flushRelay();
 
   if (hints !== null) {
     if (hints.system !== undefined) {

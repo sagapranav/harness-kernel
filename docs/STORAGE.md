@@ -142,10 +142,12 @@ artifact store. Resolve the bytes first with
 `inlineArtifactBytes(messages, artifacts)` — it fetches each image/file's bytes
 (including images nested in tool results) and attaches base64 the encoders emit
 as a provider image payload. Anthropic accepts the image inside the tool result
-directly; OpenAI cannot, so a tool-produced image is relayed as a following
-user message. Without resolution the encoders throw (or emit an explicit
-placeholder under `unencodable: "describe"`) rather than dropping the image. See
-[PROVIDERS.md](PROVIDERS.md).
+directly. A Chat Completions tool message carries text only, so there a
+tool-produced image is relayed in a following user message, which
+`toOpenAIChatInput(messages, { toolResultImages: "relay" })` does. Without
+resolution the encoders throw (or emit an explicit placeholder under
+`unencodable: "describe"`) rather than dropping the image. See
+[PROVIDERS.md](PROVIDERS.md#passing-images-and-files-to-the-model).
 
 ## Projection implementations
 

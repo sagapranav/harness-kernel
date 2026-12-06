@@ -28,6 +28,15 @@ did in 0.3.0 and every encoder's output is the same.
   `usage.cost_details` as `telemetry.providerMetadata.costDetails`. Both
   were previously only in the raw snapshot. `costUsd` is unchanged. The loop
   rejects a response whose `upstreamProvider` is not a string.
+- **Tool-result images on Chat Completions**
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#relaying-tool-result-images-on-chat-completions)).
+  `toOpenAIChatInput()` takes `toolResultImages: "relay"`: a tool result
+  that contains an image keeps its text in the tool message, with a marker
+  where each image stood, and the images are attached to one user message
+  after the turn's last tool message. The default, `"reject"`, is the
+  earlier behavior: the encode throws. `ToolResultImageMode` is exported.
+  docs/PROVIDERS.md now states, per API and with sources, where an image
+  may appear inside a tool result.
 
 ### Fixed
 

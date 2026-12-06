@@ -1456,3 +1456,246 @@ test("OpenRouter's upstream provider and cost breakdown are kept, and costUsd is
     error: "model telemetry upstreamProvider must be a string",
   });
 });
+
+test("toolResultImages: relay moves tool-result images into a following user message", async () => {
+  const png = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+    ),
+    (c) => c.charCodeAt(0),
+  );
+  const artifacts = new MemoryArtifactStore();
+  const ref = await artifacts.put(png, { mediaType: "image/png" });
+  const url = `data:image/png;base64,${btoa(String.fromCharCode(...png))}`;
+  const at = "2026-01-01T00:00:00.000Z";
+  const call = (id: string, name: string) => ({
+    type: "tool_call" as const,
+    id,
+    name,
+    input: {},
+  });
+  const journaled: Parameters<typeof toOpenAIChatInput>[0] = [
+    {
+      id: "a1",
+      role: "assistant",
+      createdAt: at,
+      content: [
+        call("shot-1", "screenshot"),
+        call("read-1", "read"),
+        call("shot-2", "screenshot"),
+      ],
+    },
+    // The loop journals one tool message per result.
+    {
+      id: "t1",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "shot-1",
+          name: "screenshot",
+          isError: false,
+          content: [
+            { type: "text", text: "captured 1x1" },
+            { type: "image", artifact: ref },
+            { type: "text", text: "and a second view" },
+            { type: "image", artifact: ref, alt: "the login page" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "t2",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "read-1",
+          name: "read",
+          isError: false,
+          content: [{ type: "text", text: "file contents" }],
+        },
+      ],
+    },
+    {
+      id: "t3",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "shot-2",
+          isError: false,
+          content: [{ type: "image", artifact: ref }],
+        },
+      ],
+    },
+    {
+      id: "u1",
+      role: "user",
+      createdAt: at,
+      content: [{ type: "text", text: "what do you see?" }],
+    },
+    { id: "a2", role: "assistant", createdAt: at, content: [call("s3", "s")] },
+    {
+      id: "t4",
+      role: "tool",
+      createdAt: at,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "s3",
+          name: "s",
+          isError: true,
+          content: [{ type: "image", artifact: ref }],
+        },
+      ],
+    },
+  ];
+  const resolved = await inlineArtifactBytes(journaled, artifacts);
+  const before = structuredClone(resolved);
+
+  // The default is unchanged: an image in a tool result does not encode.
+  for (const options of [{}, { toolResultImages: "reject" as const }]) {
+    assert.throws(
+      () => toOpenAIChatInput(resolved, options),
+      /cannot place an image in a tool result.*toolResultImages: "relay"/,
+    );
+  }
+
+  const wire = toOpenAIChatInput(resolved, { toolResultImages: "relay" });
+  assert.deepEqual(resolved, before);
+  assert.deepEqual(
+    wire.map((message) => message.role),
+    [
+      "assistant",
+      "tool",
+      "tool",
+      "tool",
+      "user",
+      "user",
+      "assistant",
+      "tool",
+      "user",
+    ],
+  );
+  // Each tool message still answers its own call, as text, and says where
+  // its images went. No user message splits the three results of one turn.
+  assert.deepEqual(wire.slice(1, 4), [
+    {
+      role: "tool",
+      tool_call_id: "shot-1",
+      content: [
+        "captured 1x1",
+        "[image 1: attached to the following user message]",
+        "and a second view",
+        "[image 2: attached to the following user message]",
+      ].join("\n"),
+    },
+    { role: "tool", tool_call_id: "read-1", content: "file contents" },
+    {
+      role: "tool",
+      tool_call_id: "shot-2",
+      content: "[image 3: attached to the following user message]",
+    },
+  ]);
+  const image = { type: "image_url", image_url: { url } };
+  assert.deepEqual(wire[4], {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "Image 1 from the result of tool call shot-1 (screenshot):",
+      },
+      image,
+      {
+        type: "text",
+        text: "Image 2 from the result of tool call shot-1 (screenshot), described as: the login page",
+      },
+      image,
+      { type: "text", text: "Image 3 from the result of tool call shot-2:" },
+      image,
+    ],
+  });
+  // The user's own message follows untouched; numbering restarts per turn,
+  // and a relay at the very end of the list is not lost.
+  assert.deepEqual(wire[5], { role: "user", content: "what do you see?" });
+  assert.deepEqual(wire.slice(7), [
+    {
+      role: "tool",
+      tool_call_id: "s3",
+      content: "[image 1: attached to the following user message]",
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Image 1 from the result of tool call s3 (s):" },
+        image,
+      ],
+    },
+  ]);
+
+  // imageDetail and cache hints apply to the relayed message like any other.
+  const tuned = toOpenAIChatInput(resolved, {
+    toolResultImages: "relay",
+    imageDetail: "low",
+    cache: { tail: "short" },
+  });
+  const last = tuned.at(-1)!.content as Array<Record<string, unknown>>;
+  assert.deepEqual(last, [
+    {
+      type: "text",
+      text: "Image 1 from the result of tool call s3 (s):",
+      cache_control: { type: "ephemeral" },
+    },
+    { type: "image_url", image_url: { url, detail: "low" } },
+  ]);
+
+  // An image whose bytes were never resolved cannot be relayed. It fails
+  // loudly, or is described on request; it is never dropped.
+  assert.throws(
+    () => toOpenAIChatInput(journaled, { toolResultImages: "relay" }),
+    /relayed only once inlineArtifactBytes\(\) has resolved its bytes/,
+  );
+  const described = toOpenAIChatInput(journaled, {
+    toolResultImages: "relay",
+    unencodable: "describe",
+  });
+  assert.deepEqual(
+    described.map((message) => message.role),
+    ["assistant", "tool", "tool", "tool", "user", "assistant", "tool"],
+  );
+  assert.equal(described[3]!.content, `[unencodable image block: ${ref.uri}]`);
+
+  // With no image in any tool result the option changes nothing.
+  const textOnly = resolved.filter(
+    (message) => !["t1", "t3", "t4", "a2"].includes(message.id),
+  );
+  assert.deepEqual(
+    toOpenAIChatInput(textOnly, { toolResultImages: "relay" }),
+    toOpenAIChatInput(textOnly),
+  );
+
+  // Fail loud on a value the encoder does not know, and on an encoder that
+  // does not have the option.
+  assert.throws(
+    () =>
+      toOpenAIChatInput(resolved, {
+        toolResultImages: "user" as unknown as "relay",
+      }),
+    /toolResultImages must be "reject" or "relay"/,
+  );
+  assert.throws(
+    () =>
+      toOpenAIInput(resolved, {
+        toolResultImages: "relay",
+      } as Parameters<typeof toOpenAIInput>[1]),
+    /toOpenAIInput does not relay tool-result images/,
+  );
+  assert.throws(
+    () => toOpenAIInput(resolved),
+    /relay tool-produced images as a user message/,
+  );
+});

@@ -85,17 +85,58 @@ synchronous and cannot read the artifact store, so resolve the bytes first with
 encoders emit as a provider image payload. Call it in the `ModelInvoker` before
 encoding.
 
-Where an image may appear differs by provider, and the encoders follow each
-API's real rules:
+Where an image may appear differs by API. What each API's documentation
+says about an image inside a tool result, checked on 2026-12-05:
 
-- **Anthropic** accepts an image inside `tool_result` content and inside user
-  messages. A tool that returns an image is passed straight back to the model
-  after inlining — no restructuring needed.
-- **OpenAI Chat Completions and Responses** cannot place an image in a tool
-  message. The tool result must stay text, and the image is relayed as a
-  following `user` message, where inlining produces an `image_url` (Chat) or
-  `input_image` (Responses) content part. Attempting to encode an image inside
-  an OpenAI tool result throws with that guidance.
+| API                     | Image inside a tool result?                                                                                                                                                                                                                                        | What the kernel's encoder does                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Anthropic Messages      | Yes. `tool_result` content is a string or a list of `text`, `image`, `document`, or `search_result` blocks ([handle tool calls](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls))                                                  | `toAnthropicInput()` emits the image in the `tool_result`                                |
+| OpenAI Responses        | Yes. A `function_call_output` is normally a string; a function that returns images or files may pass an array of image or file objects instead ([function calling](https://developers.openai.com/api/docs/guides/function-calling))                                | `toOpenAIInput()` does not emit that array form; an image in a tool result throws        |
+| OpenAI Chat Completions | No. A tool message's `content` is a string or an array of content parts, and for tool messages only text parts are supported ([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create))                 | `toOpenAIChatInput()` throws by default; `toolResultImages: "relay"` relays the image    |
+| OpenRouter              | No, by its request schema: a tool message's `content` is typed as a string, and content parts are for the user role ([API overview](https://openrouter.ai/docs/api/reference/overview)). The kernel makes no claim about what an individual upstream model accepts | The same encoder and option as Chat Completions, which is the wire shape OpenRouter uses |
+
+The encoders place an image in a user message for every one of them:
+inlining produces an `image` block (Anthropic), an `image_url` part (Chat
+Completions and OpenRouter), or an `input_image` part (Responses).
+
+#### Relaying tool-result images on Chat Completions
+
+Because a Chat Completions tool message carries text only, a tool that
+returns an image needs its result split: the text stays in the tool message
+and the image follows in a user message. `toOpenAIChatInput()` does this when
+asked:
+
+```ts
+const messages = await inlineArtifactBytes(context.messages, artifacts);
+const wire = toOpenAIChatInput(messages, { toolResultImages: "relay" });
+```
+
+- Each tool result still becomes its own `role: "tool"` message. Its text
+  blocks are kept in order, and each image is replaced, in place, by a marker:
+  `[image 1: attached to the following user message]`.
+- The images are attached to one `user` message placed after the **last**
+  tool message of that turn. Chat Completions requires every tool message
+  answering an assistant turn to follow it directly, so nothing is inserted
+  between them. Each image is preceded by a text part naming it:
+  `Image 1 from the result of tool call call_7 (screenshot):`, with
+  `, described as: <alt>` in place of the colon when the block has `alt`
+  text.
+- Numbers start at 1 for each relayed message and match the markers.
+- `imageDetail` applies to relayed images, and a `cache.tail` breakpoint can
+  land on the relayed message, as with any user message.
+- An image whose bytes were not resolved cannot be relayed. It throws, or
+  becomes an `[unencodable image block: …]` placeholder under
+  `unencodable: "describe"`. Call `inlineArtifactBytes()` first.
+- With no image in any tool result, the output is the same as without the
+  option.
+
+The relayed user message exists only on the wire. It is not journaled, so
+the journal still records one tool result per call and the same journal
+encodes for Anthropic with the image inside the `tool_result`. The option
+is `"reject"` when omitted, which is the behavior of earlier versions: the
+encode throws with guidance. `toOpenAIInput()` has no relay and throws
+`TypeError` if given the option; relaying by hand for the Responses API
+still works, and emitting its array output form is not implemented.
 
 Files follow the same reference model; there is no built-in provider mapping
 for file blocks yet, so they stay unencodable (or `describe` placeholders)
@@ -113,6 +154,8 @@ needed; `"high"` forces full tiling. Anthropic has no equivalent knob, so
 OpenRouter and most OpenAI-compatible endpoints: assistant tool calls become
 `tool_calls` entries with JSON-string arguments, and each canonical tool
 result becomes its own `role: "tool"` message keyed by `tool_call_id`.
+A tool result that carries an image needs
+[`toolResultImages: "relay"`](#relaying-tool-result-images-on-chat-completions).
 `toOpenAIChatTools()` encodes `ToolDefinition`s for the same requests, and
 `toAnthropicTools()` encodes them for the Anthropic Messages `tools` array.
 Reasoning blocks have no Chat Completions input form and follow the
