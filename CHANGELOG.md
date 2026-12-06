@@ -21,6 +21,13 @@ did in 0.3.0 and every encoder's output is the same.
   adapter authors. `checkSessionCatalog()` checks the listing of an adapter
   that has one and otherwise reports a check with the new
   `ConformanceCheck.skipped` and `note` fields instead of passing silently.
+- **OpenRouter response metadata**
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#normalization)).
+  `fromOpenAIChatCompletion()` records the response's top-level `provider`
+  as the new optional `ModelTelemetry.upstreamProvider`, and
+  `usage.cost_details` as `telemetry.providerMetadata.costDetails`. Both
+  were previously only in the raw snapshot. `costUsd` is unchanged. The loop
+  rejects a response whose `upstreamProvider` is not a string.
 
 ### Fixed
 

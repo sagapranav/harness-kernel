@@ -12,7 +12,7 @@ the guide that specifies the behavior.
 - `ReasoningBlock` / `ReasoningDetail` — model reasoning; `details` preserves provider-native `reasoning_details` (signatures/encrypted content) verbatim for lossless, must-return round-trip.
 - `ArtifactRef` — SHA-256 content address (`sha256`, `uri`, `bytes`, `mediaType`).
 - `ToolDefinition`, `ProviderRef`, `ImmutableRunConfig` — versioned run configuration.
-- `NormalizedModelResponse`, `ModelTelemetry`, `TokenUsage`, `ModelStopReason` — normalized model output.
+- `NormalizedModelResponse`, `ModelTelemetry`, `TokenUsage`, `ModelStopReason` — normalized model output; `ModelTelemetry.upstreamProvider` is the upstream an aggregator says served the call (docs/PROVIDERS.md).
 - `InputTokenAccounting`, `CacheWriteDetail` — whether `TokenUsage.inputTokens` contains cached tokens (`cache_inclusive` | `cache_exclusive`), and one cache write by lifetime; `TokenUsage` carries them as optional `inputAccounting` and `cacheWrites` (docs/CACHING.md).
 - `ModelStreamEvent` — incremental model output deltas for live projections (text, reasoning, tool-call deltas, completion).
 - `JournalEvent`, `AppendEventInput`, `EventCategory` — event envelope.
@@ -81,7 +81,7 @@ the guide that specifies the behavior.
 
 ## `…/providers` — OpenAI/Anthropic adapters
 
-- `fromOpenAIResponse`, `fromOpenAIChatCompletion`, `fromAnthropicMessage` — normalize provider payloads (options: `preserveRawResponse`, `rawArtifact`, `preserveProviderMetadata`, `runtime`).
+- `fromOpenAIResponse`, `fromOpenAIChatCompletion`, `fromAnthropicMessage` — normalize provider payloads (options: `preserveRawResponse`, `rawArtifact`, `preserveProviderMetadata`, `runtime`); the Chat Completions normalizer records OpenRouter's `provider` as `telemetry.upstreamProvider` and `usage.cost_details` as `telemetry.providerMetadata.costDetails`.
 - `toOpenAIInput`, `toAnthropicInput` — encode canonical messages to wire shapes; consecutive tool messages merge into one Anthropic user message.
 - `toOpenAIChatInput`, `toOpenAIChatTools` — encode messages and tool definitions for Chat Completions / OpenRouter requests.
 - `toAnthropicTools(tools, options?)` — encode tool definitions for the Anthropic Messages `tools` array, in the given order.

@@ -214,6 +214,14 @@ export interface ModelTelemetry {
   retries?: number;
   costUsd?: number;
   servedModel?: string;
+  /**
+   * The upstream that served the call, when the response came through an
+   * aggregator that names it: OpenRouter's top-level `provider`, for example
+   * `"Anthropic"` or `"Google"`, recorded exactly as reported. `provider`
+   * stays the adapter that normalized the response. Absent when the response
+   * did not say, which is not the same as "served by `provider` itself".
+   */
+  upstreamProvider?: string;
   providerMetadata?: Metadata;
 }
 

@@ -244,6 +244,13 @@ response the loop rejected as a protocol error gains `responseTelemetry`,
 the response's real telemetry when that part is sound and `null` when it is
 not. `telemetry` keeps the zero placeholder older readers expect.
 
+`model.call.completed`, from 0.3.1: `telemetry` may carry
+`upstreamProvider`, the upstream an aggregator says served the call, and
+`telemetry.providerMetadata.costDetails`, OpenRouter's cost breakdown. Both
+are optional and are written by `fromOpenAIChatCompletion()` only when the
+response reports them ([PROVIDERS.md](PROVIDERS.md#normalization)). The loop
+rejects a response whose `upstreamProvider` is present and not a string.
+
 `run.completed`:
 
 - A `checkpointed` outcome gains `awaiting: "authorization"` and

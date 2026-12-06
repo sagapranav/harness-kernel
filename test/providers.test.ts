@@ -7,9 +7,11 @@ import {
   fromOpenAIResponse,
   inlineArtifactBytes,
   MemoryArtifactStore,
+  MemoryJournalStore,
   nowIso,
   ProviderEncodingError,
   REASONING_DETAIL_DELTA_FIELDS,
+  runAgentLoop,
   sseJsonEvents,
   toAnthropicInput,
   toOpenAIChatInput,
@@ -1301,4 +1303,156 @@ test("reasoning detail fragments merge by index and type and never lose a field"
       }),
     /must be an array of strings/,
   );
+});
+
+test("OpenRouter's upstream provider and cost breakdown are kept, and costUsd is unchanged", async () => {
+  const costDetails = {
+    upstream_inference_cost: 0.0119,
+    upstream_inference_prompt_cost: 0.0042,
+    upstream_inference_completions_cost: 0.0077,
+    server_tool_cost: null,
+  };
+  const raw = {
+    id: "gen-cost-1",
+    provider: "Anthropic",
+    model: "anthropic/claude-sonnet-4.5",
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: { role: "assistant", content: "ok" },
+      },
+    ],
+    usage: {
+      prompt_tokens: 1400,
+      completion_tokens: 510,
+      cost: 0.0123,
+      is_byok: false,
+      cost_details: costDetails,
+    },
+  };
+  const { telemetry } = fromOpenAIChatCompletion(raw, {
+    model: "anthropic/claude-sonnet-4.5",
+  });
+  assert.equal(telemetry.upstreamProvider, "Anthropic");
+  // `provider` still names the adapter, so cache accounting is unaffected.
+  assert.equal(telemetry.provider, "openai-chat");
+  assert.equal(telemetry.servedModel, "anthropic/claude-sonnet-4.5");
+  assert.deepEqual(telemetry.providerMetadata, {
+    object: "chat.completion",
+    costDetails,
+  });
+  // The price is still `usage.cost`, not a figure from the breakdown.
+  assert.equal(telemetry.costUsd, 0.0123);
+
+  // The same facts survive a streamed response.
+  const accumulator = createChatCompletionStreamAccumulator();
+  accumulator.push({
+    id: "gen-cost-1",
+    provider: "Anthropic",
+    model: "anthropic/claude-sonnet-4.5",
+    choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }],
+  });
+  accumulator.push({
+    id: "gen-cost-1",
+    provider: "Anthropic",
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    usage: raw.usage,
+  });
+  const streamed = fromOpenAIChatCompletion(accumulator.response(), {
+    model: "anthropic/claude-sonnet-4.5",
+  }).telemetry;
+  assert.deepEqual(streamed, telemetry);
+
+  // A response that says neither has neither field: absent, not empty.
+  const plain = fromOpenAIChatCompletion(
+    {
+      id: "chat_2",
+      model: "compat-model",
+      choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+      usage: { prompt_tokens: 7, completion_tokens: 3 },
+    },
+    { model: "compat-model" },
+  ).telemetry;
+  assert.deepEqual(plain, {
+    provider: "openai-chat",
+    model: "compat-model",
+    latencyMs: 0,
+    stopReason: "end",
+    usage: {
+      inputTokens: 7,
+      outputTokens: 3,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+    },
+    providerMetadata: {},
+    servedModel: "compat-model",
+    requestId: "chat_2",
+  });
+  // Values of the wrong shape are not recorded as if they were facts.
+  const odd = fromOpenAIChatCompletion(
+    {
+      provider: { name: "x" },
+      choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, cost_details: "n/a" },
+    },
+    { model: "m" },
+  );
+  assert.equal("upstreamProvider" in odd.telemetry, false);
+  assert.deepEqual(odd.telemetry.providerMetadata, {});
+  // The exact response, wrong shapes included, is still in the snapshot.
+  assert.deepEqual(
+    (odd.providerSnapshot?.raw as { provider: unknown }).provider,
+    { name: "x" },
+  );
+
+  // The loop journals the upstream with the call and rejects a malformed one.
+  const run = async (upstreamProvider: unknown) => {
+    const journal = new MemoryJournalStore();
+    const outcome = await runAgentLoop({
+      sessionId: "upstream",
+      config: {
+        id: "c",
+        version: 1,
+        createdAt: nowIso(),
+        provider: { provider: "openai-chat", model: "m" },
+        tools: [],
+      },
+      journal,
+      model: {
+        invoke: async () => ({
+          message: {
+            id: "m1",
+            role: "assistant",
+            createdAt: nowIso(),
+            content: [{ type: "text", text: "ok" }],
+          },
+          telemetry: { ...telemetry, upstreamProvider } as typeof telemetry,
+        }),
+      },
+      actions: {
+        execute: async () => {
+          throw new Error("no tools");
+        },
+      },
+    });
+    const completed = (await journal.read("upstream")).find(
+      (event) => event.type === "model.call.completed",
+    );
+    return { outcome, data: completed!.data };
+  };
+  const good = await run("Anthropic");
+  assert.equal(good.outcome.status, "completed");
+  assert.equal(
+    (good.data.telemetry as { upstreamProvider?: string }).upstreamProvider,
+    "Anthropic",
+  );
+  const bad = await run(42);
+  assert.deepEqual(bad.outcome, {
+    status: "failed",
+    turns: 1,
+    error: "model telemetry upstreamProvider must be a string",
+  });
 });

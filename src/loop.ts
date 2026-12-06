@@ -622,7 +622,7 @@ function telemetryProtocolError(value: unknown): string | null {
   ) {
     return "model telemetry costUsd must be a non-negative finite number";
   }
-  for (const key of ["requestId", "servedModel"]) {
+  for (const key of ["requestId", "servedModel", "upstreamProvider"]) {
     if (telemetry[key] !== undefined && typeof telemetry[key] !== "string") {
       return `model telemetry ${key} must be a string`;
     }

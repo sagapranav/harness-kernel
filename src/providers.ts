@@ -606,7 +606,15 @@ export function fromOpenAIChatCompletion(
         cacheWriteTokens: tokenCount(promptDetails.cache_write_tokens),
         reasoningTokens: tokenCount(completionDetails.reasoning_tokens),
       },
-      providerMetadata: compactProviderTelemetry(root),
+      providerMetadata: {
+        ...compactProviderTelemetry(root),
+        // OpenRouter's breakdown of the cost (upstream inference cost and
+        // the like), kept exactly as reported. `costUsd` stays `usage.cost`.
+        ...(typeof usage.cost_details === "object" &&
+        usage.cost_details !== null
+          ? { costDetails: usage.cost_details }
+          : {}),
+      },
       // OpenRouter reports the request cost inside usage.
       ...(typeof usage.cost === "number" &&
       Number.isFinite(usage.cost) &&
@@ -614,6 +622,11 @@ export function fromOpenAIChatCompletion(
         ? { costUsd: usage.cost }
         : {}),
       ...optionalString("servedModel", string(root.model)),
+      // An aggregator names the upstream that served the call at the top
+      // level of the response (OpenRouter: `"provider": "Anthropic"`).
+      ...(typeof root.provider === "string" && root.provider.length > 0
+        ? { upstreamProvider: root.provider }
+        : {}),
       ...optionalString("requestId", options.requestId ?? string(root.id)),
     },
   };

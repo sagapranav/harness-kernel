@@ -224,7 +224,8 @@ Each rule is short. The reason is in the linked document.
 - Preserve stable semantic content as canonical blocks.
 - Preserve unsupported content as a `provider` block or artifact.
 - Record requested model, served model, usage, request ID, latency, stop reason,
-  and provider errors where available.
+  and provider errors where available, and the upstream provider when the
+  response comes through an aggregator that names it.
 - Say what `inputTokens` contains: use a built-in provider name or set
   `usage.inputAccounting` to `cache_inclusive` or `cache_exclusive`.
 - Either honour `cache` hints in the encoder or throw when given them.

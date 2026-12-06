@@ -32,6 +32,25 @@ OpenRouter: it reads the `reasoning` field OpenRouter uses (alongside
 DeepSeek-style `reasoning_content`) and records OpenRouter's `usage.cost` as
 `telemetry.costUsd`, which the built-in telemetry projection aggregates.
 
+Two more OpenRouter response fields are kept on the telemetry, so they reach
+the journal with the call instead of living only in the raw snapshot:
+
+| Response field       | Recorded as                              | Meaning                                                              |
+| -------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
+| top-level `provider` | `telemetry.upstreamProvider`             | The upstream that served the call, e.g. `"Anthropic"`, as reported   |
+| `usage.cost_details` | `telemetry.providerMetadata.costDetails` | The cost breakdown object, verbatim (`upstream_inference_cost`, ...) |
+
+`telemetry.provider` is still the adapter name, `"openai-chat"`, because that
+is what identifies the input-token accounting ([CACHING.md](CACHING.md)).
+`upstreamProvider` is absent when the response has no `provider` string;
+absence means "not reported", not "served by the endpoint itself". Neither
+field changes `costUsd`, which is `usage.cost` and nothing else: the
+breakdown is recorded, not added up. OpenRouter documents `cost` as the
+total charged to the account and `cost_details.upstream_inference_cost` as
+what the upstream provider charged
+([usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting));
+which of the two is the host's spend is the host's call.
+
 ## Encoding
 
 `toOpenAIInput()` emits Responses API input Items. Assistant output messages,
@@ -226,7 +245,8 @@ still throw under either setting.
 
 1. Normalize provider output into canonical blocks.
 2. Preserve the exact raw response or an artifact reference.
-3. Carry requested and served model identities separately.
+3. Carry requested and served model identities separately, and set
+   `upstreamProvider` when the response names the upstream that served it.
 4. Distinguish end, tool use, length, pause, refusal, cancellation, and error.
 5. Record cache-read, cache-write, and reasoning usage separately, and say
    whether `inputTokens` contains the cached tokens: set
