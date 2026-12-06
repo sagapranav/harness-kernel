@@ -235,6 +235,21 @@ function placeholder(block: ContentBlock): string {
     : `[unencodable ${label}: ${ref.uri}]`;
 }
 
+const MALFORMED_BLOCK = "[unencodable malformed block]";
+
+/**
+ * projectContext() tolerates a content entry that is not a block, so the
+ * export must too. Such an entry becomes a named text placeholder.
+ */
+function safeBlocks(content: unknown): ContentBlock[] {
+  if (!Array.isArray(content)) return [];
+  return content.map((block): ContentBlock =>
+    isRecord(block) && typeof block.type === "string"
+      ? (block as unknown as ContentBlock)
+      : { type: "text", text: MALFORMED_BLOCK },
+  );
+}
+
 interface Converted {
   content: AtifContent;
   artifacts: ArtifactRef[];
@@ -246,13 +261,13 @@ interface Converted {
  * text placeholder that names it, so nothing disappears without a trace.
  */
 function convertContent(
-  blocks: ContentBlock[],
+  content: unknown,
   artifactPath: (artifact: ArtifactRef) => string,
 ): Converted {
   const parts: AtifContentPart[] = [];
   const artifacts: ArtifactRef[] = [];
-  for (const block of blocks) {
-    if (block.type === "text") {
+  for (const block of safeBlocks(content)) {
+    if (block.type === "text" && typeof block.text === "string") {
       parts.push({ type: "text", text: block.text });
       continue;
     }
@@ -299,6 +314,16 @@ interface StepDraft {
   anchor: number;
 }
 
+/** Where the current result of one tool call sits in the trajectory. */
+interface ResultSlot {
+  results: AtifObservationResult[];
+  index: number;
+  /** Whether the result came from inherited (copied) context. */
+  copied: boolean;
+  /** Whether it sits in the step of its call, under `source_call_id`. */
+  attached: boolean;
+}
+
 interface Origin {
   timestamp?: string;
   eventId?: string;
@@ -338,8 +363,16 @@ function stepMetrics(calls: ModelTelemetry[]): AtifMetrics {
   }
   const output = defined("outputTokens");
   if (output.length === calls.length) metrics.completion_tokens = sum(output);
+  // cached_tokens is defined as a subset of prompt_tokens, so it is only
+  // meaningful beside one.
   const cached = defined("cacheReadTokens");
-  if (cached.length > 0) metrics.cached_tokens = sum(cached);
+  if (cached.length > 0) {
+    if (metrics.prompt_tokens === undefined) {
+      extra.reported_cache_read_tokens = sum(cached);
+    } else {
+      metrics.cached_tokens = sum(cached);
+    }
+  }
   const costs = calls.map((call) => call.costUsd).filter(finite);
   if (costs.length > 0) metrics.cost_usd = sum(costs);
 
@@ -510,6 +543,8 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
 
   const drafts: StepDraft[] = [];
   const callSteps = new Map<string, StepDraft>();
+  const resultSlots = new Map<string, ResultSlot>();
+  const supersededCompactions: Extra[] = [];
   const pendingCalls = new Map<string, ModelTelemetry[]>();
   const omitted: Record<string, number> = {};
   const runOutcomes: unknown[] = [];
@@ -553,7 +588,7 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
   ): void => {
     const converted = convertContent(block.content, artifactPath);
     const metadata = record(message.metadata);
-    const extra = kernelExtra({
+    const fields: Extra = {
       ...origin(from),
       is_error: block.isError,
       ...(typeof metadata.status === "string"
@@ -565,57 +600,69 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
       ...(converted.artifacts.length === 0
         ? {}
         : { artifacts: converted.artifacts }),
-    });
-    const owner = callSteps.get(block.toolCallId);
-    if (owner === undefined) {
-      // A result whose call is not in this trajectory cannot use
-      // source_call_id, which must name a tool call of the same step.
-      push(
-        {
-          source: "system",
-          message: "",
-          observation: {
-            results: [
-              {
-                content: converted.content,
-                extra: kernelExtra({
-                  ...record(extra[ATIF_EXTRA_KEY]),
-                  tool_call_id: block.toolCallId,
-                }),
-              },
-            ],
-          },
-        },
-        from,
-        {},
-      );
-      return;
-    }
-    const result: AtifObservationResult = {
+    };
+    const attachedResult: AtifObservationResult = {
       source_call_id: block.toolCallId,
       content: converted.content,
-      extra,
+      extra: kernelExtra(fields),
     };
-    const results = (owner.step.observation ??= { results: [] }).results;
-    const prior = results.findIndex(
-      (candidate) => candidate.source_call_id === block.toolCallId,
-    );
+    // Without source_call_id the call is named under `extra` instead.
+    const standaloneResult: AtifObservationResult = {
+      content: converted.content,
+      extra: kernelExtra({ ...fields, tool_call_id: block.toolCallId }),
+    };
+
     // A reconciled action records a second result for the same call. As in
-    // the projected context, the latest one stands.
-    if (prior >= 0) results[prior] = result;
-    else results.push(result);
+    // the projected context, the latest one stands. An inherited result is
+    // never overwritten by one of this session's own.
+    const prior = resultSlots.get(block.toolCallId);
+    if (prior !== undefined && prior.copied === from.copied) {
+      prior.results[prior.index] = prior.attached
+        ? attachedResult
+        : standaloneResult;
+      return;
+    }
+
+    // source_call_id must name a tool call of the same step. A result can
+    // join its call's step unless the call is absent from the trajectory, or
+    // the call is inherited context and the result is this session's own:
+    // copied steps are filtered out by consumers, and the result is new work.
+    const owner = callSteps.get(block.toolCallId);
+    if (
+      owner !== undefined &&
+      (owner.step.is_copied_context === true) === from.copied
+    ) {
+      const results = (owner.step.observation ??= { results: [] }).results;
+      results.push(attachedResult);
+      resultSlots.set(block.toolCallId, {
+        results,
+        index: results.length - 1,
+        copied: from.copied,
+        attached: true,
+      });
+      return;
+    }
+    const results = [standaloneResult];
+    push(
+      { source: "system", message: "", observation: { results } },
+      from,
+      owner === undefined ? {} : { answers_copied_tool_call: true },
+    );
+    resultSlots.set(block.toolCallId, {
+      results,
+      index: 0,
+      copied: from.copied,
+      attached: false,
+    });
   };
 
   const addMessage = (message: CanonicalMessage, from: Origin): void => {
+    const content = safeBlocks(message.content);
     if (message.role === "assistant") {
-      const reasoning = message.content.filter(
-        (block) => block.type === "reasoning",
-      );
-      const calls = message.content.filter(
-        (block) => block.type === "tool_call",
-      );
+      const reasoning = content.filter((block) => block.type === "reasoning");
+      const calls = content.filter((block) => block.type === "tool_call");
       const converted = convertContent(
-        message.content.filter(
+        content.filter(
           (block) => block.type !== "reasoning" && block.type !== "tool_call",
         ),
         artifactPath,
@@ -679,7 +726,7 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
     }
 
     const rest: ContentBlock[] = [];
-    for (const block of message.content) {
+    for (const block of content) {
       if (
         block.type === "tool_result" &&
         (message.role === "tool" || message.role === "user")
@@ -740,6 +787,30 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
     });
   }
 
+  // projectContext() applies the compaction journaled last. When a later
+  // compaction summarizes through an EARLIER event than a previous one, its
+  // step lands before the previous one's, and a consumer applying "replace"
+  // boundaries in step order would end on the wrong summary. Such an
+  // overridden compaction gets no step.
+  const compactions = new Map<
+    number,
+    NonNullable<ReturnType<typeof validCompaction>>
+  >();
+  events.forEach((event, index) => {
+    if (event.type !== EVENT_TYPES.contextCompacted) return;
+    const compaction = validCompaction(session.id, events, index);
+    if (compaction !== null) compactions.set(index, compaction);
+  });
+  const overriddenBy = (index: number): JournalEvent | undefined => {
+    const boundary = compactions.get(index)!.boundarySequence;
+    for (const [later, compaction] of compactions) {
+      if (later > index && compaction.boundarySequence < boundary) {
+        return events[later]!;
+      }
+    }
+    return undefined;
+  };
+
   events.forEach((event, index) => {
     const data = record(event.data);
     const from = (message: CanonicalMessage): Origin => ({
@@ -768,10 +839,23 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
       return;
     }
     if (event.type === EVENT_TYPES.contextCompacted) {
-      const compaction = validCompaction(session.id, events, index);
-      if (compaction === null) {
+      const compaction = compactions.get(index);
+      if (compaction === undefined) {
         // projectContext() ignores it too: it never changed the context.
         omit(event.type);
+        return;
+      }
+      const override = overriddenBy(index);
+      if (override !== undefined) {
+        supersededCompactions.push({
+          event_id: event.id,
+          recorded_at: event.timestamp,
+          summarizes_through_event_id: data.summarizesThroughEventId,
+          scope: compaction.scope,
+          superseded_by_event_id: override.id,
+          summary: convertContent(compaction.summary.content, artifactPath)
+            .content,
+        });
         return;
       }
       // ATIF's "replace" boundary means: after this step, the context is the
@@ -818,21 +902,22 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
     }
     if (event.type === EVENT_TYPES.childStarted) {
       const childSessionId = data.childSessionId;
-      const ref =
-        nonEmpty(childSessionId) && !completedChildren.has(childSessionId)
-          ? childRef(childSessionId)
-          : undefined;
-      if (ref === undefined) {
+      if (!nonEmpty(childSessionId) || completedChildren.has(childSessionId)) {
+        // The completion step carries the link and the child's ID.
         omit(event.type);
         return;
       }
-      // A child that has not reported back still gets its reference.
+      // A child that has not reported back keeps its ID, and its reference
+      // when the caller supplied one.
+      const ref = childRef(childSessionId);
       drafts.push({
         step: {
           timestamp: event.timestamp,
           source: "system",
           message: "",
-          observation: { results: [{ subagent_trajectory_ref: ref }] },
+          ...(ref === undefined
+            ? {}
+            : { observation: { results: [{ subagent_trajectory_ref: ref }] } }),
           extra: kernelExtra({
             event_id: event.id,
             event_type: event.type,
@@ -902,23 +987,18 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
 
   const unlinked: Extra[] = [];
   for (const child of children.values()) {
-    const owner =
-      child.toolCallId === undefined
-        ? undefined
-        : callSteps.get(child.toolCallId);
-    if (owner !== undefined && !linked.has(child.sessionId)) {
-      const ref = childRef(child.sessionId)!;
-      const results = (owner.step.observation ??= { results: [] }).results;
-      const result = results.find(
-        (candidate) => candidate.source_call_id === child.toolCallId,
-      );
-      if (result === undefined) {
-        results.push({
-          source_call_id: child.toolCallId!,
-          subagent_trajectory_ref: ref,
+    if (child.toolCallId !== undefined && !linked.has(child.sessionId)) {
+      const slot = resultSlots.get(child.toolCallId);
+      const owner = callSteps.get(child.toolCallId);
+      if (slot !== undefined) {
+        slot.results[slot.index]!.subagent_trajectory_ref = childRef(
+          child.sessionId,
+        )!;
+      } else if (owner !== undefined && owner.step.is_copied_context !== true) {
+        (owner.step.observation ??= { results: [] }).results.push({
+          source_call_id: child.toolCallId,
+          subagent_trajectory_ref: childRef(child.sessionId)!,
         });
-      } else {
-        result.subagent_trajectory_ref = ref;
       }
     }
     if (!linked.has(child.sessionId)) {
@@ -934,6 +1014,11 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
     }
   }
 
+  if (drafts.length === 0) {
+    throw new Error(
+      `ATIF requires at least one step: session ${session.id} has no system prompt and no context-visible message`,
+    );
+  }
   const steps = drafts.map((draft, index): AtifStep => ({
     step_id: index + 1,
     ...draft.step,
@@ -959,7 +1044,8 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
   };
   const promptTokens = total("prompt_tokens", true);
   const completionTokens = total("completion_tokens", true);
-  const cachedTokens = total("cached_tokens", false);
+  const cachedTokens =
+    promptTokens === undefined ? undefined : total("cached_tokens", false);
   const costUsd = total("cost_usd", true);
   const cacheCreation = totalExtra("cache_creation_input_tokens");
   const reasoningTokens = totalExtra("reasoning_tokens");
@@ -1031,6 +1117,9 @@ export function toAtifTrajectory(input: AtifExportInput): AtifTrajectory {
         through_event_id: head?.id ?? null,
       },
       ...(runOutcomes.length === 0 ? {} : { run_outcomes: runOutcomes }),
+      ...(supersededCompactions.length === 0
+        ? {}
+        : { superseded_compactions: supersededCompactions }),
       ...(Object.keys(omitted).length === 0 ? {} : { omitted_events: omitted }),
       ...(unlinked.length === 0 ? {} : { unlinked_child_sessions: unlinked }),
     }),
