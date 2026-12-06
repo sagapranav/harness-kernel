@@ -1,0 +1,93 @@
+# Changelog
+
+The kernel changes by addition. Unless an entry says otherwise, existing
+events, fields, and default behavior are unchanged, and journals written by an
+earlier version read the same.
+
+## 0.3.0 — 2026-12-05
+
+Everything in this version is opt-in. With no new option set, the loop
+appends exactly the events it did in 0.2.0, and every encoder's output is
+byte-for-byte the same.
+
+### Added
+
+- **Loop guards** ([docs/GUARDS.md](docs/GUARDS.md)). Four `runAgentLoop()`
+  options:
+  - `authorizeAction` gates every tool call before `action.started`. The
+    hook returns `allow`, `deny`, or `ask`; each decision is journaled as
+    `authorization.decided`. A denied call never runs and the model sees the
+    reason. An `ask` records `authorization.requested`, holds the call behind
+    a placeholder result, and checkpoints the run until a later invocation's
+    hook answers. A hook that throws or returns a malformed decision fails
+    the run.
+  - `budget` stops before a model call once journaled cost, tokens, or
+    started actions reach a bound, appends `budget.exceeded`, and returns a
+    `limited` outcome with a `kind`. A call that cannot be priced fails the
+    run instead of counting as free. `measureBudgetUsage()` exposes the same
+    measurement.
+  - `markConfigChanges` appends `config.changed` before the first model call
+    made under a different config.
+  - `fingerprintContext` adds a fingerprint of the tools, system prompt, and
+    message history to `model.call.started`, with the first layer that
+    changed since the previous call.
+- **`/fingerprint`**: `fingerprintContext()`, `compareFingerprints()`,
+  `messageChainHash()`, and `isContextFingerprint()`.
+- **Prompt caching** ([docs/CACHING.md](docs/CACHING.md)):
+  - an optional `cache` option on `toAnthropicInput()`,
+    `toOpenAIChatInput()`, and `toOpenAIChatTools()` that places
+    `cache_control` breakpoints on the last tool, the system prompt, and the
+    tail of the messages; `toOpenAIInput()` rejects it;
+  - `toAnthropicTools()`, `cacheControl()`, and `MAX_CACHE_BREAKPOINTS`;
+  - `TokenUsage.cacheWrites` (cache writes by lifetime, read from Anthropic's
+    `usage.cache_creation`) and `TokenUsage.inputAccounting` (for adapters
+    whose provider name the kernel does not know);
+  - `cacheUsage()`, `inputTokenAccounting()`, and `telemetryCacheUsage()`,
+    which read input tokens the same way for every provider and return `null`
+    rather than guess;
+  - a `cache` section in `telemetryProjection` with session-level cache
+    health.
+- **Run record** ([docs/RECORD.md](docs/RECORD.md)). Four trace events that
+  never enter the model's context, with typed data and validating builders:
+  `environment.recorded`, `workspace.changed`, `feedback.recorded`, and
+  `evaluation.recorded`. An evaluation can record `not_evaluated`, which is
+  not a failing score. `evaluationProjection` folds feedback and verdicts
+  into counts, the latest verdict per evaluator, and an overall `passed` that
+  is `null` until something reaches a verdict.
+- **Trajectory export** ([docs/EXPORT.md](docs/EXPORT.md)).
+  `toAtifTrajectory()` converts one session into an ATIF-v1.8 document. It is
+  pure and lossy by design: it omits what the journal cannot support and
+  counts the events it left out.
+- Package subpaths `/fingerprint`, `/record`, and `/atif`.
+- [docs/SCOPE.md](docs/SCOPE.md): the test for what belongs in the kernel
+  and what belongs in a library built on it.
+- `examples/guarded-agent.ts`: the gate, a budget, the run record, the
+  evaluation projection, and an ATIF export in one session.
+
+### Changed
+
+- `telemetryProjection` is version 2. Its existing fields keep their values
+  and meaning; stored version 1 snapshots are rebuilt from the journal
+  because the new `cache` section must cover earlier calls.
+- `LoopOutcome`'s `limited` variant has an optional `kind`. A turn limit
+  reached without a `budget` configured still has none.
+- `ActionStateInspection` has two more fields, `awaitingAuthorization` and
+  `deniedWithoutResult`. Calls listed there are not in `unstartedCalls`.
+- `EVENT_TYPES` has eight more names. None of the new events is
+  context-visible.
+
+## 0.2.0 — 2026-09-12
+
+- Durable bidirectional session mailboxes: the `MailboxStore` port, memory
+  and filesystem adapters, recipient-owned delivery at turn boundaries with
+  append-before-acknowledge recovery, bounded `waitForMailbox()`, the
+  `mailbox.message.received` event, and mailbox conformance checks
+  ([docs/MAILBOX.md](docs/MAILBOX.md)).
+
+## 0.1.0 — 2026-07-23
+
+- The initial kernel: the append-only journal, context and cold projections,
+  artifacts, the agent loop with crash-boundary repair, OpenAI, Anthropic,
+  and OpenAI-compatible adapters with streaming, sessions and forks, storage
+  and runtime ports with conformance suites, the work queue, worker host and
+  fenced execution leases, and the local transcript viewer.
