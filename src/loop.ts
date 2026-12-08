@@ -699,10 +699,19 @@ export function inspectActionState(
  * journal records by call id belongs to the latest issuance of that id at
  * the time the fact was journaled, and a fact that names an invocation
  * belongs to the issuance that invocation started under.
+ *
+ * `scanToolCalls()` fills one of these per issuance. Crash repair
+ * (`scanActionState()`) and `projectToolCalls()` both read it, so the two
+ * cannot attribute a fact differently.
  */
 interface CallIssuance {
+  callId: string;
   /** Null until the message that issues the call is seen. */
   call: ToolCallBlock | null;
+  /** The `message.appended` event that issued the call, and its message. */
+  messageEventId: string;
+  messageId: string;
+  sessionId: string;
   turnId: string | null;
   /** 1 for the first issuance of this id in the journal, 2 for the next. */
   ordinal: number;
@@ -713,6 +722,36 @@ interface CallIssuance {
   denied: { decisionEventId: string; reason: string } | null;
   ask: Omit<CallHold, "requestEventId"> | null;
   openRequestEventId: string | null;
+  decisions: ToolCallDecision[];
+  requests: ToolCallAuthorizationRequest[];
+  results: ToolCallResult[];
+  /** Every invocation that started under this issuance, oldest first. */
+  invocations: ScannedInvocation[];
+  /** Every `action.completed` of those invocations, in journal order. */
+  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+}
+
+/** One invocation id, as `action.started` and `action.completed` name it. */
+interface ScannedInvocation {
+  /** The invocation as the latest event that names it carries it. */
+  invocation: ActionInvocation;
+  /** Its first `action.started` event, when the journal has one. */
+  started: { eventId: string; invocation: ActionInvocation } | null;
+  /** The `action.completed` events journaled for it, oldest first. */
+  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  /** The call it started under; null when its call id is not a string. */
+  issuance: CallIssuance | null;
+}
+
+interface ToolCallScan {
+  /** Every issued call, in source order. */
+  issued: CallIssuance[];
+  /** Every invocation, in the order each first appeared. */
+  invocations: ScannedInvocation[];
+  /** The latest receipt that names each invocation id. */
+  receipts: Map<string, ActionReceipt>;
+  /** `metadata.status` of the latest message naming each invocation id. */
+  resultInvocationStatuses: Map<string, unknown>;
 }
 
 /**
@@ -751,11 +790,11 @@ function issuedCallCounts(events: JournalEvent[]): Map<string, number> {
   return counts;
 }
 
-function scanActionState(events: JournalEvent[]): {
-  neverStarted: GatePendingCall[];
-  unresolved: ActionStateInspection["unresolved"];
-  missingResults: ActionStateInspection["missingResults"];
-} {
+/**
+ * Reads a journal once and attributes every tool-call fact to the issuance
+ * it belongs to. The one implementation of the attribution rule.
+ */
+function scanToolCalls(events: JournalEvent[]): ToolCallScan {
   // The latest issuance per call id, and every issued call in source order.
   const latest = new Map<string, CallIssuance>();
   const issued: CallIssuance[] = [];
@@ -764,7 +803,11 @@ function scanActionState(events: JournalEvent[]): {
     let issuance = latest.get(callId);
     if (issuance === undefined) {
       issuance = {
+        callId,
         call: null,
+        messageEventId: "",
+        messageId: "",
+        sessionId: "",
         turnId: null,
         ordinal: 1,
         stopReason: null,
@@ -774,6 +817,11 @@ function scanActionState(events: JournalEvent[]): {
         denied: null,
         ask: null,
         openRequestEventId: null,
+        decisions: [],
+        requests: [],
+        results: [],
+        invocations: [],
+        completions: [],
       };
       latest.set(callId, issuance);
     }
@@ -785,18 +833,25 @@ function scanActionState(events: JournalEvent[]): {
     turnId: string | null;
     stopReason: string | null;
   } | null = null;
-  const starts = new Map<string, ActionInvocation>();
-  const invocationIssuance = new Map<string, CallIssuance>();
+  const starts = new Map<string, ScannedInvocation>();
   const receipts = new Map<string, ActionReceipt>();
   const resultInvocationStatuses = new Map<string, unknown>();
-  const start = (invocation: ActionInvocation): void => {
-    starts.set(invocation.invocationId, invocation);
-    if (invocationIssuance.has(invocation.invocationId)) return;
+  const start = (invocation: ActionInvocation): ScannedInvocation => {
+    let entry = starts.get(invocation.invocationId);
+    if (entry === undefined) {
+      entry = { invocation, started: null, completions: [], issuance: null };
+      starts.set(invocation.invocationId, entry);
+    } else {
+      entry.invocation = invocation;
+    }
+    if (entry.issuance !== null) return entry;
     const callId = record(invocation.call)?.id;
-    if (typeof callId !== "string") return;
+    if (typeof callId !== "string") return entry;
     const issuance = issuanceOf(callId);
     issuance.started = true;
-    invocationIssuance.set(invocation.invocationId, issuance);
+    issuance.invocations.push(entry);
+    entry.issuance = issuance;
+    return entry;
   };
 
   for (const event of events) {
@@ -806,9 +861,29 @@ function scanActionState(events: JournalEvent[]): {
       // `ask` holds the call from the moment it is journaled, before its
       // request event exists, until a later allow or deny answers it.
       if (typeof data.callId !== "string") continue;
+      if (
+        data.decision !== "allow" &&
+        data.decision !== "deny" &&
+        data.decision !== "ask"
+      ) {
+        continue;
+      }
       const issuance = issuanceOf(data.callId);
+      const request = record(data.request);
+      issuance.decisions.push({
+        eventId: event.id,
+        decision: data.decision,
+        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+        ...(typeof data.grant === "string" ? { grant: data.grant } : {}),
+        ...(request === null ? {} : { request }),
+        ...(typeof data.invocationId === "string"
+          ? { invocationId: data.invocationId }
+          : {}),
+        ...(typeof data.idempotencyKey === "string"
+          ? { idempotencyKey: data.idempotencyKey }
+          : {}),
+      });
       if (data.decision === "ask") {
-        const request = record(data.request);
         issuance.ask = {
           decisionEventId: event.id,
           ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
@@ -821,14 +896,23 @@ function scanActionState(events: JournalEvent[]): {
           decisionEventId: event.id,
           reason: typeof data.reason === "string" ? data.reason : "",
         };
-      } else if (data.decision === "allow") {
+      } else {
         issuance.ask = null;
         issuance.openRequestEventId = null;
       }
     } else if (event.type === EVENT_TYPES.authorizationRequested) {
-      if (typeof data.callId === "string") {
-        issuanceOf(data.callId).openRequestEventId = event.id;
-      }
+      if (typeof data.callId !== "string") continue;
+      const issuance = issuanceOf(data.callId);
+      const request = record(data.request);
+      issuance.requests.push({
+        eventId: event.id,
+        ...(typeof data.decisionEventId === "string"
+          ? { decisionEventId: data.decisionEventId }
+          : {}),
+        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+        ...(request === null ? {} : { request }),
+      });
+      issuance.openRequestEventId = event.id;
     } else if (event.type === EVENT_TYPES.messageAppended) {
       const message =
         typeof data.message === "object" && data.message !== null
@@ -837,9 +921,10 @@ function scanActionState(events: JournalEvent[]): {
       if (message !== null && Array.isArray(message.content)) {
         // A placeholder keeps the transcript paired while a call awaits
         // authorization; it is not the call's result.
-        const placeholder =
-          message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
+        const status = message.metadata?.status;
+        const placeholder = status === AWAITING_AUTHORIZATION_STATUS;
         const invocationId = message.metadata?.invocationId;
+        const messageId = typeof message.id === "string" ? message.id : "";
         const issuedStopReason =
           completedCall !== null && completedCall.turnId === event.turnId
             ? completedCall.stopReason
@@ -862,6 +947,9 @@ function scanActionState(events: JournalEvent[]): {
               issuance = issuanceOf(block.id);
             }
             issuance.call = block as unknown as ToolCallBlock;
+            issuance.messageEventId = event.id;
+            issuance.messageId = messageId;
+            issuance.sessionId = event.sessionId;
             issuance.turnId = event.turnId;
             issuance.ordinal = ordinal;
             issuance.stopReason = issuedStopReason;
@@ -875,10 +963,19 @@ function scanActionState(events: JournalEvent[]): {
             // invocation ran, even if the id has been issued again since.
             const issuance =
               (typeof invocationId === "string"
-                ? invocationIssuance.get(invocationId)
+                ? starts.get(invocationId)?.issuance
                 : undefined) ?? issuanceOf(block.toolCallId);
             if (placeholder) issuance.hasPlaceholder = true;
             else issuance.hasResult = true;
+            issuance.results.push({
+              eventId: event.id,
+              messageId,
+              block: block as unknown as ToolCallBlockResult,
+              status: typeof status === "string" ? status : null,
+              invocationId:
+                typeof invocationId === "string" ? invocationId : null,
+              placeholder,
+            });
           }
         }
         if (typeof invocationId === "string") {
@@ -896,17 +993,49 @@ function scanActionState(events: JournalEvent[]): {
             };
     } else if (event.type === EVENT_TYPES.actionStarted) {
       const invocation = data.invocation as ActionInvocation | undefined;
-      if (invocation?.invocationId !== undefined) start(invocation);
+      if (invocation?.invocationId !== undefined) {
+        const entry = start(invocation);
+        entry.started ??= { eventId: event.id, invocation };
+      }
     } else if (event.type === EVENT_TYPES.actionCompleted) {
       const invocation = data.invocation as ActionInvocation | undefined;
       const receipt = data.receipt as ActionReceipt | undefined;
-      if (invocation?.invocationId !== undefined) start(invocation);
-      if (receipt?.invocationId !== undefined)
+      const entry =
+        invocation?.invocationId !== undefined ? start(invocation) : null;
+      if (receipt?.invocationId !== undefined) {
         receipts.set(receipt.invocationId, receipt);
+        if (entry !== null && typeof receipt.invocationId === "string") {
+          const completion = { eventId: event.id, receipt };
+          entry.completions.push(completion);
+          entry.issuance?.completions.push(completion);
+        }
+      }
     }
   }
+  return {
+    issued,
+    invocations: [...starts.values()],
+    receipts,
+    resultInvocationStatuses,
+  };
+}
 
-  const neverStarted: GatePendingCall[] = issued
+/** A receipt that still has to be reconciled, or none at all. */
+function isUnresolvedReceipt(receipt: ActionReceipt | undefined): boolean {
+  return (
+    receipt === undefined ||
+    receipt.status === "pending" ||
+    receipt.status === "unknown"
+  );
+}
+
+function scanActionState(events: JournalEvent[]): {
+  neverStarted: GatePendingCall[];
+  unresolved: ActionStateInspection["unresolved"];
+  missingResults: ActionStateInspection["missingResults"];
+} {
+  const scan = scanToolCalls(events);
+  const neverStarted: GatePendingCall[] = scan.issued
     .filter((issuance) => !issuance.started && !issuance.hasResult)
     .map((issuance) => ({
       call: issuance.call!,
@@ -926,25 +1055,20 @@ function scanActionState(events: JournalEvent[]): {
     }));
   const unresolved: ActionStateInspection["unresolved"] = [];
   const missingResults: ActionStateInspection["missingResults"] = [];
-  for (const invocation of starts.values()) {
-    const receipt = receipts.get(invocation.invocationId);
-    if (
-      receipt === undefined ||
-      receipt.status === "pending" ||
-      receipt.status === "unknown"
-    ) {
+  for (const { invocation, issuance } of scan.invocations) {
+    const receipt = scan.receipts.get(invocation.invocationId);
+    if (receipt === undefined || isUnresolvedReceipt(receipt)) {
       unresolved.push({
         invocation,
         ...(receipt === undefined ? {} : { receipt }),
       });
     } else {
-      const projectedStatus = resultInvocationStatuses.get(
+      const projectedStatus = scan.resultInvocationStatuses.get(
         invocation.invocationId,
       );
       const hasMatchingProjection =
         projectedStatus === receipt.status ||
-        (projectedStatus === undefined &&
-          invocationIssuance.get(invocation.invocationId)?.hasResult === true);
+        (projectedStatus === undefined && issuance?.hasResult === true);
       if (!hasMatchingProjection) missingResults.push({ invocation, receipt });
     }
   }
@@ -965,10 +1089,18 @@ function scanActionState(events: JournalEvent[]): {
  *   the `malformed_call` error result. It was never run.
  * - `started`: `action.started` is journaled and no receipt is. The side
  *   effect may have happened; it must be reconciled, never run again.
- * - `succeeded`, `failed`, `pending`, `unknown`: the status of its latest
- *   receipt. `pending` and `unknown` still await reconciliation.
+ * - `succeeded`, `failed`, `pending`, `unknown`: the status of its receipt.
+ *   `pending` and `unknown` still await reconciliation.
  * - `answered`: a tool result exists with no action trace and no denial:
  *   a result the host or an importer wrote.
+ *
+ * `started`, `pending` and `unknown` are exactly the calls with an
+ * invocation that `inspectActionState()` lists as `unresolved`, the ones
+ * the loop stops for. The loop runs a call under one invocation, and then
+ * the status is simply that invocation's. A journal the loop did not write
+ * can hold several invocations of one call (`ToolCallFacts.invocations`);
+ * the status is then that of the first one still unresolved, and only when
+ * none is, that of the most recent.
  */
 export type ToolCallStatus =
   | "unstarted"
@@ -1015,6 +1147,33 @@ export interface ToolCallResult {
    * transcript paired and is not the call's result.
    */
   placeholder: boolean;
+}
+
+/**
+ * One invocation of a tool call, as `ToolCallFacts.invocations` lists it:
+ * one invocation id, with its `action.started` and its receipts.
+ */
+export interface ToolCallInvocation {
+  /** The id `action.started`, `action.completed` and the receipt share. */
+  invocationId: string;
+  /**
+   * The invocation's `action.started`, or null when the journal has only
+   * its `action.completed`.
+   */
+  started: { eventId: string; invocation: ActionInvocation } | null;
+  /** Every `action.completed` journaled for the invocation, oldest first. */
+  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  /**
+   * The receipt that stands for the invocation: the latest receipt in the
+   * journal that names its id, or null. It is the one crash repair reads.
+   */
+  receipt: ActionReceipt | null;
+  /**
+   * `started` with no receipt, otherwise the receipt's status. `started`,
+   * `pending` and `unknown` mean `inspectActionState()` lists the
+   * invocation as `unresolved`.
+   */
+  status: "started" | ActionReceipt["status"];
 }
 
 type ToolCallBlockResult = Extract<
@@ -1071,16 +1230,28 @@ export interface ToolCallFacts {
    */
   openRequestEventId: string | null;
   /**
-   * The call's `action.started`, or null when the journal has none for it.
-   * `invocation.idempotencyKey` is the key the executor was given.
+   * Every invocation the journal records for the call, in the order each
+   * first appears. The loop runs a call under exactly one, so a journal it
+   * wrote has zero or one entry here; a hand-written or imported journal
+   * may have more. Empty for a call that never started.
+   */
+  invocations: ToolCallInvocation[];
+  /**
+   * The `action.started` of the invocation `status` describes, or null when
+   * the journal has none for it. `invocation.idempotencyKey` is the key the
+   * executor was given. With one invocation, that is the call's
+   * `action.started`.
    */
   started: { eventId: string; invocation: ActionInvocation } | null;
   /**
-   * Every `action.completed` for the call, oldest first. A reconciled
-   * action has more than one.
+   * Every `action.completed` for the call, oldest first, whichever of its
+   * invocations it belongs to. A reconciled action has more than one.
    */
   completions: Array<{ eventId: string; receipt: ActionReceipt }>;
-  /** The receipt that stands: the latest in `completions`, or null. */
+  /**
+   * The receipt that stands: that of the invocation `status` describes, or
+   * null. With one invocation it is the latest in `completions`.
+   */
   receipt: ActionReceipt | null;
   /**
    * True when the gate denied the call. A denial is terminal: a later
@@ -1108,8 +1279,9 @@ export interface ToolCallFacts {
  * the `tool_call` block in it. A `tool_call` block needs a string `id` and
  * `name` to count, as it does for the loop.
  *
- * Facts are attributed the way the loop's own crash repair attributes them
- * (`inspectActionState()`), which is what makes a reused call id safe:
+ * Facts are attributed by the same scan the loop's own crash repair uses
+ * (`inspectActionState()`), so the two always agree, and a reused call id
+ * is safe:
  *
  * - a decision or a request names a call id, and belongs to the latest call
  *   issued with that id before it was journaled;
@@ -1132,219 +1304,74 @@ export interface ToolCallFacts {
  * ```
  */
 export function projectToolCalls(events: JournalEvent[]): ToolCallFacts[] {
-  interface Draft extends Omit<ToolCallFacts, "receipt" | "result" | "status"> {
-    issued: boolean;
-    startedAny: boolean;
-    asked: boolean;
-  }
-  // Mirrors scanActionState(): the latest issuance per call id, with a
-  // placeholder for facts journaled before their call's message.
-  const latest = new Map<string, Draft>();
-  const issued: Draft[] = [];
-  const counts = new Map<string, number>();
-  const draftOf = (callId: string): Draft => {
-    let draft = latest.get(callId);
-    if (draft === undefined) {
-      draft = {
-        callId,
-        messageEventId: "",
-        messageId: "",
-        turnId: null,
-        ordinal: 1,
-        call: null as unknown as ToolCallBlock,
-        malformed: false,
-        stopReason: null,
-        idempotencyKey: "",
-        decisions: [],
-        requests: [],
-        openRequestEventId: null,
-        started: null,
-        completions: [],
-        results: [],
-        issued: false,
-        startedAny: false,
-        denied: false,
-        asked: false,
-      };
-      latest.set(callId, draft);
-    }
-    return draft;
-  };
-  let completedCall: {
-    turnId: string | null;
-    stopReason: string | null;
-  } | null = null;
-  const invocationDraft = new Map<string, Draft>();
-  const draftOfInvocation = (invocation: unknown): Draft | null => {
-    const candidate = record(invocation);
-    const invocationId = candidate?.invocationId;
-    if (typeof invocationId !== "string") return null;
-    const known = invocationDraft.get(invocationId);
-    if (known !== undefined) return known;
-    const callId = record(candidate!.call)?.id;
-    if (typeof callId !== "string") return null;
-    const draft = draftOf(callId);
-    draft.startedAny = true;
-    invocationDraft.set(invocationId, draft);
-    return draft;
-  };
-
-  for (const event of events) {
-    const data = eventRecord(event);
-    if (event.type === EVENT_TYPES.authorizationDecided) {
-      if (typeof data.callId !== "string") continue;
-      const draft = draftOf(data.callId);
-      const request = record(data.request);
-      if (
-        data.decision !== "allow" &&
-        data.decision !== "deny" &&
-        data.decision !== "ask"
-      ) {
-        continue;
-      }
-      draft.decisions.push({
-        eventId: event.id,
-        decision: data.decision,
-        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
-        ...(typeof data.grant === "string" ? { grant: data.grant } : {}),
-        ...(request === null ? {} : { request }),
-        ...(typeof data.invocationId === "string"
-          ? { invocationId: data.invocationId }
-          : {}),
-        ...(typeof data.idempotencyKey === "string"
-          ? { idempotencyKey: data.idempotencyKey }
-          : {}),
-      });
-      if (data.decision === "ask") {
-        draft.asked = true;
-      } else {
-        draft.asked = false;
-        draft.openRequestEventId = null;
-        if (data.decision === "deny") draft.denied = true;
-      }
-    } else if (event.type === EVENT_TYPES.authorizationRequested) {
-      if (typeof data.callId !== "string") continue;
-      const draft = draftOf(data.callId);
-      const request = record(data.request);
-      draft.requests.push({
-        eventId: event.id,
-        ...(typeof data.decisionEventId === "string"
-          ? { decisionEventId: data.decisionEventId }
-          : {}),
-        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
-        ...(request === null ? {} : { request }),
-      });
-      draft.openRequestEventId = event.id;
-    } else if (event.type === EVENT_TYPES.messageAppended) {
-      const message = record(data.message) as CanonicalMessage | null;
-      if (message === null || !Array.isArray(message.content)) continue;
-      const metadata = record(message.metadata);
-      const status =
-        typeof metadata?.status === "string" ? metadata.status : null;
-      const invocationId =
-        typeof metadata?.invocationId === "string"
-          ? metadata.invocationId
-          : null;
-      const issuedStopReason =
-        completedCall !== null && completedCall.turnId === event.turnId
-          ? completedCall.stopReason
-          : null;
-      if (message.role === "assistant") completedCall = null;
-      for (const candidate of message.content) {
-        const block = record(candidate);
-        if (
-          block?.type === "tool_call" &&
-          typeof block.id === "string" &&
-          typeof block.name === "string"
-        ) {
-          const ordinal = (counts.get(block.id) ?? 0) + 1;
-          counts.set(block.id, ordinal);
-          let draft = draftOf(block.id);
-          if (draft.issued) {
-            latest.delete(block.id);
-            draft = draftOf(block.id);
-          }
-          draft.issued = true;
-          draft.call = block as unknown as ToolCallBlock;
-          draft.messageEventId = event.id;
-          draft.messageId = typeof message.id === "string" ? message.id : "";
-          draft.turnId = event.turnId;
-          draft.ordinal = ordinal;
-          draft.malformed = typeof block.inputParseError === "string";
-          draft.stopReason = issuedStopReason;
-          draft.idempotencyKey = callIdempotencyKey(
-            event.sessionId,
-            block.id,
-            ordinal,
-          );
-          issued.push(draft);
-        }
-        if (
-          block?.type === "tool_result" &&
-          typeof block.toolCallId === "string"
-        ) {
-          const draft =
-            (invocationId === null
-              ? undefined
-              : invocationDraft.get(invocationId)) ?? draftOf(block.toolCallId);
-          draft.results.push({
-            eventId: event.id,
-            messageId: typeof message.id === "string" ? message.id : "",
-            block: block as unknown as ToolCallBlockResult,
-            status,
-            invocationId,
-            placeholder: status === AWAITING_AUTHORIZATION_STATUS,
-          });
-        }
-      }
-    } else if (event.type === EVENT_TYPES.modelCallCompleted) {
-      const stopReason = record(data.telemetry)?.stopReason;
-      completedCall =
-        typeof data.error === "string"
-          ? null
-          : {
-              turnId: event.turnId,
-              stopReason: typeof stopReason === "string" ? stopReason : null,
-            };
-    } else if (event.type === EVENT_TYPES.actionStarted) {
-      const draft = draftOfInvocation(data.invocation);
-      if (draft !== null && draft.started === null) {
-        draft.started = {
-          eventId: event.id,
-          invocation: data.invocation as ActionInvocation,
+  const scan = scanToolCalls(events);
+  return scan.issued.map((issuance): ToolCallFacts => {
+    const invocations = issuance.invocations.map(
+      (entry): ToolCallInvocation => {
+        const receipt =
+          scan.receipts.get(entry.invocation.invocationId) ?? null;
+        return {
+          invocationId: entry.invocation.invocationId,
+          started: entry.started,
+          completions: entry.completions,
+          receipt,
+          status: receipt?.status ?? "started",
         };
-      }
-    } else if (event.type === EVENT_TYPES.actionCompleted) {
-      const draft = draftOfInvocation(data.invocation);
-      const receipt = record(data.receipt);
-      if (draft !== null && typeof receipt?.invocationId === "string") {
-        draft.completions.push({
-          eventId: event.id,
-          receipt: receipt as unknown as ActionReceipt,
-        });
-      }
-    }
-  }
-
-  return issued.map((draft) => {
-    const { issued: _issued, startedAny, asked, ...facts } = draft;
-    const denied = facts.denied;
-    const receipt = facts.completions.at(-1)?.receipt ?? null;
+      },
+    );
+    // The invocation the call's status is about: the first one crash repair
+    // would stop for, and with none, the most recent.
+    const standing =
+      invocations.find((entry) =>
+        isUnresolvedReceipt(entry.receipt ?? undefined),
+      ) ??
+      invocations.at(-1) ??
+      null;
     const result =
-      [...facts.results].reverse().find((entry) => !entry.placeholder) ?? null;
-    const held = asked || facts.openRequestEventId !== null;
-    const status: ToolCallStatus = startedAny
-      ? (receipt?.status ?? "started")
-      : denied
-        ? "denied"
-        : result?.status === MALFORMED_CALL_STATUS
-          ? "malformed"
-          : result !== null
-            ? "answered"
-            : held
-              ? "awaiting_authorization"
-              : "unstarted";
-    return { ...facts, receipt, result, status };
+      [...issuance.results].reverse().find((entry) => !entry.placeholder) ??
+      null;
+    const held = issuance.ask !== null || issuance.openRequestEventId !== null;
+    const status: ToolCallStatus =
+      standing !== null
+        ? standing.status
+        : issuance.denied !== null
+          ? "denied"
+          : result?.status === MALFORMED_CALL_STATUS
+            ? "malformed"
+            : result !== null
+              ? "answered"
+              : held
+                ? "awaiting_authorization"
+                : "unstarted";
+    const call = issuance.call!;
+    return {
+      callId: issuance.callId,
+      messageEventId: issuance.messageEventId,
+      messageId: issuance.messageId,
+      turnId: issuance.turnId,
+      ordinal: issuance.ordinal,
+      call,
+      malformed:
+        typeof (call as { inputParseError?: unknown }).inputParseError ===
+        "string",
+      stopReason: issuance.stopReason,
+      idempotencyKey: callIdempotencyKey(
+        issuance.sessionId,
+        issuance.callId,
+        issuance.ordinal,
+      ),
+      decisions: issuance.decisions,
+      requests: issuance.requests,
+      openRequestEventId: issuance.openRequestEventId,
+      invocations,
+      started: standing?.started ?? null,
+      completions: issuance.completions,
+      denied: issuance.denied !== null,
+      results: issuance.results,
+      receipt: standing?.receipt ?? null,
+      result,
+      status,
+    };
   });
 }
 
