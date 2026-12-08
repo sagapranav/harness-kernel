@@ -150,6 +150,25 @@ function assertPaired(messages: CanonicalMessage[]): void {
   assert.equal(new Set(results).size, results.length);
 }
 
+/**
+ * What a checkpointed outcome says about one held call: the key an approval
+ * is filed under and the request event that is waiting for it.
+ */
+async function heldCall(
+  h: Pick<Harness, "sessionId" | "events">,
+  callId: string,
+): Promise<{ callId: string; idempotencyKey: string; requestEventId: string }> {
+  const request = ofType(await h.events(), EVENT_TYPES.authorizationRequested)
+    .filter((event) => event.data.callId === callId)
+    .at(-1);
+  assert.ok(request !== undefined, `expected a request for ${callId}`);
+  return {
+    callId,
+    idempotencyKey: `${h.sessionId}:${callId}`,
+    requestEventId: request.id,
+  };
+}
+
 interface Harness {
   runtime: RuntimeServices;
   journal: MemoryJournalStore;
@@ -228,6 +247,7 @@ test("gate allow journals the decision first and passes the grant to the action"
     callId: "call-a",
     toolName: "alpha",
     invocationId: invocation.invocationId,
+    idempotencyKey: "allow:call-a",
     decision: "allow",
     reason: "policy ok",
     grant: "grant-7",
@@ -303,6 +323,7 @@ test("gate ask checkpoints, then a resumed allow executes the held call", async 
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
   assert.equal(h.actions.ran.length, 0);
   assert.equal(h.model.seen.length, 1);
@@ -315,6 +336,7 @@ test("gate ask checkpoints, then a resumed allow executes the held call", async 
   assert.deepEqual(requested[0]!.data, {
     callId: "call-a",
     toolName: "alpha",
+    idempotencyKey: "ask-allow:call-a",
     decisionEventId: ofType(events, EVENT_TYPES.authorizationDecided)[0]!.id,
     reason: "needs a human",
     request: { approver: "oncall", risk: "high" },
@@ -403,6 +425,7 @@ test("gate ask on one of two parallel calls runs the other and keeps the transcr
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
   // The sibling call ran in the same turn; the model was not called again.
   assert.deepEqual(
@@ -471,6 +494,7 @@ test("an unanswered request is not duplicated across resumes and never runs with
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
 
   const events = await h.events();
@@ -1548,6 +1572,7 @@ test("an ask holds the call from its decision, even if the request was never jou
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
   assert.equal(h.actions.ran.length, 0);
   assert.equal(h.model.seen.length, 0);
@@ -1558,6 +1583,7 @@ test("an ask holds the call from its decision, even if the request was never jou
   assert.deepEqual(requested[0]!.data, {
     callId: "call-a",
     toolName: "alpha",
+    idempotencyKey: "ask-crash-ungated:call-a",
     decisionEventId: decided.id,
     reason: "needs a human",
     request: { approver: "oncall" },
@@ -2385,6 +2411,7 @@ test("a run does not complete past a call that failed, was denied, or is not set
       reason: "1 action(s) await authorization",
       awaiting: "authorization",
       heldCallIds: ["call-b"],
+      heldCalls: [await heldCall(held, "call-b")],
     },
   );
   // Resumed with no answer it stays held; the finished call does not end it.

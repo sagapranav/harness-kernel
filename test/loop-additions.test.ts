@@ -16,6 +16,7 @@ import {
   type ActionInvocation,
   type AgentLoopOptions,
   type CanonicalMessage,
+  type HeldCall,
   type ImmutableRunConfig,
   type JournalEvent,
   type LoopMessageStatus,
@@ -411,4 +412,220 @@ test("a message option of the wrong kind is rejected before anything is journale
   );
   assert.deepEqual(await h.events(), before);
   assert.equal(h.model.seen.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// The approval key
+// ---------------------------------------------------------------------------
+
+function ofType(events: JournalEvent[], type: string): JournalEvent[] {
+  return events.filter((event) => event.type === type);
+}
+
+test("the key to file an approval under is in the outcome and on both authorization events", async () => {
+  const h = await harness("approvals", [
+    {
+      toolCalls: [
+        { id: "call-a", name: "alpha" },
+        { id: "call-b", name: "beta" },
+      ],
+    },
+    "done",
+  ]);
+  // The host's approval store, keyed the way docs/GUARDS.md recommends.
+  const approvals = new Map<string, "approved" | "rejected">();
+  const shown: string[] = [];
+  const gate: AgentLoopOptions["authorizeAction"] = async (invocation) => {
+    const key = invocation.idempotencyKey!;
+    shown.push(key);
+    const answer = approvals.get(key);
+    if (answer === "approved") return { decision: "allow" };
+    if (answer === "rejected") return { decision: "deny", reason: "rejected" };
+    return { decision: "ask", request: { tool: invocation.call.name } };
+  };
+
+  const first = await h.run({ authorizeAction: gate });
+  assert.equal(first.status, "checkpointed");
+  assert.deepEqual(shown, ["approvals:call-a", "approvals:call-b"]);
+  let events = await h.events();
+  const requests = ofType(events, EVENT_TYPES.authorizationRequested);
+  const expected: HeldCall[] = [
+    {
+      callId: "call-a",
+      idempotencyKey: "approvals:call-a",
+      requestEventId: requests[0]!.id,
+    },
+    {
+      callId: "call-b",
+      idempotencyKey: "approvals:call-b",
+      requestEventId: requests[1]!.id,
+    },
+  ];
+  assert.deepEqual(first, {
+    status: "checkpointed",
+    turns: 1,
+    reason: "2 action(s) await authorization",
+    awaiting: "authorization",
+    heldCallIds: ["call-a", "call-b"],
+    heldCalls: expected,
+  });
+  // The journal alone gives a restarted host the same keys three ways: the
+  // outcome, each request, and each decision.
+  assert.deepEqual(
+    (
+      ofType(events, EVENT_TYPES.runCompleted).at(-1)!.data.outcome as {
+        heldCalls: HeldCall[];
+      }
+    ).heldCalls,
+    expected,
+  );
+  assert.deepEqual(
+    requests.map((event) => [event.data.callId, event.data.idempotencyKey]),
+    [
+      ["call-a", "approvals:call-a"],
+      ["call-b", "approvals:call-b"],
+    ],
+  );
+  assert.deepEqual(
+    ofType(events, EVENT_TYPES.authorizationDecided).map((event) => [
+      event.data.callId,
+      event.data.decision,
+      event.data.idempotencyKey,
+    ]),
+    [
+      ["call-a", "ask", "approvals:call-a"],
+      ["call-b", "ask", "approvals:call-b"],
+    ],
+  );
+
+  // A person answers; the host files each answer under the key it read.
+  approvals.set(expected[0]!.idempotencyKey, "approved");
+  approvals.set(expected[1]!.idempotencyKey, "rejected");
+  shown.length = 0;
+  assert.deepEqual(await h.run({ authorizeAction: gate }), {
+    status: "completed",
+    turns: 1,
+  });
+  // The resumed gate is shown the same keys, and the action runs under it.
+  assert.deepEqual(shown, ["approvals:call-a", "approvals:call-b"]);
+  assert.deepEqual(
+    h.ran.map((invocation) => [invocation.call.id, invocation.idempotencyKey]),
+    [["call-a", "approvals:call-a"]],
+  );
+  events = await h.events();
+  assert.deepEqual(
+    ofType(events, EVENT_TYPES.authorizationDecided)
+      .slice(2)
+      .map((event) => [event.data.decision, event.data.idempotencyKey]),
+    [
+      ["allow", "approvals:call-a"],
+      ["deny", "approvals:call-b"],
+    ],
+  );
+});
+
+test("a reused call id gets its own approval key, and a hold repaired without a gate names it", async () => {
+  // The provider issues `call_0` on every turn; the second one is held.
+  const h = await harness("reuse", [
+    { toolCalls: [{ id: "call_0", name: "alpha" }] },
+    { toolCalls: [{ id: "call_0", name: "beta" }] },
+    "done",
+  ]);
+  const outcome = await h.run({
+    authorizeAction: async (invocation) =>
+      invocation.call.name === "alpha"
+        ? { decision: "allow" }
+        : { decision: "ask" },
+  });
+  const request = ofType(
+    await h.events(),
+    EVENT_TYPES.authorizationRequested,
+  )[0]!;
+  assert.deepEqual(outcome, {
+    status: "checkpointed",
+    turns: 2,
+    reason: "1 action(s) await authorization",
+    awaiting: "authorization",
+    heldCallIds: ["call_0"],
+    heldCalls: [
+      {
+        callId: "call_0",
+        // Not the first call's key: an approval for one is not the other's.
+        idempotencyKey: "reuse:call_0#2",
+        requestEventId: request.id,
+      },
+    ],
+  });
+  assert.equal(request.data.idempotencyKey, "reuse:call_0#2");
+  assert.equal(h.ran[0]!.idempotencyKey, "reuse:call_0");
+
+  // Resumed with no gate the call stays held, and the outcome still names
+  // the key and the same request.
+  assert.deepEqual(await h.run(), { ...outcome, turns: 0 });
+
+  // A journal written by 0.3.1 has an `ask` with no key on it. The repair
+  // that finishes its request works the key out from the journal.
+  const old = await harness("old-ask", []);
+  await old.journal.append(old.sessionId, {
+    category: "context",
+    type: EVENT_TYPES.messageAppended,
+    affectsContext: true,
+    turnId: "turn-crashed",
+    data: {
+      message: {
+        id: "msg-crashed",
+        role: "assistant",
+        createdAt: FIXED_RUNTIME_NOW,
+        content: [
+          { type: "tool_call", id: "call-a", name: "alpha", input: {} },
+        ],
+      },
+    },
+  });
+  await old.journal.append(old.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.authorizationDecided,
+    turnId: "turn-crashed",
+    data: { callId: "call-a", toolName: "alpha", decision: "ask" },
+  });
+  const repaired = await old.run();
+  const created = ofType(
+    await old.events(),
+    EVENT_TYPES.authorizationRequested,
+  );
+  assert.equal(created.length, 1);
+  assert.equal(created[0]!.data.idempotencyKey, "old-ask:call-a");
+  assert.deepEqual((repaired as { heldCalls?: HeldCall[] }).heldCalls, [
+    {
+      callId: "call-a",
+      idempotencyKey: "old-ask:call-a",
+      requestEventId: created[0]!.id,
+    },
+  ]);
+});
+
+test("an outcome with nothing held has no heldCalls, and no gate means no key is journaled", async () => {
+  const pending = await harness("no-hold", [
+    { toolCalls: [{ id: "call-a", name: "alpha" }] },
+  ]);
+  const outcome = await pending.run({
+    actions: {
+      async execute(invocation) {
+        return {
+          invocationId: invocation.invocationId,
+          status: "pending",
+          content: [{ type: "text", text: "queued" }],
+        };
+      },
+    },
+  });
+  assert.deepEqual(outcome, {
+    status: "checkpointed",
+    turns: 1,
+    reason: "an action requires postcondition reconciliation",
+  });
+  assert.equal(
+    ofType(await pending.events(), EVENT_TYPES.authorizationDecided).length,
+    0,
+  );
 });

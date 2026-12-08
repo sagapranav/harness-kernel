@@ -896,6 +896,16 @@ test("the gate is never asked about a malformed call, and a held sibling still c
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [
+      {
+        callId: "call-a",
+        idempotencyKey: "gate:call-a",
+        requestEventId: ofType(
+          await h.events(),
+          EVENT_TYPES.authorizationRequested,
+        )[0]!.id,
+      },
+    ],
   });
   let events = await h.events();
   assert.deepEqual(

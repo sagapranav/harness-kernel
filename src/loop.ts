@@ -25,6 +25,7 @@ import type {
   AppendEventInput,
   CanonicalMessage,
   ContextProjection,
+  HeldCall,
   ImmutableRunConfig,
   JournalEvent,
   LoopLimitKind,
@@ -1155,6 +1156,8 @@ type GateOutcome =
       decision: "ask";
       requestEventId: string;
       requestCreated: boolean;
+      /** The key of the held call's invocation; see `HeldCall`. */
+      idempotencyKey: string;
       reason?: string;
     };
 
@@ -1198,6 +1201,9 @@ async function authorizeCall(
       callId: call.id,
       toolName: call.name,
       invocationId: invocation.invocationId,
+      // The key the gate was shown, so an approval filed under it can be
+      // matched to this decision from the journal alone.
+      idempotencyKey: invocation.idempotencyKey,
       decision: decision.decision,
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
       ...(decision.decision === "allow" && decision.grant !== undefined
@@ -1222,23 +1228,32 @@ async function authorizeCall(
   }
   const reason =
     decision.reason === undefined ? {} : { reason: decision.reason };
+  const idempotencyKey = invocation.idempotencyKey!;
   if (openRequestEventId !== null) {
     return {
       decision: "ask",
       requestEventId: openRequestEventId,
       requestCreated: false,
+      idempotencyKey,
       ...reason,
     };
   }
-  const requested = await appendAuthorizationRequest(appender, turnId, call, {
-    decisionEventId: decided.id,
-    ...reason,
-    ...(decision.request === undefined ? {} : { request: decision.request }),
-  });
+  const requested = await appendAuthorizationRequest(
+    appender,
+    turnId,
+    call,
+    idempotencyKey,
+    {
+      decisionEventId: decided.id,
+      ...reason,
+      ...(decision.request === undefined ? {} : { request: decision.request }),
+    },
+  );
   return {
     decision: "ask",
     requestEventId: requested.id,
     requestCreated: true,
+    idempotencyKey,
     ...reason,
   };
 }
@@ -1247,6 +1262,7 @@ function appendAuthorizationRequest(
   appender: SessionAppender,
   turnId: string | null,
   call: ToolCallBlock,
+  idempotencyKey: string,
   ask: Omit<CallHold, "requestEventId">,
 ): Promise<JournalEvent> {
   return appender.append({
@@ -1256,6 +1272,7 @@ function appendAuthorizationRequest(
     data: {
       callId: call.id,
       toolName: call.name,
+      idempotencyKey,
       ...(ask.decisionEventId === null
         ? {}
         : { decisionEventId: ask.decisionEventId }),
@@ -1328,15 +1345,16 @@ function awaitingAuthorizationMessage(
 }
 
 /**
- * The outcome of a turn that cannot continue yet. `awaiting` and
- * `heldCallIds` let a host route an authorization checkpoint without parsing
- * `reason`; they are absent when nothing is held.
+ * The outcome of a turn that cannot continue yet. `awaiting`, `heldCallIds`
+ * and `heldCalls` let a host route an authorization checkpoint without
+ * parsing `reason`; they are absent when nothing is held.
  */
 function actionCheckpoint(
   turns: number,
   pending: boolean,
-  heldCallIds: string[],
+  heldCalls: HeldCall[],
 ): LoopOutcome {
+  const heldCallIds = heldCalls.map((held) => held.callId);
   return {
     status: "checkpointed",
     turns,
@@ -1347,7 +1365,7 @@ function actionCheckpoint(
         : []),
     ].join("; "),
     ...(heldCallIds.length > 0
-      ? { awaiting: "authorization" as const, heldCallIds }
+      ? { awaiting: "authorization" as const, heldCallIds, heldCalls }
       : {}),
   };
 }
@@ -2548,7 +2566,7 @@ async function recoverCrashBoundary(
     }
   }
   let recoveredPending = 0;
-  const heldCallIds: string[] = [];
+  const heldCalls: HeldCall[] = [];
   for (const unstarted of actionState.neverStarted) {
     const { call, turnId } = unstarted;
     const gate = gates.get(unstarted) ?? null;
@@ -2577,6 +2595,11 @@ async function recoverCrashBoundary(
     // Without a gate a deferred call cannot be answered; executing it would
     // be a silent allow, so it stays held. The hold begins with the journaled
     // `ask`, so a crash before its request event is finished here.
+    const idempotencyKey = callIdempotencyKey(
+      options.sessionId,
+      call.id,
+      unstarted.ordinal,
+    );
     let hold: {
       requestEventId: string;
       requestCreated: boolean;
@@ -2599,6 +2622,7 @@ async function recoverCrashBoundary(
                   appender,
                   turnId,
                   call,
+                  idempotencyKey,
                   journaled,
                 )
               ).id,
@@ -2615,7 +2639,11 @@ async function recoverCrashBoundary(
           ),
         );
       }
-      heldCallIds.push(call.id);
+      heldCalls.push({
+        callId: call.id,
+        idempotencyKey,
+        requestEventId: hold.requestEventId,
+      });
       continue;
     }
     const { invocation, receipt } = await executeInvocation(
@@ -2633,10 +2661,10 @@ async function recoverCrashBoundary(
       recoveredPending += 1;
     }
   }
-  if (recoveredPending > 0 || heldCallIds.length > 0) {
+  if (recoveredPending > 0 || heldCalls.length > 0) {
     return appendOutcome(
       appender,
-      actionCheckpoint(0, recoveredPending > 0, heldCallIds),
+      actionCheckpoint(0, recoveredPending > 0, heldCalls),
     );
   }
 
@@ -3095,7 +3123,7 @@ export async function runAgentLoop(
       invocation: ActionInvocation;
       receipt: ActionReceipt;
     }>;
-    const heldCallIds: string[] = [];
+    const heldCalls: HeldCall[] = [];
     // Only under recoverMalformedToolCalls can a call whose arguments did
     // not parse get this far. It is not authorized and not executed; its
     // result, in source order with the others, says why.
@@ -3208,12 +3236,13 @@ export async function runAgentLoop(
         } else if (gate.decision === "deny") {
           message = denialMessage(call, gate, runtime);
         } else {
-          heldCallIds.push(call.id);
-          message = awaitingAuthorizationMessage(
-            call,
-            gate as Extract<GateOutcome, { decision: "ask" }>,
-            runtime,
-          );
+          const held = gate as Extract<GateOutcome, { decision: "ask" }>;
+          heldCalls.push({
+            callId: call.id,
+            idempotencyKey: held.idempotencyKey,
+            requestEventId: held.requestEventId,
+          });
+          message = awaitingAuthorizationMessage(call, held, runtime);
         }
         await appender.append(messageEvent(message, turnId));
       }
@@ -3223,10 +3252,10 @@ export async function runAgentLoop(
       ({ receipt }) =>
         receipt.status === "pending" || receipt.status === "unknown",
     );
-    if (pending || heldCallIds.length > 0) {
+    if (pending || heldCalls.length > 0) {
       return appendOutcome(
         appender,
-        actionCheckpoint(turns, pending, heldCallIds),
+        actionCheckpoint(turns, pending, heldCalls),
       );
     }
     if (malformedRecovery !== null && malformedCalls.length > 0) {
