@@ -193,3 +193,79 @@ test("viewer can omit children and images", async () => {
   assert.deepEqual(Object.keys(bundle.sessions), [session.id]);
   assert.equal(Object.keys(bundle.images).length, 0);
 });
+
+test("viewer inlines an image only up to maxImageBytes", async () => {
+  const storage = createMemoryStorage();
+  const sessions = new SessionManager(storage.journal, storage.sessions);
+  const config: ImmutableRunConfig = {
+    id: "images",
+    version: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    provider: { provider: "openai", model: "m" },
+    tools: [],
+  };
+  const session = await sessions.create(config);
+  const small = await storage.artifacts.put(new Uint8Array(8).fill(1), {
+    mediaType: "image/png",
+  });
+  const large = await storage.artifacts.put(new Uint8Array(9).fill(2), {
+    mediaType: "image/png",
+  });
+  await storage.journal.append(
+    session.id,
+    messageEvent({
+      id: createId("msg"),
+      role: "user",
+      createdAt: nowIso(),
+      content: [
+        { type: "image", artifact: small },
+        { type: "image", artifact: large },
+      ],
+    }),
+  );
+  const inlined = async (maxImageBytes?: number) =>
+    Object.keys(
+      (
+        await collectSessionBundle(
+          storage,
+          session.id,
+          maxImageBytes === undefined ? {} : { maxImageBytes },
+        )
+      ).images,
+    ).sort();
+  const both = [small.sha256, large.sha256].sort();
+  // The default limit is 4 MB, far above either.
+  assert.deepEqual(await inlined(), both);
+  // The limit is inclusive: an image of exactly that many bytes is inlined,
+  // a larger one is left as a reference.
+  assert.deepEqual(await inlined(9), both);
+  assert.deepEqual(await inlined(8), [small.sha256]);
+  assert.deepEqual(await inlined(7), []);
+  assert.deepEqual(await inlined(0), []);
+  // The limit applies to each image on its own, not to their total.
+  const third = await storage.artifacts.put(new Uint8Array(8).fill(3), {
+    mediaType: "image/png",
+  });
+  await storage.journal.append(
+    session.id,
+    messageEvent({
+      id: createId("msg"),
+      role: "user",
+      createdAt: nowIso(),
+      content: [{ type: "image", artifact: third }],
+    }),
+  );
+  assert.deepEqual(await inlined(8), [small.sha256, third.sha256].sort());
+
+  // The rendered page embeds the same choice, and still names the image it
+  // did not inline, so the reader sees a reference instead of nothing.
+  const html = await renderSessionViewer(storage, session.id, {
+    maxImageBytes: 8,
+  });
+  const embedded = extractBundle(html);
+  assert.deepEqual(
+    Object.keys(embedded.images).sort(),
+    [small.sha256, third.sha256].sort(),
+  );
+  assert.ok(html.includes(large.sha256));
+});

@@ -12,13 +12,21 @@ import {
 } from "../mailbox.js";
 import { defaultRuntime, type RuntimeServices } from "../runtime.js";
 import type { StorageComponentProfile } from "../storage.js";
-import { storageKey } from "./storage-key.js";
+import { temporaryKey } from "./storage-key.js";
 
 /**
  * Durable single-instance reference mailbox. A complete versioned snapshot is
  * flushed, atomically renamed, then the directory is synced before writes return.
  * O(n) snapshot I/O; use a transactional database adapter for large/distributed inboxes.
- * Multiple writing instances/processes for one root are not supported.
+ *
+ * One writing process per root. `send()` and `acknowledge()` each read the
+ * whole snapshot, change it and replace it, and only calls on one instance
+ * are queued: a second instance or process writing the same root replaces
+ * the snapshot with one that lacks the other's change, so a message that was
+ * reported sent, or an acknowledgement, disappears with no error. A sender
+ * and a recipient in different processes therefore need another
+ * MailboxStore. Reading from other processes is safe: `get()`, `read()` and
+ * `pendingRecipients()` always see a whole snapshot.
  */
 export class FileMailboxStore implements MailboxStore {
   readonly profile: StorageComponentProfile = {
@@ -26,7 +34,7 @@ export class FileMailboxStore implements MailboxStore {
     durability: "durable",
     coordination: "single_instance",
     notes:
-      "One writing instance per root; atomic snapshots, O(n) I/O. Replace for distributed use.",
+      "One writing process per root: send and acknowledge replace the whole snapshot, and a second writing process silently loses updates. Other processes may read. Atomic snapshots, O(n) I/O. Replace for a sender and recipient in different processes.",
   };
   private tail: Promise<unknown> = Promise.resolve();
   readonly rootDirectory: string;
@@ -109,7 +117,7 @@ export class FileMailboxStore implements MailboxStore {
     await mkdir(this.rootDirectory, { recursive: true });
     const temporary = join(
       this.rootDirectory,
-      `${storageKey(this.runtime.createId("mailbox"))}.tmp`,
+      `${temporaryKey(this.runtime.createId("mailbox"))}.tmp`,
     );
     const handle = await open(temporary, "wx");
     try {

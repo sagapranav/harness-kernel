@@ -13,6 +13,7 @@ import {
   compareFingerprints,
   defaultRuntime,
   fingerprintContext,
+  fixedRuntime,
   foldProjection,
   inspectActionState,
   measureBudgetUsage,
@@ -20,7 +21,9 @@ import {
   messageEvent,
   projectContext,
   runAgentLoop,
+  scriptedModel as kernelScriptedModel,
   telemetryProjection,
+  userMessage,
   type ActionAuthorization,
   type ActionExecutor,
   type ActionInvocation,
@@ -30,22 +33,16 @@ import {
   type ImmutableRunConfig,
   type JournalEvent,
   type JournalStore,
-  type ModelInvoker,
   type RuntimeServices,
+  type ScriptedModel,
   type ToolResultBlock,
 } from "../src/index.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
-/** Counter ids and a fixed clock make every journal reproducible. */
-function fixedRuntime(): RuntimeServices {
-  let counter = 0;
-  return {
-    createId: (prefix) => `${prefix ?? "id"}_${(counter += 1)}`,
-    nowIso: () => NOW,
-    sha256: defaultRuntime.sha256,
-  };
-}
+// `fixedRuntime()` (counter ids, a fixed clock) and the scripted model come
+// from the kernel's own `testing` module, so the helpers adopters are
+// pointed at are the ones these contract tests run on.
 
 function runConfig(
   overrides: Partial<ImmutableRunConfig> = {},
@@ -76,47 +73,26 @@ interface Step {
 }
 
 /** Replays a fixed script and records the context each call was shown. */
-function scriptedModel(
-  runtime: RuntimeServices,
-  steps: Step[],
-): ModelInvoker & { seen: CanonicalMessage[][] } {
-  const seen: CanonicalMessage[][] = [];
-  return {
-    seen,
-    async invoke(request) {
-      const step = steps[seen.length];
-      seen.push(structuredClone(request.context.messages));
-      if (step === undefined) throw new Error("model script exhausted");
-      if (step.throws !== undefined) throw new Error(step.throws);
-      return {
-        message: {
-          id: runtime.createId("msg"),
-          role: "assistant",
-          createdAt: runtime.nowIso(),
-          content:
-            step.calls === undefined
-              ? [{ type: "text", text: step.text ?? "done" }]
-              : step.calls.map((call) => ({
-                  type: "tool_call" as const,
-                  id: call.id,
-                  name: call.name,
-                  input: {},
-                })),
-        },
-        telemetry: {
-          provider: "test",
-          model: "test-model",
-          latencyMs: step.latencyMs ?? 1,
-          stopReason: step.calls === undefined ? "end" : "tool_use",
-          usage: {
-            inputTokens: step.inputTokens ?? 10,
-            outputTokens: step.outputTokens ?? 2,
-          },
-          ...(step.costUsd === undefined ? {} : { costUsd: step.costUsd }),
-        },
-      };
-    },
-  };
+function scriptedModel(runtime: RuntimeServices, steps: Step[]): ScriptedModel {
+  return kernelScriptedModel(
+    steps.map((step) => ({
+      ...(step.calls === undefined
+        ? { text: step.text ?? "done" }
+        : { toolCalls: step.calls }),
+      ...(step.throws === undefined ? {} : { throws: step.throws }),
+      ...(step.costUsd === undefined ? {} : { costUsd: step.costUsd }),
+      ...(step.latencyMs === undefined ? {} : { latencyMs: step.latencyMs }),
+      usage: {
+        ...(step.inputTokens === undefined
+          ? {}
+          : { inputTokens: step.inputTokens }),
+        ...(step.outputTokens === undefined
+          ? {}
+          : { outputTokens: step.outputTokens }),
+      },
+    })),
+    { runtime, latencyMs: 1, usage: { inputTokens: 10, outputTokens: 2 } },
+  );
 }
 
 function recordingExecutor(): ActionExecutor & { ran: ActionInvocation[] } {
@@ -135,12 +111,7 @@ function recordingExecutor(): ActionExecutor & { ran: ActionInvocation[] } {
 }
 
 function userEvent(runtime: RuntimeServices, text: string) {
-  return messageEvent({
-    id: runtime.createId("msg"),
-    role: "user",
-    createdAt: runtime.nowIso(),
-    content: [{ type: "text", text }],
-  });
+  return userMessage(text, runtime);
 }
 
 function ofType(events: JournalEvent[], type: string): JournalEvent[] {
@@ -177,6 +148,25 @@ function assertPaired(messages: CanonicalMessage[]): void {
   const results = toolResults(messages).map((block) => block.toolCallId);
   assert.deepEqual([...results].sort(), [...calls].sort());
   assert.equal(new Set(results).size, results.length);
+}
+
+/**
+ * What a checkpointed outcome says about one held call: the key an approval
+ * is filed under and the request event that is waiting for it.
+ */
+async function heldCall(
+  h: Pick<Harness, "sessionId" | "events">,
+  callId: string,
+): Promise<{ callId: string; idempotencyKey: string; requestEventId: string }> {
+  const request = ofType(await h.events(), EVENT_TYPES.authorizationRequested)
+    .filter((event) => event.data.callId === callId)
+    .at(-1);
+  assert.ok(request !== undefined, `expected a request for ${callId}`);
+  return {
+    callId,
+    idempotencyKey: `${h.sessionId}:${callId}`,
+    requestEventId: request.id,
+  };
 }
 
 interface Harness {
@@ -257,6 +247,7 @@ test("gate allow journals the decision first and passes the grant to the action"
     callId: "call-a",
     toolName: "alpha",
     invocationId: invocation.invocationId,
+    idempotencyKey: "allow:call-a",
     decision: "allow",
     reason: "policy ok",
     grant: "grant-7",
@@ -332,6 +323,7 @@ test("gate ask checkpoints, then a resumed allow executes the held call", async 
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
   assert.equal(h.actions.ran.length, 0);
   assert.equal(h.model.seen.length, 1);
@@ -344,6 +336,7 @@ test("gate ask checkpoints, then a resumed allow executes the held call", async 
   assert.deepEqual(requested[0]!.data, {
     callId: "call-a",
     toolName: "alpha",
+    idempotencyKey: "ask-allow:call-a",
     decisionEventId: ofType(events, EVENT_TYPES.authorizationDecided)[0]!.id,
     reason: "needs a human",
     request: { approver: "oncall", risk: "high" },
@@ -432,6 +425,7 @@ test("gate ask on one of two parallel calls runs the other and keeps the transcr
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
   // The sibling call ran in the same turn; the model was not called again.
   assert.deepEqual(
@@ -500,6 +494,7 @@ test("an unanswered request is not duplicated across resumes and never runs with
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
 
   const events = await h.events();
@@ -1577,6 +1572,7 @@ test("an ask holds the call from its decision, even if the request was never jou
     reason: "1 action(s) await authorization",
     awaiting: "authorization",
     heldCallIds: ["call-a"],
+    heldCalls: [await heldCall(h, "call-a")],
   });
   assert.equal(h.actions.ran.length, 0);
   assert.equal(h.model.seen.length, 0);
@@ -1587,6 +1583,7 @@ test("an ask holds the call from its decision, even if the request was never jou
   assert.deepEqual(requested[0]!.data, {
     callId: "call-a",
     toolName: "alpha",
+    idempotencyKey: "ask-crash-ungated:call-a",
     decisionEventId: decided.id,
     reason: "needs a human",
     request: { approver: "oncall" },
@@ -2414,6 +2411,7 @@ test("a run does not complete past a call that failed, was denied, or is not set
       reason: "1 action(s) await authorization",
       awaiting: "authorization",
       heldCallIds: ["call-b"],
+      heldCalls: [await heldCall(held, "call-b")],
     },
   );
   // Resumed with no answer it stays held; the finished call does not end it.

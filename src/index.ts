@@ -1,6 +1,7 @@
 export * from "./artifacts.js";
 export * from "./atif.js";
 export * from "./conformance.js";
+export * from "./events.js";
 export * from "./execution.js";
 export * from "./fingerprint.js";
 export * from "./json.js";
@@ -16,4 +17,6 @@ export * from "./runtime.js";
 export * from "./sessions.js";
 export * from "./storage.js";
 export * from "./telemetry.js";
+export * from "./testing.js";
+export * from "./version.js";
 export * from "./work.js";

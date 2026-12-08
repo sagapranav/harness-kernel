@@ -344,7 +344,7 @@ test("telemetry projection folds session cache health across providers", async (
   const events = await journal.read("cache-session");
   const summary = foldProjection("cache-session", events, telemetryProjection);
 
-  assert.equal(summary.version, 3);
+  assert.equal(summary.version, 4);
   // Existing sums keep their raw, provider-reported meaning.
   assert.equal(summary.state.modelCalls, 5);
   assert.equal(summary.state.inputTokens, 1080);

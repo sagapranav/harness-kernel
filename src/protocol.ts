@@ -303,7 +303,7 @@ export interface ActionReceipt {
    * when every other tool call of the same turn also succeeded. The loop
    * then appends the tool result as usual and ends the run `completed`
    * without another model call. Otherwise the flag is journaled with the
-   * receipt and changes nothing. See docs/GUARDS.md.
+   * receipt and changes nothing. See docs/LOOP.md.
    */
   completesRun?: boolean;
   metadata?: Metadata;
@@ -512,6 +512,23 @@ export type LoopLimitKind =
   | "malformed_tool_calls"
   | "output_limit";
 
+/** One tool call held for authorization, as a `checkpointed` outcome names it. */
+export interface HeldCall {
+  /** The id of the held `tool_call` block. Ids can repeat across turns. */
+  callId: string;
+  /**
+   * The key to store the approval under. It is the `idempotencyKey` the
+   * gate was shown on the invocation for this call and will be shown again
+   * when the run is resumed, and the one the action carries if it runs:
+   * `<sessionId>:<callId>`, or `<sessionId>:<callId>#<n>` for the n-th use
+   * of a call id the provider reused. Unlike `callId` it names one call of
+   * one session.
+   */
+  idempotencyKey: string;
+  /** The unanswered `authorization.requested` event for this call. */
+  requestEventId: string;
+}
+
 export type LoopOutcome =
   | {
       status: "completed";
@@ -534,6 +551,13 @@ export type LoopOutcome =
        */
       awaiting?: "authorization";
       heldCallIds?: string[];
+      /**
+       * The same calls as `heldCallIds`, in the same order, each with the
+       * key to file its approval under and its request event. Present
+       * exactly when `heldCallIds` is, from 0.3.2 on; an outcome journaled
+       * by an earlier version has only the ids.
+       */
+      heldCalls?: HeldCall[];
     }
   | { status: "failed"; turns: number; error: string }
   | { status: "cancelled"; turns: number }
