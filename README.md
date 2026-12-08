@@ -124,6 +124,10 @@ loop call:
 { status: 'completed', turns: 1 }
 ```
 
+The outcome does not carry the model's answer. The answer is the last
+assistant message in the journal, and
+[docs/LOOP.md](docs/LOOP.md#outcomes) has the lines that read it.
+
 `scriptedModel()` comes from the `/testing` subpath, which holds stand-ins
 for tests and examples; it is the one line to replace. To write a real
 `ModelInvoker`, see
@@ -143,7 +147,9 @@ reads the journal, repairs what was interrupted, and continues
    next turn is computed from it every time.
 3. **`runAgentLoop()` returns an outcome, and you call it again to
    continue.** The outcome is `completed`, `checkpointed`, `failed`,
-   `cancelled`, or `limited`. Nothing is kept in memory between calls.
+   `cancelled`, or `limited`. Nothing is kept in memory between calls. A
+   `run.completed` event is written at the end of every loop call, whatever
+   the outcome; the name does not mean a run finished.
 4. **Every tool call leaves a receipt, so nothing runs twice.** The loop
    records that a tool call started before it runs and what it returned
    after. Following a crash it does not run a started call again; it asks
@@ -195,29 +201,34 @@ The quickstart uses the whole core. Add a layer when you need it.
 The docs, the source, and the examples ship inside the package, so they are
 also in `node_modules/@sagapranav/harness-kernel/` of any project that
 installs it. The guide for each optional layer is linked from the table
-above; the rest are here.
+above; the rest are here. To build on the library, read this file, then
+LOOP and MODEL-AND-TOOLS, then the guide for each layer you need.
+[AGENTS.md](AGENTS.md) is only for changing the library.
 
 | Reader       | Document                                                       | What it covers                                                      |
 | ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------- |
-| Using it     | [docs/CONCEPTS.md](docs/CONCEPTS.md)                           | The mental model, the glossary, the invariants. Read this first     |
-|              | [docs/LOOP.md](docs/LOOP.md)                                   | Every loop option and outcome, resuming, running a child session    |
+| Using it     | [docs/LOOP.md](docs/LOOP.md)                                   | Every loop option and outcome, resuming, running a child session    |
 |              | [docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md)             | Writing the model invoker and the tool executor                     |
 |              | [docs/PROVIDERS.md](docs/PROVIDERS.md)                         | Converting to and from provider formats, streaming, images, files   |
-|              | [docs/EVENTS.md](docs/EVENTS.md)                               | Every event type and its data                                       |
+|              | [docs/EVENTS.md](docs/EVENTS.md)                               | Reference: every event type and its data                            |
+|              | [docs/CONCEPTS.md](docs/CONCEPTS.md)                           | The mental model, the glossary for every term, the invariants       |
 |              | [docs/INSPECTING.md](docs/INSPECTING.md)                       | Seeing what a session did                                           |
-|              | [docs/ADOPTION.md](docs/ADOPTION.md)                           | Adding the kernel to a harness you already have                     |
 |              | [docs/API.md](docs/API.md)                                     | Every subpath and every export, one line each                       |
 |              | [examples/README.md](examples/README.md)                       | Runnable programs; `npm run examples` runs all that need no network |
+|              | [docs/ADOPTION.md](docs/ADOPTION.md)                           | Only for a harness that already exists: adding the kernel in steps  |
 | Deploying it | [docs/STORAGE.md](docs/STORAGE.md)                             | The storage interfaces, the shipped adapters, writing your own      |
 |              | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md)                 | Queues, workers, leases, running on several machines                |
 |              | [docs/MAILBOX.md](docs/MAILBOX.md)                             | Messages between sessions                                           |
 | Changing it  | [ARCHITECTURE.md](ARCHITECTURE.md)                             | Why it is built this way                                            |
 |              | [docs/SCOPE.md](docs/SCOPE.md)                                 | What belongs in the kernel and what does not                        |
+|              | [AGENTS.md](AGENTS.md)                                         | The rules for a change, the commands, where each thing lives        |
 |              | [docs/internals/CRASH-CASES.md](docs/internals/CRASH-CASES.md) | What the loop does when the journal ends after each event           |
+|              | [docs/internals/INVARIANTS.md](docs/internals/INVARIANTS.md)   | Every rule that holds in every version, with the test that pins it  |
 |              | [CHANGELOG.md](CHANGELOG.md)                                   | What each version added                                             |
 
 Coding agents: to build on the library, read this file, then
-[docs/CONCEPTS.md](docs/CONCEPTS.md), [docs/LOOP.md](docs/LOOP.md),
-[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), and
-[docs/ADOPTION.md](docs/ADOPTION.md). To change the library, read
-[AGENTS.md](AGENTS.md).
+[docs/LOOP.md](docs/LOOP.md) and
+[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), then one guide for each
+layer you need, with [docs/EVENTS.md](docs/EVENTS.md) as the reference and
+[docs/CONCEPTS.md](docs/CONCEPTS.md) for terms. To change the library, read
+[AGENTS.md](AGENTS.md); a builder does not need it.

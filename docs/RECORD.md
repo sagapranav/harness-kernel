@@ -21,7 +21,8 @@ own data key (`data.environment`, `data.change`, `data.feedback`,
 `evidenceRefs` too.
 
 The kernel defines the events and nothing more. Capturing an environment,
-diffing a workspace, running checks, and calling judges are the host's work.
+diffing a workspace, running checks, and calling judges are the host's work
+([SCOPE.md](SCOPE.md#what-stays-with-the-host)).
 
 ## Append a record
 
@@ -284,7 +285,8 @@ Four rules decide the two maps and the overall verdict:
   replaces the old version's verdict, which is the intent. A model judge
   that reuses a code check's ID replaces the code check's verdict too, and
   the overall `passed` then reads the judge's.
-- **A later verdict replaces an earlier one.** In `latestByEvaluator`, a later
+- **A later verdict replaces an earlier one.** Records are append-only, so
+  a verdict is not withdrawn; it is superseded. In `latestByEvaluator`, a later
   `evaluated` record from the same evaluator ID replaces the earlier one,
   whatever its target. A record that reports scores and no `passed` replaces
   the entry as well, with `passed: null`: the evaluator then counts neither
@@ -311,13 +313,3 @@ Events of other types leave the summary untouched. A `feedback.recorded` or
 [`examples/guarded-agent.ts`](../examples/guarded-agent.ts) records an
 environment, a rating, a passing check, and a judge that abstained, then
 prints the summary.
-
-## What stays with the host
-
-- Capturing the environment, and enforcing the limits and network policy it
-  describes.
-- Detecting file changes and computing digests and diffs.
-- Running checks and judges, and deciding what counts as a pass.
-- Rating scales, evaluator naming, and totals across sessions.
-- Withdrawing a verdict. Records are append-only; the way to supersede a
-  verdict is a later `evaluated` record from the same evaluator ID.

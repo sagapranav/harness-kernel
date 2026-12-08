@@ -65,8 +65,9 @@ step can end the loop call by appending `run.completed`.
 6. **Pending mail.** If steps 1 to 5 produced an outcome, return it, with
    one exception: after a `completed` outcome, if the mailbox holds pending
    mail, go on into the turn loop.
-7. **Cut-off turns.** With either cut-off option, apply its bound to a
-   cut-off turn that is last, or append the continue message
+7. **Cut-off turns.** With either cut-off option, apply its bound, when
+   `maxConsecutive` is set, to a cut-off turn that is last, or append the
+   continue message
    ([below](#cut-off-tool-calls)).
 
 Then the turn loop begins, and with it the checks of `maxTurns`, `signal`,
@@ -134,8 +135,8 @@ Notes on these rows:
   append by anything else makes the loop call throw `JournalConflictError`
   ("loop refuses to interleave with a foreign writer"). The next loop call
   repairs whatever the interrupted one left.
-- **Default journal.** With no guard option set, the events a loop call
-  appends are fixed
+- **Default journal.** With none of the opt-in loop options set, the
+  events a loop call appends are fixed
   ([CONCEPTS.md](../CONCEPTS.md#invariants) has the rule and its scope).
   `test/loop-guards.test.ts`, "with no guard option set the journal is
   byte-for-byte what it was", compares a whole journal with a recorded

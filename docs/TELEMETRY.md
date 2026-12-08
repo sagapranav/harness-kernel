@@ -9,6 +9,8 @@ time.
 
 This document also covers two loop options that record why a session's
 requests changed: the config-change marker and the context fingerprint.
+Prices, totals across sessions, and acting on a fingerprint are the host's
+([SCOPE.md](SCOPE.md#what-stays-with-the-host)).
 
 ## Compute the summary
 
@@ -102,6 +104,8 @@ How to read these figures is in [CACHING.md](CACHING.md#cache-health).
 one way: the host's `ModelInvoker` returns `telemetry.costUsd`. Of the
 built-in normalizers only `fromOpenAIChatCompletion()` sets it, from the
 `usage.cost` an OpenRouter response reports. The kernel has no price table.
+The total is a floating-point sum, so it can read `1.2000000000000002`:
+round it for display and compare it with a tolerance.
 
 Each model call falls into one of three groups:
 
@@ -284,15 +288,3 @@ list `next` was computed from; otherwise it throws a `TypeError`.
 `fingerprintContext()` throws on a value that cannot round-trip through JSON
 (an explicit `undefined` property, a `Date`). Journaled messages are always
 clean; a custom `project` function or a config built in memory might not be.
-
-## What stays with the host
-
-- **Prices.** To put a figure on calls whose telemetry has no `costUsd`,
-  return one from your `ModelInvoker`, or give the budget a `priceModelCall`
-  hook ([GUARDS.md](GUARDS.md)).
-- **Totals across sessions.** Add the summaries of a parent and its child
-  sessions, or of every session of a user.
-- **Storing and comparing configs.** The marker records that the ID or
-  version changed, not what changed, and not whether the change is allowed.
-- **Acting on a fingerprint.** Alerting on a lost cache prefix and placing
-  cache breakpoints ([CACHING.md](CACHING.md)) are the host's decisions.

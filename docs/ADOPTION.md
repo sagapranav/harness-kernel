@@ -1,8 +1,11 @@
 # Adoption recipes
 
-These recipes add the kernel to a harness you already have, one step at a
-time. They are in the order most hosts adopt them. Each one works without the
-ones after it, and each links to the guide that owns the detail.
+This page is for a harness that already exists. It adds the kernel to it
+one step at a time, in the order most hosts adopt them. A new harness starts
+from the [README](../README.md) and [LOOP.md](LOOP.md) and does not need
+this page. Each step works without the ones after it. The first step has the
+code that is particular to adopting; the others say what the step adds and
+link to the guide that has the code.
 
 | Step | Recipe                                                              | Guide                                      |
 | ---- | ------------------------------------------------------------------- | ------------------------------------------ |
@@ -165,28 +168,9 @@ const storage = createFileStorage("./harness-data");
 ```
 
 For a database, implement the ports you need, starting with `JournalStore`,
-and put them in a bundle. Then run the conformance checks against a
-disposable database. The contract for each port, including what must be
-atomic, is in [STORAGE.md](STORAGE.md).
-
-```ts
-// Fragment: assumes journal is your own JournalStore adapter on a disposable database.
-const base = createMemoryStorage();
-const storage: HarnessStorage = {
-  ...base,
-  journal,
-  profile: {
-    ...base.profile,
-    name: "postgres-journal",
-    journal: {
-      adapter: "PostgresJournalStore",
-      durability: "durable",
-      coordination: "distributed",
-    },
-  },
-};
-assertStorageConformance(await checkHarnessStorage(storage));
-```
+put them in a bundle beside the memory adapters for the rest, and run the
+conformance checks against a disposable database
+([STORAGE.md](STORAGE.md#conformance-checks)).
 
 ## Add approvals and a budget
 
@@ -195,39 +179,16 @@ the tool starts. It returns `allow`, `deny` or `ask`. A denied call never
 runs, and the model is shown your reason. An `ask` holds the call: the loop
 returns a `checkpointed` outcome with `awaiting: "authorization"`, and you
 call the loop again when you have an answer. A budget stops the loop with a
-`limited` outcome before the model call that would exceed a bound.
+`limited` outcome before the first model call after a bound is reached.
 
-```ts
-// Fragment: assumes sessionId, config, journal, model and actions from the first recipe, and approvals, a Map your host fills in.
-const outcome = await runAgentLoop({
-  sessionId,
-  config,
-  journal,
-  model,
-  actions,
-  authorizeAction: async (invocation) => {
-    if (invocation.call.name === "lookup_order") return { decision: "allow" };
-    const answer = approvals.get(invocation.idempotencyKey ?? "");
-    if (answer === "approved") return { decision: "allow" };
-    if (answer === "rejected") {
-      return { decision: "deny", reason: "A supervisor declined this." };
-    }
-    return { decision: "ask", reason: "Refunds need a supervisor." };
-  },
-  budget: {
-    maxModelCalls: 40,
-    maxCostUsd: 2,
-    priceModelCall: (telemetry) =>
-      (telemetry.usage.inputTokens * 3 + telemetry.usage.outputTokens * 15) /
-      1_000_000,
-  },
-});
-```
+The gate hook, the budget object and the code that answers a held call are
+in [GUARDS.md](GUARDS.md). Pass both options to the `runAgentLoop()` call of
+the first recipe.
 
 Key your approvals on `invocation.idempotencyKey`, because providers can
 reuse a call ID in a later turn. When a call is held, the outcome's
 `heldCalls` gives that key for each one, so the code that collects the
-answer stores it with `approvals.set(held.idempotencyKey, "approved")`. Your rules, the place approvals are stored
+answer stores it under the same key. Your rules, the place approvals are stored
 and the screen that shows a request stay in your host. Make the gate the only
 place that decides: a second check inside `ActionExecutor.execute()` runs
 after the action is journaled as started, so its refusal is recorded as a
@@ -243,40 +204,9 @@ call has returned, append what people and checks said about the session. These
 are ordinary journal events that your host appends; the kernel runs no checks
 and no judges.
 
-```ts
-// Fragment: assumes session and journal from the first recipe.
-await journal.append(
-  session.id,
-  environmentEvent({ harness: { name: "support-agent", version: "1.4.0" } }),
-);
-
-// ...the loop call...
-
-const target = { sessionId: session.id };
-await journal.append(
-  session.id,
-  feedbackEvent({
-    target,
-    author: { kind: "human", id: "agent-lead" },
-    kind: "rating",
-    value: true,
-  }),
-);
-await journal.append(
-  session.id,
-  evaluationEvent({
-    evaluator: { kind: "code", id: "refund-policy-check", version: "1.0.0" },
-    target,
-    outcome: "evaluated",
-    scores: { violations: 0 },
-    passed: true,
-    evidenceRefs: [],
-  }),
-);
-
-const events = await journal.read(session.id);
-const summary = foldProjection(session.id, events, evaluationProjection).state;
-```
+`environmentEvent()`, `feedbackEvent()` and `evaluationEvent()` build the
+events, and your host appends them with `journal.append()`
+([RECORD.md](RECORD.md#append-a-record) has the code).
 
 `evaluationProjection` is a derived view (a projection, in the code):
 `foldProjection()` computes it from the events, and you can compute it again
@@ -290,20 +220,11 @@ Everything about a session can be computed from its journal. Three views
 ship: an HTML viewer, a telemetry summary, and an export to the Agent
 Trajectory Interchange Format (ATIF) for other tools.
 
-```ts
-// Fragment: assumes storage, session and config from the first recipe; renderSessionViewer is from the /node subpath.
-const html = await renderSessionViewer(storage, session.id);
-
-const events = await storage.journal.read(session.id);
-const telemetry = foldProjection(session.id, events, telemetryProjection).state;
-
-const trajectory = toAtifTrajectory({
-  session,
-  events,
-  config,
-  agent: { name: "support-agent", version: "1.4.0" },
-});
-```
+`renderSessionViewer(storage, sessionId)` returns the page
+([INSPECTING.md](INSPECTING.md)), `foldProjection()` with
+`telemetryProjection` the summary
+([TELEMETRY.md](TELEMETRY.md#compute-the-summary)), and `toAtifTrajectory()`
+the export ([EXPORT.md](EXPORT.md)).
 
 For a view of your own (a UI index, a search table), write a
 `ProjectionDefinition` and fold it the same way; `storage.projections` can
@@ -319,35 +240,13 @@ ATIF has no field for, so keep the journal. See
 Fork a child session when a separate context buys isolation or an independent
 check. The child gets its own journal and its own config, which may name a
 different model. The usual place to start one is the tool call that asked
-for it:
+for it.
 
-```ts
-// Fragment: assumes sessions, storage, model and actions from the first recipe, a childConfig, and invocation from ActionExecutor.execute.
-const child = await sessions.fork(invocation.sessionId, childConfig, {
-  id: `child_${invocation.idempotencyKey}`,
-  purpose: "Check the refund against policy",
-  linkInParent: false,
-});
-await storage.journal.append(
-  child.id,
-  userMessage("Check this refund against the refund policy."),
-);
-
-const outcome = await runAgentLoop({
-  sessionId: child.id,
-  config: childConfig,
-  journal: storage.journal,
-  model,
-  actions,
-  // Without this the child's model sees none of the parent's messages.
-  project: () => sessions.project(child.id),
-});
-// Return the child's conclusion as this tool call's receipt.
-```
-
-The four parts of the recipe (the child ID from the idempotency key,
-`linkInParent: false`, the task as the child's first message, and
-`project`) and what the child inherits are explained in
+The recipe is one function that the tool's executor and the parent's
+`reconcileAction` both call, so a crash in the middle neither loses the
+child nor starts a second one
+([Spawning a child from a tool call](LOOP.md#spawning-a-child-from-a-tool-call)).
+What the child inherits is in
 [Running a child session](LOOP.md#running-a-child-session). To run the child
 on a worker instead, and for the other ways to bring its result back, see
 [ORCHESTRATION.md](ORCHESTRATION.md#dispatching-a-child-session-to-a-worker).
@@ -358,20 +257,9 @@ When work has to outlive the process that accepted it, enqueue a small
 reference to the session and let a worker run the loop. The journal and your
 `ModelInvoker` and `ActionExecutor` stay as they are.
 
-```ts
-// Fragment: assumes sessions and session from the first recipe, and agentWorker from ORCHESTRATION.md.
-const queue = new MemoryWorkQueue();
-const dispatcher = new SessionWorkDispatcher(sessions, queue);
-
-// Where a request is accepted:
-await dispatcher.dispatch(session.id);
-
-// In each worker process:
-const worker = agentWorker("worker-1", workerParts);
-while ((await worker.runOne()).status !== "idle") {
-  // One delivery per call.
-}
-```
+A `SessionWorkDispatcher` enqueues the reference where a request is
+accepted, and each worker process calls `runOne()` on a worker
+([ORCHESTRATION.md](ORCHESTRATION.md#the-worker-host) has the code).
 
 For more than one worker you need a `WorkQueue` adapter for your queue and a
 `FencedJournalStore` adapter for your database, both checked with

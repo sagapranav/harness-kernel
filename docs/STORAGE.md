@@ -5,7 +5,9 @@ give. It does not choose a database. Each kind of data is saved through a
 **port**, an interface the kernel defines, and an **adapter** is one
 implementation of a port. Adapters for memory and for the local filesystem
 ship with the library. You write an adapter for anything else: SQLite,
-Postgres, object storage, browser storage, or a remote service.
+Postgres, object storage, browser storage, or a remote service. Backups,
+retention, access control and encryption are the host's
+([SCOPE.md](SCOPE.md#what-stays-with-the-host)).
 
 ```ts
 import {
@@ -46,10 +48,18 @@ The ports are independent, so a bundle can mix backends: for example a
 transactional database for the journal and the session catalog, object storage
 for artifacts, and any convenient store for projections. The journal and the
 artifacts it refers to are what you must not lose. Everything in the
-projection store can be deleted and rebuilt from them.
+projection store can be deleted and rebuilt from them. The ports have no
+delete method, so the kernel never removes a session, an event or an
+artifact.
 
 The mailbox, the work queue and the journal lease are separate ports outside
 the bundle. See [Ports outside the bundle](#ports-outside-the-bundle).
+
+Two things carry the name sessions. `storage.sessions` is the session
+catalog, a store. The `SessionManager` built over the journal and that
+catalog is what creates, forks and projects sessions. In the guides a
+variable named `sessions` is always a `SessionManager`, and a variable that
+holds the catalog is named `catalog`.
 
 ## The journal
 
@@ -201,6 +211,8 @@ session and each `ImmutableRunConfig`. Both are written once. Putting the same
 value again succeeds, and putting a different value under an existing ID
 throws. An adapter needs a unique key plus a comparison of the stored value
 (the `jsonEqual` helper), or a hash of the canonical JSON (`canonicalJson`).
+`getSession(id)` and `getConfig(id)` return `null` for an ID that is not
+stored.
 
 A config is compared whole: every field counts, `createdAt` and `version`
 included. A different config under a stored ID throws
@@ -233,8 +245,12 @@ adapter reports the conflict the same way:
 The usual cause is a config with a fixed `id` and `createdAt: nowIso()`. It
 works with memory storage and throws on the second start with file storage.
 Write a config with a fixed `id` as a constant, `createdAt` included, and
-give a changed config a new `id`. A different descriptor under a stored
-session ID throws a plain `Error`, `immutable session conflict: <id>`.
+give a changed config a new `id`.
+
+A session ID is used once. `sessions.create()` and `sessions.fork()` throw
+when the ID they are given already has a session. Test for that error with
+its guard function, not by its message, which is not part of the contract.
+To find out beforehand, call `getSession(id)`.
 
 ### Listing sessions
 
@@ -426,10 +442,3 @@ ES2022 and Web Crypto. Import it from the package root.
 The filesystem adapters, the file mailbox and the session viewer are in
 `@sagapranav/harness-kernel/node`. Do not import that subpath from a bundle
 that runs outside Node. The full list of subpaths is in [API.md](API.md).
-
-## What stays with the host
-
-- The choice of database, and writing and qualifying its adapters.
-- Backups, retention and deletion. The ports have no delete method, so the
-  kernel never removes a session, an event or an artifact.
-- Access control and encryption for what is stored.

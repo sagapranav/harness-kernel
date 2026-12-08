@@ -8,7 +8,9 @@ any outcome, or after a crash, call it again with the same session ID.
 
 The loop never sends a request to a model and never runs a tool itself. The
 host (your program) supplies a `ModelInvoker` and an `ActionExecutor`;
-[MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md) shows how to write both.
+[MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md) shows how to write both, and
+[SCOPE.md](SCOPE.md#what-stays-with-the-host) lists everything else that is
+the host's.
 [CONCEPTS.md](CONCEPTS.md) defines session, journal, turn, run and the other
 terms used here.
 
@@ -136,13 +138,13 @@ and off unless you set it.
 | Option                      | Type                                       | Default                    | What it does                                                                      | More                                                             |
 | --------------------------- | ------------------------------------------ | -------------------------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | **Required**                |                                            |                            |                                                                                   |                                                                  |
-| `sessionId`                 | `string`                                   | none                       | The session to move forward                                                       | [Resuming](#resuming)                                            |
+| `sessionId`                 | `string`                                   | none                       | The session to move forward; the loop does not check that it exists               | [Below](#the-session-has-to-exist)                               |
 | `config`                    | `ImmutableRunConfig`                       | none                       | Model, system prompt, tool definitions and settings for this loop call            | [Model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker)      |
 | `journal`                   | `JournalStore`                             | none                       | Where events are read and appended                                                | [STORAGE.md](STORAGE.md)                                         |
 | `model`                     | `ModelInvoker`                             | none                       | Calls the model                                                                   | [Model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker)      |
 | `actions`                   | `ActionExecutor`                           | none                       | Runs tool calls                                                                   | [Action executor](MODEL-AND-TOOLS.md#writing-an-action-executor) |
 | **Control**                 |                                            |                            |                                                                                   |                                                                  |
-| `maxTurns`                  | `number`                                   | `100`                      | Most turns this loop call may make; then `limited`                                | [Limits](#turn-limit-and-model-call-budget)                      |
+| `maxTurns`                  | `number`                                   | none: no turn limit        | Most turns this loop call may make; then `limited`                                | [Limits](#turn-limit-and-model-call-budget)                      |
 | `signal`                    | `AbortSignal`                              | none                       | Checked before each turn; passed to the invoker and the executor                  | [Cancelling](#cancelling-a-loop-call)                            |
 | `beforeTurn`                | hook                                       | none                       | Awaited before each turn; renew leases here                                       | [Hooks](#hook-signatures)                                        |
 | `shouldCheckpoint`          | hook                                       | none                       | Return a reason before a turn to stop with `checkpointed`                         | [Hooks](#hook-signatures)                                        |
@@ -171,6 +173,21 @@ and off unless you set it.
 An option with an invalid value (a negative `maxTurns`, a `budget` that is
 not an object, an unknown key in a cut-off option) throws `TypeError` before
 anything is appended.
+
+No option limits a loop call unless the host sets it: the kernel has no
+turn, spend, token or output limit of its own, and the model is shown none
+of the limits a host sets
+([GUARDS.md](GUARDS.md#the-model-does-not-see-the-limits)).
+
+### The session has to exist
+
+The loop reads and appends under `sessionId` and checks nothing else about
+it. Under an ID that no session was created with, a loop call makes a model
+call with an empty context and leaves a journal with no `session.started`.
+Create the session first, with `sessions.create()` or `sessions.fork()`. To
+check an ID, ask the catalog of the storage bundle:
+`storage.sessions.getSession(id)` returns `null` for an unknown session ID,
+and `getConfig(id)` returns `null` for an unknown config ID.
 
 ### Hook signatures
 
@@ -213,6 +230,23 @@ by repair, before any turn, has `turns: 0`.
 | `failed`       | `error`                                             | A model call, a reply, a host hook or a cost bound failed   | Read `error`, fix the cause, call again                    |
 | `cancelled`    | none                                                | `signal` was aborted, or a reply had stop reason `aborted`  | Stop. Call again later to continue                         |
 | `limited`      | `limit`, `kind?`                                    | A bound was reached                                         | Depends on `kind` (second table below)                     |
+
+**Reading the final answer.** The answer of a `completed` loop call is the
+last assistant message in the journal. The outcome does not carry it:
+
+```ts
+// Fragment: assumes `journal` and `sessionId`, after a loop call that returned `completed`.
+const messages = (await journal.read(sessionId))
+  .map((event) => eventData(event, EVENT_TYPES.messageAppended)?.message)
+  .filter((message) => message?.role === "assistant");
+const answer = (messages.at(-1)?.content ?? [])
+  .map((block) => (block.type === "text" ? block.text : ""))
+  .join("");
+```
+
+When a tool ended the run, the last assistant message holds the call that
+ended it, and the answer is what that tool was given
+([Ending a run from a tool](MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)).
 
 `completedByCallIds` is present only when a tool ended the run
 ([Ending a run from a tool](MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)). `failed` covers a
@@ -345,7 +379,27 @@ returns a receipt with status `succeeded` or `failed`, or `null` when the
 result is not known yet. A `null` keeps the session checkpointed. When the
 check happens outside a loop call, record its result with
 `appendActionReconciliation(journal, invocation, receipt)` and then call the
-loop. `inspectActionState(events)` lists what a journal has open.
+loop.
+
+`inspectActionState(events)` lists what a journal has open, without changing
+it. It returns five lists, each empty when the journal has nothing of that
+kind:
+
+<!-- fields: ActionStateInspection -->
+
+| List                    | Each entry has                                       | The tool calls that                                       |
+| ----------------------- | ---------------------------------------------------- | --------------------------------------------------------- |
+| `unstartedCalls`        | `call`, `turnId`                                     | Were issued and never started, and are not held or denied |
+| `unresolved`            | `invocation`, `receipt?`                             | Started and have no final receipt: reconcile these        |
+| `missingResults`        | `invocation`, `receipt`                              | Have a final receipt and no tool-result message yet       |
+| `awaitingAuthorization` | `call`, `turnId`, `requestEventId`, `hasPlaceholder` | The gate is holding                                       |
+| `deniedWithoutResult`   | `call`, `turnId`, `decisionEventId`, `reason`        | The gate denied, with the denial message not yet written  |
+
+In `unresolved`, `receipt` is the `pending` or `unknown` receipt when one
+was journaled. In `awaitingAuthorization`, `requestEventId` is `null` and
+`hasPlaceholder` is `false` when a crash came before the request or the
+placeholder was written. `projectToolCalls()` gives the same facts per call
+([EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)).
 
 ```ts
 // Fragment: assumes `options` (the five required options) and `tickets`, your client.
@@ -411,54 +465,184 @@ project: () => sessions.project(child.id)
 `sessions.project(child.id)` returns the inherited context (the parent's
 context as of the fork point) followed by the child's own messages. Without
 `project` the loop call runs, and the model sees only the child's messages.
+For a root session `sessions.project(id)` returns what the loop computes by
+default, so a host can pass the same hook for every session. For an ID the
+catalog does not hold it throws `session not found: <id>`.
 
 ### Spawning a child from a tool call
 
 The supported way to start a child is from inside the parent's
-`ActionExecutor`, in the tool call that asked for it:
+`ActionExecutor`, in the tool call that asked for it. A process can stop at
+any point of that call, so the recipe is one function that is safe to call
+twice for the same tool call: the executor calls it, and after a crash the
+parent's `reconcileAction` calls it again.
 
 ```ts
-// Fragment: assumes `storage`, `sessions`, `model` and `actions` from the first snippet,
-// `childConfig`, and the `invocation` the parent's ActionExecutor received.
-const child = await sessions.fork(invocation.sessionId, childConfig, {
-  id: `child_${invocation.idempotencyKey}`,
-  purpose: "Check the answer independently",
-  linkInParent: false,
-});
-await storage.journal.append(child.id, userMessage("Verify the answer above."));
+import {
+  EVENT_TYPES,
+  eventData,
+  runAgentLoop,
+  userMessage,
+  type ActionExecutor,
+  type ActionInvocation,
+  type ActionReceipt,
+  type AgentLoopOptions,
+  type ImmutableRunConfig,
+  type JournalEvent,
+  type JournalStore,
+  type ModelInvoker,
+  type SessionCatalog,
+  type SessionManager,
+} from "@sagapranav/harness-kernel";
+
+export interface ChildHost {
+  journal: JournalStore;
+  catalog: SessionCatalog; // `storage.sessions`
+  sessions: SessionManager;
+  childConfig: ImmutableRunConfig;
+  model: ModelInvoker;
+  actions: ActionExecutor; // the child's own tools
+  reconcileAction?: AgentLoopOptions["reconcileAction"]; // for those tools
+}
+
+/** The text of the last assistant message in a journal. */
+function lastAssistantText(events: JournalEvent[]): string {
+  const message = events
+    .map((event) => eventData(event, EVENT_TYPES.messageAppended)?.message)
+    .filter((candidate) => candidate?.role === "assistant")
+    .at(-1);
+  return (message?.content ?? [])
+    .map((block) => (block.type === "text" ? block.text : ""))
+    .join("");
+}
+
+export async function runChildFor(
+  host: ChildHost,
+  invocation: ActionInvocation,
+  task: string,
+): Promise<ActionReceipt> {
+  // 1. Get or create. The ID names this tool call and survives a crash.
+  const childId = `child_${invocation.idempotencyKey}`;
+  if ((await host.catalog.getSession(childId)) === null) {
+    await host.sessions.fork(invocation.sessionId, host.childConfig, {
+      id: childId,
+      purpose: "Sub-agent for one tool call",
+      linkInParent: false,
+    });
+  }
+
+  // 2. Append the task only if the child has no message yet.
+  let events = await host.journal.read(childId);
+  if (!events.some((event) => event.type === EVENT_TYPES.messageAppended)) {
+    await host.journal.append(childId, userMessage(task));
+  }
+
+  // 3. Skip the loop if the child's last loop call ended `completed`.
+  const lastOutcome = events
+    .map((event) => eventData(event, EVENT_TYPES.runCompleted)?.outcome)
+    .filter((outcome) => outcome !== undefined)
+    .at(-1);
+  const outcome =
+    lastOutcome?.status === "completed"
+      ? lastOutcome
+      : await runAgentLoop({
+          sessionId: childId,
+          config: host.childConfig,
+          journal: host.journal,
+          model: host.model,
+          actions: host.actions,
+          project: () => host.sessions.project(childId),
+          ...(host.reconcileAction === undefined
+            ? {}
+            : { reconcileAction: host.reconcileAction }),
+        });
+
+  // 4. Build the receipt from the child's outcome.
+  events = await host.journal.read(childId);
+  const completed = outcome.status === "completed";
+  return {
+    invocationId: invocation.invocationId,
+    // A checkpointed child is not finished. `pending` keeps the parent
+    // checkpointed, and its next loop call asks `reconcileAction` again.
+    status: completed
+      ? "succeeded"
+      : outcome.status === "checkpointed"
+        ? "pending"
+        : "failed",
+    content: [
+      {
+        type: "text",
+        text: completed
+          ? lastAssistantText(events)
+          : `The sub-agent ended ${outcome.status}.`,
+      },
+    ],
+    externalOperationId: childId,
+  };
+}
+```
+
+The parent's executor and its `reconcileAction` call the same function:
+
+```ts
+// Fragment: assumes `runChildFor` and a `ChildHost` in `host` from the block above,
+// and the parent's five required options in `options`.
+const taskOf = (invocation: ActionInvocation) =>
+  String((invocation.call.input as { task: string }).task);
 
 const outcome = await runAgentLoop({
-  sessionId: child.id,
-  config: childConfig,
-  journal: storage.journal,
-  model,
-  actions,
-  project: () => sessions.project(child.id),
+  ...options,
+  actions: {
+    execute: (invocation) => runChildFor(host, invocation, taskOf(invocation)),
+  },
+  reconcileAction: async ({ invocation }) =>
+    invocation.call.name === "delegate"
+      ? runChildFor(host, invocation, taskOf(invocation))
+      : null,
 });
 ```
 
-Four things make this recipe work:
+What each part is for:
 
 - **The child ID comes from `invocation.idempotencyKey`.** The key names this
   one tool call and is the same after a crash, so the child of a call can be
-  found again (by `reconcileAction`, for example). The call ID alone can
-  repeat on a later turn. `fork()` with an ID that already exists throws
-  `immutable session conflict`; `SessionWorkDispatcher.forkAndDispatch()`
-  reuses the session instead ([ORCHESTRATION.md](ORCHESTRATION.md)).
+  found again. The call ID alone can repeat on a later turn. `create()` and
+  `fork()` throw for an ID that already has a session
+  ([STORAGE.md](STORAGE.md#the-session-catalog)), so the recipe asks the
+  catalog first. `SessionWorkDispatcher.forkAndDispatch()` does the same for
+  a child it dispatches to a worker ([ORCHESTRATION.md](ORCHESTRATION.md)).
 - **`linkInParent: false`.** The loop is the only writer of the parent's
   journal during a loop call. A `child.started` append from the executor
   would make the loop's next append fail with `JournalConflictError`. The
   tool call's receipt records the spawn.
-- **The task is the child's first message.** The child does not inherit the
-  assistant message that asked for it (next section), so whatever the parent
-  wants done has to be appended to the child's journal.
+- **The task is the child's first message, appended once.** The child does
+  not inherit the assistant message that asked for it (next section), so
+  whatever the parent wants done has to be appended to the child's journal.
+  A second task after a crash would be a second request.
+- **A completed child is not run again.** A loop call on a completed session
+  makes a model call ([Resuming](#resuming)), so the recipe reads the child's
+  last `run.completed` first and reuses its outcome.
 - **`project`**, as above.
+- **A checkpointed child gives a `pending` receipt.** A child whose own tool
+  call was interrupted returns `checkpointed` from its next loop call unless
+  that loop call has a `reconcileAction` too (`host.reconcileAction` here).
+  A `failed` receipt for it would be final: the parent's model would be told
+  the sub-agent failed and the child could not be picked up under that call.
+  A `pending` receipt keeps the parent `checkpointed`, and returned from
+  `reconcileAction` it counts as no answer, the same as `null`.
 
-The executor can run the child to its outcome and return the conclusion as
-its receipt, as here, or dispatch it to a worker and return at once
+A crash during the child's model call leaves the parent's journal ending
+at the `delegate` call's `action.started`. The parent's next loop call asks
+`reconcileAction`, which finds the child, appends no second task, runs it to
+`completed` and returns the receipt. The executor ran `delegate` once.
+
+The function runs the child to its outcome and returns the conclusion as the
+receipt. The other way is to dispatch the child to a worker and return at
+once
 ([ORCHESTRATION.md](ORCHESTRATION.md#dispatching-a-child-session-to-a-worker)).
-[`examples/manager-workers.ts`](../examples/manager-workers.ts) runs the
-recipe end to end and prints the child's first context.
+[`examples/manager-workers.ts`](../examples/manager-workers.ts) runs a
+spawn end to end, without the crash handling, and prints the child's first
+context.
 
 ### What a child inherits
 
@@ -536,9 +720,23 @@ list of messages, for a host that assembles a child's context itself:
 | `followedBy`            | The messages that come after: the child's own. A call they answer is not unanswered        |
 | `startedPlaceholderIds` | IDs of placeholder messages whose call has since started, which no longer count as results |
 
+### Create options
+
+`sessions.create(config, options)` starts a root session. It stores the
+config and the session's descriptor in the catalog, appends
+`session.started` as the journal's first event, and returns the descriptor.
+All three options are optional:
+
+| Option     | Default        | Meaning                                                       |
+| ---------- | -------------- | ------------------------------------------------------------- |
+| `id`       | a generated ID | The session ID. It must be new                                |
+| `purpose`  | none           | Free text stored on the descriptor and in `session.started`   |
+| `metadata` | none           | Host data stored on the descriptor; the kernel never reads it |
+
 ### Fork options
 
-`sessions.fork(parentId, config, options)` takes:
+`sessions.fork(parentId, config, options)` takes the three create options,
+which describe the child, and two of its own:
 
 | Option         | Default                 | Meaning                                                                    |
 | -------------- | ----------------------- | -------------------------------------------------------------------------- |
@@ -570,10 +768,15 @@ covered in
 Two bounds stop a loop that keeps calling the model. They count different
 things over different spans.
 
-| Bound                  | Counts                                     | Span                             | Counted in     | Default |
-| ---------------------- | ------------------------------------------ | -------------------------------- | -------------- | ------- |
-| `maxTurns`             | Turns; a retried model call is one turn    | One loop call; 0 again each time | Process memory | `100`   |
-| `budget.maxModelCalls` | `model.call.started` events; every attempt | The session, or the current run  | The journal    | none    |
+| Bound                  | Counts                                     | Span                             | Counted in     |
+| ---------------------- | ------------------------------------------ | -------------------------------- | -------------- |
+| `maxTurns`             | Turns; a retried model call is one turn    | One loop call; 0 again each time | Process memory |
+| `budget.maxModelCalls` | `model.call.started` events; every attempt | The session, or the current run  | The journal    |
+
+Neither has a default. With `maxTurns` unset there is no turn limit: a loop
+call goes on until the model finishes, a checkpoint, a failure, a cancel, or
+a bound the host set. A host that wants a loop call to hand back after 100
+turns sets `maxTurns: 100`.
 
 `maxTurns` bounds one slice of work: how long a single loop call may go on
 before it hands control back. A host that calls again after every
@@ -582,18 +785,5 @@ so it does not bound a run. `budget.maxModelCalls` with `scope: "run"` is the
 bound for "this run may call the model at most N times, however many loop
 calls and crashes that takes". When both are reached at the same turn
 boundary, the turn limit is reported. [GUARDS.md](GUARDS.md#budget) describes
-the budget.
-
-## What stays with the host
-
-- Calling the provider: the HTTP request, authentication, and which errors
-  are worth a retry.
-- The tools, their input validation, and making their effects safe to repeat.
-- When to call the loop again after each outcome, and whether to at all.
-- Establishing the result of an interrupted tool call (`reconcileAction`).
-- Deadlines. The loop has no clock; use `signal`, `shouldCheckpoint`, and
-  your retry hook.
-- Which tool may finish a run, where the final answer is stored, and how
-  often a cut-off model gets another turn.
-- Writing compaction summaries, approving tool calls, and pricing model
-  calls. [SCOPE.md](SCOPE.md) lists everything the kernel leaves out.
+the budget. The model is told about neither bound
+([GUARDS.md](GUARDS.md#the-model-does-not-see-the-limits)).

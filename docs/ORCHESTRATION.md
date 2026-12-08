@@ -12,7 +12,9 @@ replaced. Because they are separate, the same agent code runs:
 
 You do not need any of this to run an agent in one process: `runAgentLoop()`
 works without a queue ([LOOP.md](LOOP.md)). Add a queue when work has to
-outlive the process that accepted it, or when several workers share it.
+outlive the process that accepted it, or when several workers share it. The
+choice of queue, the polling and scaling of workers, and the order of a
+workflow are the host's ([SCOPE.md](SCOPE.md#what-stays-with-the-host)).
 
 | Kind of state | Examples                                                    | Port           |
 | ------------- | ----------------------------------------------------------- | -------------- |
@@ -487,15 +489,3 @@ lookup by work ID or an atomic checkpoint. Such an adapter can pair the queue
 with a table of work records. Delivery can happen twice with such a pair; the
 stable work ID, the journal lease and action idempotency are what make that
 harmless.
-
-## What stays with the host
-
-- The choice of queue, database, cloud and model provider.
-- Polling, concurrency and scaling of workers.
-- Workflow order and dependencies between steps.
-- Credentials and how workers obtain them.
-- Browsers, sandboxes and other tool resources, including their cleanup
-  between sessions. They sit behind your `ActionExecutor`.
-- Deciding which failures are retried.
-
-The full list of what the kernel leaves out is in [SCOPE.md](SCOPE.md).

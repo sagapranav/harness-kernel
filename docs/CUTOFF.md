@@ -3,9 +3,10 @@
 A model's output can stop before it is finished, because it reached
 `maxOutputTokens` or because the provider ended the stream. By default
 `runAgentLoop()` stops and leaves the decision to the host. Two loop options
-([LOOP.md](LOOP.md#options)) let the loop respond instead, each up to a
-bound. This guide covers both, the bound they share, and what the host's
-`ModelInvoker` must do for the first one.
+([LOOP.md](LOOP.md#options)) let the loop respond instead. This guide covers
+both, the bound a host can put on them, and what the host's `ModelInvoker`
+must do for the first one. The output limit, the bound and the wording are
+the host's choices ([SCOPE.md](SCOPE.md#what-stays-with-the-host)).
 
 |                      | Cut-off tool call                                                 | Cut-off answer                                      |
 | -------------------- | ----------------------------------------------------------------- | --------------------------------------------------- |
@@ -14,14 +15,14 @@ bound. This guide covers both, the bound they share, and what the host's
 | Option               | `recoverMalformedToolCalls`                                       | `continueAfterOutputLimit`                          |
 | With the option      | The call is not run and gets an error result; the other calls run | The loop appends a user message asking for the rest |
 | Added to the journal | The message as it arrived, and a tool result per malformed call   | One user message, the continue message              |
-| At the bound         | `limited`, `kind: "malformed_tool_calls"`                         | `limited`, `kind: "output_limit"`                   |
+| At `maxConsecutive`  | `limited`, `kind: "malformed_tool_calls"`                         | `limited`, `kind: "output_limit"`                   |
 
 ```ts
 // Fragment: assumes `options` (the five required options). `model` must encode
 // with `malformedToolCalls: "encode"`, shown below.
 const outcome = await runAgentLoop({
   ...options,
-  recoverMalformedToolCalls: true, // the same as { maxConsecutive: 3 }
+  recoverMalformedToolCalls: { maxConsecutive: 3 },
   continueAfterOutputLimit: {
     maxConsecutive: 2,
     message: "You were cut off. Continue from the exact point you stopped.",
@@ -205,6 +206,7 @@ bounds.
 const outcome = await runAgentLoop({
   ...options,
   continueAfterOutputLimit: {
+    maxConsecutive: 3,
     message: ({ consecutive }) =>
       consecutive === 1
         ? "You were cut off. Continue from the exact point you stopped."
@@ -230,7 +232,25 @@ the next request ([PROVIDERS.md](PROVIDERS.md#empty-assistant-messages)).
 ## The bound on cut-off turns
 
 A model that is cut off once is often cut off again, and each such turn
-costs a full output allowance. `maxConsecutive` bounds that.
+costs a full output allowance. Neither option has a bound of its own. Set to
+`true`, or to an object without `maxConsecutive`, it answers every cut-off
+turn, however many come in a row. Without `maxConsecutive` and without a
+`budget`, a model that is cut off the same way every time is asked again
+until the host cancels. The bound and the budget are the host's backstops:
+
+```ts
+// Fragment: assumes `options` (the five required options).
+const outcome = await runAgentLoop({
+  ...options,
+  recoverMalformedToolCalls: { maxConsecutive: 3 },
+  continueAfterOutputLimit: { maxConsecutive: 3 },
+  budget: { maxCostUsd: 5, scope: "run" },
+});
+if (outcome.status === "limited") {
+  // `kind` is "malformed_tool_calls" or "output_limit" for the bound,
+  // and "cost" for the budget.
+}
+```
 
 - A **cut-off turn** is a turn the loop answered instead of accepting: one
   with a malformed tool call, or a cut-off answer that the loop followed with
@@ -244,9 +264,9 @@ costs a full output allowance. `maxConsecutive` bounds that.
   one more arrives, the loop journals it and its results and returns
   `{ status: "limited", limit: maxConsecutive, kind }`. The outcome is the
   only record of the stop.
-- The default is 3: three cut-off turns each get another model call, and a
-  fourth ends the loop call. `0` never retries, which suits a host that
-  wants to write its own instruction to the model before calling again.
+- With `maxConsecutive: 3`, three cut-off turns each get another model call,
+  and a fourth ends the loop call. `0` never retries, which suits a host
+  that wants to write its own instruction to the model before calling again.
 - Calling the loop again after that `limited` outcome starts a new streak
   with the full allowance. That call is the host's decision to allow another
   round, for example under a config with a larger `maxOutputTokens`.
@@ -256,20 +276,13 @@ slices (`maxTurns: 2` at a time, or one checkpoint after another) gets one
 allowance across the slices, and a crash in the middle changes nothing. Both
 options count the same streak and each applies its own `maxConsecutive`, so a
 model that alternates between a cut-off call and a cut-off answer reaches a
-bound too. `maxTurns` and `budget` apply as usual: a cut-off turn is a turn,
-and its model call is counted and priced like any other.
+bound too, when both options have one. `maxTurns` and `budget` apply as
+usual when they are set: a cut-off turn is a turn, and its model call is
+counted and priced like any other. The model is told of none of these
+limits ([GUARDS.md](GUARDS.md#the-model-does-not-see-the-limits)).
 
 An invalid option throws `TypeError` before anything is appended: a
 `maxConsecutive` that is not a non-negative integer, a `message` that is
 neither a non-empty string nor a function
 (`<option>.message must be a non-empty string or a function`), or a key the
 option does not have (`<option>.<key> is not an option`).
-
-## What stays with the host
-
-- The output limit itself (`maxOutputTokens` in the config) and whether to
-  raise it after a `limited` outcome.
-- How many cut-off turns in a row are acceptable (`maxConsecutive`).
-- The wording of the continue message and of a malformed call's result,
-  when the defaults do not suit the model.
-- Encoding with `malformedToolCalls: "encode"` in the `ModelInvoker`.

@@ -19,7 +19,8 @@ and two kinds of converter do the translation on either side of your HTTP call:
   `NormalizedModelResponse`: a canonical assistant message plus telemetry.
 
 The converters are pure functions over JSON. They need no vendor SDK and make
-no network calls.
+no network calls. The HTTP call, credentials, retries and prices are the
+host's ([SCOPE.md](SCOPE.md#what-stays-with-the-host)).
 
 ## What ships for each provider
 
@@ -159,6 +160,134 @@ OpenAI's reasoning models take `max_completion_tokens` in place of
 `max_tokens`. [`examples/openrouter-streaming.ts`](../examples/openrouter-streaming.ts)
 runs this composition against the live OpenRouter API.
 
+### Testing an invoker with a fake provider
+
+`scriptedModel()` replaces the invoker
+([Testing without a provider](MODEL-AND-TOOLS.md#testing-without-a-provider)).
+To test the invoker itself, call it with a `ModelRequest` written by hand
+and a `fetch` that answers with a prepared body. The wire samples below are
+short illustrations of the Chat Completions format as its documentation
+describes it, not captured traffic.
+
+```ts
+import type {
+  ModelInvoker,
+  ModelRequest,
+  ModelStreamEvent,
+} from "@sagapranav/harness-kernel";
+
+// One complete response, and the same answer as three stream chunks.
+const cannedResponse = {
+  id: "chatcmpl-1",
+  model: "gpt-test",
+  choices: [
+    {
+      index: 0,
+      finish_reason: "stop",
+      message: { role: "assistant", content: "Hello." },
+    },
+  ],
+  usage: { prompt_tokens: 9, completion_tokens: 2 },
+};
+const chunk = (fields: object) => ({
+  id: "chatcmpl-2",
+  model: "gpt-test",
+  ...fields,
+});
+const cannedChunks = [
+  chunk({
+    choices: [{ index: 0, delta: { role: "assistant", content: "Hel" } }],
+  }),
+  chunk({
+    choices: [{ index: 0, delta: { content: "lo." }, finish_reason: "stop" }],
+  }),
+  chunk({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 2 } }),
+];
+
+/** A `fetch` that records each request body and answers from the samples. */
+function fakeFetch(seen: Array<Record<string, unknown>>): typeof fetch {
+  return async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    seen.push(body);
+    if (body.stream !== true) return Response.json(cannedResponse);
+    const lines = cannedChunks.map(
+      (item) => `data: ${JSON.stringify(item)}\n\n`,
+    );
+    return new Response(`${lines.join("")}data: [DONE]\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+}
+
+/** A request as the loop builds it, written by hand. */
+function requestFor(
+  text: string,
+  onStream?: (event: ModelStreamEvent) => void,
+): ModelRequest {
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  return {
+    sessionId: "session-test",
+    turnId: "turn-1",
+    config: {
+      id: "test-v1",
+      version: 1,
+      createdAt,
+      provider: { provider: "openai", model: "gpt-test" },
+      systemPrompt: "Be brief.",
+      tools: [],
+    },
+    context: {
+      sessionId: "session-test",
+      messages: [
+        {
+          id: "msg-1",
+          role: "user",
+          content: [{ type: "text", text }],
+          createdAt,
+        },
+      ],
+      rawThroughEventId: null,
+      rawThroughSequence: 0,
+      compactionEventId: null,
+      evidenceRefs: [],
+    },
+    ...(onStream === undefined ? {} : { onStream }),
+  };
+}
+
+/** Calls an invoker once plainly and once streaming, with `fetch` replaced. */
+export async function checkInvoker(invoker: ModelInvoker) {
+  const seen: Array<Record<string, unknown>> = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fakeFetch(seen);
+  try {
+    const plain = await invoker.invoke(requestFor("Say hello."));
+    const events: ModelStreamEvent[] = [];
+    const streamed = await invoker.invoke(
+      requestFor("Say hello.", (event) => events.push(event)),
+    );
+    return { seen, plain, streamed, events };
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+```
+
+`checkInvoker(chatCompletionsInvoker("test-key"))` returns these, which a
+test asserts on:
+
+| Field      | Value with the samples above                                                          |
+| ---------- | ------------------------------------------------------------------------------------- |
+| `seen`     | The two request bodies. Both start with the `system` message; the second has `stream` |
+| `plain`    | Content `[{ type: "text", text: "Hello." }]`, `stopReason: "end"`, 9 and 2 tokens     |
+| `streamed` | The same content, stop reason and usage, built from the three chunks                  |
+| `events`   | `text_delta` "Hel", `text_delta` "lo.", then `stream_completed` with `finishReason`   |
+
+For a tool call, give the sample message a `tool_calls` entry
+(`{ id, type: "function", function: { name, arguments } }`, with `arguments`
+a JSON string) and `finish_reason: "tool_calls"`. The same shape of test
+fits the Anthropic invoker below, with a sample in the Messages format.
+
 ## A model invoker for Anthropic
 
 ```ts
@@ -174,6 +303,13 @@ export function anthropicInvoker(apiKey: string): ModelInvoker {
   return {
     async invoke(request, signal) {
       const { config } = request;
+      // The API requires max_tokens. It is the host's choice: no default here.
+      const maxTokens = config.maxOutputTokens;
+      if (maxTokens === undefined) {
+        throw new Error(
+          `config ${config.id} has no maxOutputTokens, which the Anthropic API requires`,
+        );
+      }
       const input = toAnthropicInput(request.context.messages);
       // The system prompt is a top-level field, never a message.
       const system = [config.systemPrompt, input.system]
@@ -192,7 +328,7 @@ export function anthropicInvoker(apiKey: string): ModelInvoker {
           ...(signal === undefined ? {} : { signal }),
           body: JSON.stringify({
             model: config.provider.model,
-            max_tokens: config.maxOutputTokens ?? 16000,
+            max_tokens: maxTokens,
             ...(system === "" ? {} : { system }),
             messages: input.messages,
             ...(config.tools.length === 0
@@ -226,10 +362,13 @@ export function anthropicInvoker(apiKey: string): ModelInvoker {
   `config.systemPrompt` with it.
 - **Tools.** `toAnthropicTools()` turns each `ToolDefinition` into
   `{ name, description, input_schema }`.
-- **Required and rejected fields.** The API requires `max_tokens`, so the
-  example falls back to 16000 when the config sets none. API version
-  `2026-10-21` rejects `temperature`, so the example does not send
-  `config.temperature`.
+- **Required and rejected fields.** The API requires `max_tokens`. The
+  example takes it from `config.maxOutputTokens` and throws when the config
+  sets none, which ends the loop call `failed` with that message. The kernel
+  sets no output limit, so this value is the host's choice. A value too
+  small for the model cuts answers off, and reasoning counts toward it
+  ([CUTOFF.md](CUTOFF.md)). API version `2026-10-21` rejects `temperature`,
+  so the example does not send `config.temperature`.
 - **Streaming.** The kernel has no accumulator for Anthropic's stream. To
   stream, accumulate the final message yourself (or with the vendor SDK),
   forward deltas to `request.onStream`, and pass the final message JSON to
@@ -350,6 +489,11 @@ depends on it. The journal and the context keep the message.
 Only assistant messages are left out. A message of another role that
 encodes to nothing is the host's to fix: `toAnthropicInput()` throws
 `Anthropic messages cannot be empty` for it.
+
+An encoder you write yourself has to do the same: skip an assistant message
+that encodes to nothing. A loop call that was cancelled during a model call
+leaves one in the context, and the next request fails at the provider if it
+is sent.
 
 ### The encoders fail loudly
 
@@ -585,14 +729,6 @@ telemetry.
    hints or throw when given them.
 7. Add the provider's documented response examples as test fixtures, with
    tests that normalize a response and encode it back.
-
-## What stays with the host
-
-- The HTTP call, credentials, retries, timeouts and rate limits.
-- The system prompt's place in the request, and any request field the config
-  does not hold.
-- Prices for providers that do not report a cost.
-- Encodings for files, and converters for any other provider.
 
 ## Sources
 

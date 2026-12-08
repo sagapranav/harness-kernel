@@ -126,8 +126,10 @@ model.
 
 ## Event types
 
-The names are exported as `EVENT_TYPES` (`EVENT_TYPES.runCompleted` is
-`"run.completed"`).
+The names are exported as `EVENT_TYPES`. A key is the event's name in camel
+case, with each dot or underscore dropped and the next letter capitalized:
+`EVENT_TYPES.runCompleted` is `"run.completed"`, and
+`EVENT_TYPES.modelCallStarted` is `"model.call.started"`.
 
 | Event                      | Written by                                     | Category | Model sees it | Meaning                                                      |
 | -------------------------- | ---------------------------------------------- | -------- | ------------- | ------------------------------------------------------------ |
@@ -490,12 +492,17 @@ through the `reconcileAction` option, or when a host calls
 The kernel stores `externalOperationId` and `observedPostcondition` and never
 reads them. They are for the host's own reconciliation.
 
-| `status`    | Meaning                                              | What the loop does                        |
-| ----------- | ---------------------------------------------------- | ----------------------------------------- |
-| `succeeded` | The action ran and worked                            | Appends the result and continues          |
-| `failed`    | The action ran and failed                            | Appends an error result and continues     |
-| `pending`   | The effect was started and has not finished          | Appends an error result, then checkpoints |
-| `unknown`   | The executor cannot tell whether the effect happened | Appends an error result, then checkpoints |
+| `status`    | Meaning                                              | What the loop does                                        |
+| ----------- | ---------------------------------------------------- | --------------------------------------------------------- |
+| `succeeded` | The action ran and worked                            | Appends the result and continues                          |
+| `failed`    | The action ran and failed                            | Appends an error result and continues                     |
+| `pending`   | The effect was started and has not finished          | Appends a provisional result, then returns `checkpointed` |
+| `unknown`   | The executor cannot tell whether the effect happened | The same as `pending`                                     |
+
+The provisional result is the receipt's `content` in a `tool_result` block
+marked `isError: true`, in a message whose `metadata.status` is `pending` or
+`unknown`. The result written at reconciliation takes its place in the
+context.
 
 `unknown` is distinct from `failed` on purpose: after a timeout the effect may
 have happened, so the host checks before anything is retried. `succeeded` and
@@ -532,6 +539,8 @@ turn's result never replaces another turn's.
 in the order the calls were issued (by `messageSequence`, then by block
 position), with everything the journal records about that call:
 
+<!-- fields: ToolCallFacts -->
+
 | Field                               | Meaning                                                                |
 | ----------------------------------- | ---------------------------------------------------------------------- |
 | `callId`, `messageEventId`          | Together they identify the call; the pair is unique in a journal       |
@@ -560,6 +569,70 @@ position), with everything the journal records about that call:
 | `succeeded`, `failed`    | Has a final receipt with that status                                                   |
 | `pending`, `unknown`     | Has a receipt with that status and waits for reconciliation                            |
 | `answered`               | Has a tool result and no action or denial: written by the host or an importer          |
+
+The lists and `started` hold the types below. Each entry is read from one
+journal event, which `eventId` names and `sequence` places in the journal.
+
+`ToolCallDecision`, an entry of `decisions`:
+
+<!-- fields: ToolCallDecision -->
+
+| Field                            | Type                         | Meaning                                                   |
+| -------------------------------- | ---------------------------- | --------------------------------------------------------- |
+| `eventId`, `sequence`            | `string`, `number`           | The `authorization.decided` event                         |
+| `decision`                       | `"allow" \| "deny" \| "ask"` | What the gate answered                                    |
+| `reason`, `grant`, `request`     | optional                     | As in [`authorization.decided`](#authorizationdecided)    |
+| `invocationId`, `idempotencyKey` | `string`, optional           | As in the event; absent when the event does not hold them |
+
+`ToolCallAuthorizationRequest`, an entry of `requests`:
+
+<!-- fields: ToolCallAuthorizationRequest -->
+
+| Field                 | Type               | Meaning                                                              |
+| --------------------- | ------------------ | -------------------------------------------------------------------- |
+| `eventId`, `sequence` | `string`, `number` | The `authorization.requested` event                                  |
+| `decisionEventId`     | `string`, optional | The `authorization.decided` event the request follows                |
+| `decisionSequence`    | `number`, optional | That event's sequence number, when the journal given holds the event |
+| `reason`, `request`   | optional           | As in [`authorization.requested`](#authorizationrequested)           |
+
+`ToolCallStart` (`started`) and `ToolCallCompletion` (an entry of
+`completions`):
+
+<!-- fields: ToolCallStart -->
+<!-- fields: ToolCallCompletion -->
+
+| Field                 | Type               | Meaning                                                 |
+| --------------------- | ------------------ | ------------------------------------------------------- |
+| `eventId`, `sequence` | `string`, `number` | The `action.started` or `action.completed` event        |
+| `invocation`          | `ActionInvocation` | On `ToolCallStart`: the invocation the event recorded   |
+| `receipt`             | `ActionReceipt`    | On `ToolCallCompletion`: the receipt the event recorded |
+
+`ToolCallInvocation`, an entry of `invocations`:
+
+<!-- fields: ToolCallInvocation -->
+
+| Field          | Type                            | Meaning                                                               |
+| -------------- | ------------------------------- | --------------------------------------------------------------------- |
+| `invocationId` | `string`                        | The ID its `action.started`, `action.completed` and receipt share     |
+| `started`      | `ToolCallStart \| null`         | Its `action.started`; `null` when the journal has only the completion |
+| `completions`  | `ToolCallCompletion[]`          | Every `action.completed` journaled for it, oldest first               |
+| `receipt`      | `ActionReceipt \| null`         | The latest receipt that names its ID, or `null`                       |
+| `status`       | `"started"` or a receipt status | `started` with no receipt, otherwise the receipt's status             |
+
+`ToolCallResult`, an entry of `results` and the type of `result`:
+
+<!-- fields: ToolCallResult -->
+
+| Field                 | Type               | Meaning                                                                       |
+| --------------------- | ------------------ | ----------------------------------------------------------------------------- |
+| `eventId`, `sequence` | `string`, `number` | The `message.appended` event of the tool message                              |
+| `messageId`           | `string`           | The tool message's ID                                                         |
+| `block`               | `ToolResultBlock`  | The `tool_result` block: `toolCallId`, `content`, `isError`                   |
+| `status`              | `string \| null`   | The message's `metadata.status` when it is a string                           |
+| `invocationId`        | `string \| null`   | The message's `metadata.invocationId` when it is a string                     |
+| `placeholder`         | `boolean`          | `true` for the awaiting-authorization placeholder, which is not a real result |
+
+What a tool returned is in `result.block.content`.
 
 **Every event ID has its sequence number beside it**, so facts can be put
 in journal order without reading the events again. An `eventId` has a

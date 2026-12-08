@@ -12,7 +12,8 @@ The kernel does three things for prompt caching:
 3. It adds up cache figures for a session in the telemetry summary.
 
 The kernel sends no requests, so cache keys, keep-alive, and the choice of
-lifetime are the host's; see [What stays with the host](#what-stays-with-the-host).
+lifetime are the host's; see
+[What a cache hit needs from the host](#what-a-cache-hit-needs-from-the-host).
 
 ## Usage fields
 
@@ -354,7 +355,7 @@ Cache health says that a prefix stopped being reused. To find which part of
 the request changed, run the loop with `fingerprintContext: true`
 ([TELEMETRY.md](TELEMETRY.md#context-fingerprint)).
 
-## What stays with the host
+## What a cache hit needs from the host
 
 - **Request-level cache fields.** The encoders return messages and tools,
   not requests. Top-level automatic caching (`cache_control` on the request
@@ -380,9 +381,10 @@ the request changed, run the loop with `fingerprintContext: true`
 - **Concurrency.** A cache entry becomes readable only after the first
   response starts. Parallel child sessions that share a prefix all pay the
   write unless the host staggers them.
-- **Prices.** The kernel records token counts and the provider-reported
-  `costUsd` when there is one. What the summary can say about cost is in
-  [TELEMETRY.md](TELEMETRY.md#cost).
+
+The kernel records token counts and the provider-reported `costUsd` when
+there is one; what the summary can say about cost is in
+[TELEMETRY.md](TELEMETRY.md#cost).
 
 ## Sources
 

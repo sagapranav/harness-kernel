@@ -10,7 +10,8 @@ you set them.
   or model calls.
 
 The kernel records what was decided and what was measured. The rules, the
-approval experience and the prices are the host's. [LOOP.md](LOOP.md)
+approval experience and the prices are the host's
+([SCOPE.md](SCOPE.md#what-stays-with-the-host)). [LOOP.md](LOOP.md)
 describes the loop, its outcomes and its other options;
 [`examples/guarded-agent.ts`](../examples/guarded-agent.ts) runs both guards
 end to end.
@@ -249,19 +250,12 @@ Two limits apply:
 ### Gate crash behavior
 
 Every decision is journaled before it takes effect, so the next loop call can
-tell how far the previous one got.
-
-| The journal ends after               | The next loop call, with the hook                           |
-| ------------------------------------ | ----------------------------------------------------------- |
-| An `allow`, before `action.started`  | Consults the gate again; the old grant is not reused        |
-| A `deny`, before its tool result     | Appends the denial from the journal; the gate is not asked  |
-| An `ask`, before its request event   | Consults the gate; another `ask` writes the missing request |
-| `action.started` for an allowed call | `reconcileAction` or a checkpoint; the call is not rerun    |
-
-An allow authorizes one start. If the start never happened, the gate is asked
-again and may now refuse. A deny is a durable fact and is not reopened.
+tell how far the previous one got. An allow authorizes one start: if the
+start never happened, the gate is asked again and may now refuse. A deny is
+a durable fact and is not reopened. A held call stays held, with or without
+the hook.
 [internals/CRASH-CASES.md](internals/CRASH-CASES.md#authorization-gate) has
-every case, including what a loop call without the hook does.
+the table of every case, including what a loop call without the hook does.
 
 ## Budget
 
@@ -456,37 +450,90 @@ took, and `maxModelCalls` reads the larger. The `turns` field of an outcome
 is not a usage figure: it counts the turns of one loop call and does not add
 up across loop calls.
 
+### The model does not see the limits
+
+The budget, `maxTurns` and the bound on cut-off turns
+([CUTOFF.md](CUTOFF.md#the-bound-on-cut-off-turns)) stop a loop call from
+outside. The kernel puts nothing about them into the context: no remaining
+spend, no turn count, no warning before a stop. A model cannot plan around a
+limit it is not shown, so these are backstops against a loop that does not
+end, not a way to make a model pace itself. The kernel shows the model no
+clock either: timestamps are in the journal, and the encoders send none of
+them to the provider.
+
+The kernel imposes no limit of its own on turns, spend, tokens, output, or
+recovery attempts. Every limit is one the host set. With none set, a loop
+call goes on until the model finishes, a checkpoint, a failure or a cancel.
+
+A host that wants the model to pace itself shows it the limits. There are
+two places to put that text:
+
+| Where                                      | Suits                                        | Prompt cache                             |
+| ------------------------------------------ | -------------------------------------------- | ---------------------------------------- |
+| The system prompt, `config.systemPrompt`   | A limit that stays the same for the session  | Unaffected while the text stays the same |
+| An appended user message, or a tool result | A running figure: what is left, time elapsed | Unaffected: it adds to the end           |
+
+A system prompt that carries a running figure changes the start of every
+request, and nothing after a changed start is read from the cache
+([CACHING.md](CACHING.md)). `measureBudgetUsage()` gives the figure. This
+executor wrapper adds what the run has used to every tool result:
+
+```ts
+import {
+  measureBudgetUsage,
+  type ActionExecutor,
+  type JournalStore,
+} from "@sagapranav/harness-kernel";
+
+/** Adds what the run has used so far to every tool result. */
+export function withUsageNote(
+  actions: ActionExecutor,
+  journal: JournalStore,
+  limits: { maxCostUsd: number; maxModelCalls: number },
+): ActionExecutor {
+  return {
+    async execute(invocation, signal) {
+      const receipt = await actions.execute(invocation, signal);
+      const events = await journal.read(invocation.sessionId);
+      const used = measureBudgetUsage(events, { scope: "run" });
+      const calls = `${used.modelCallsStarted} of ${limits.maxModelCalls} model calls`;
+      const spent = `${used.costUsd.toFixed(2)} of ${limits.maxCostUsd.toFixed(2)} USD`;
+      const note = `Used so far: ${calls}, ${spent}.`;
+      return {
+        ...receipt,
+        content: [...receipt.content, { type: "text", text: note }],
+      };
+    },
+  };
+}
+```
+
+With `budget: { maxCostUsd: 2, maxModelCalls: 40, scope: "run" }` and a
+first model call that cost 0.25 USD, the model's second request ends with
+the tool result `row 7` followed by
+`Used so far: 1 of 40 model calls, 0.25 of 2.00 USD.` Between loop calls, the
+same figure can go in a user message appended with `userMessage()`.
+
+Two decisions here are the host's, and the kernel has no rule for either:
+
+- **The size of each limit.** Size it for the task and the model. A limit
+  that is too small ends work early, and a model that is told of a small
+  limit stops early.
+- **The output allowance of a model call.** `config.maxOutputTokens` is
+  passed to the invoker and never set by the kernel. The invoker sends it to
+  the provider ([PROVIDERS.md](PROVIDERS.md#a-model-invoker-for-anthropic)),
+  and [CUTOFF.md](CUTOFF.md) covers a value that is too small.
+
 ### Budget crash behavior
 
-The budget keeps no state of its own, so nothing needs repair.
-
-| The journal ends after                           | The next loop call                                                   |
-| ------------------------------------------------ | -------------------------------------------------------------------- |
-| Any event of a turn                              | Measures usage from the journal again at its first check             |
-| `budget.exceeded`, before `run.completed`        | Measures again, appends a second `budget.exceeded`, then the outcome |
-| A model call lost to a crash, under `maxCostUsd` | Returns `failed` unless `priceInterruptedCall` prices the call       |
-
-Treat `budget.exceeded` as "a stop was decided here", not as a counter.
-[internals/CRASH-CASES.md](internals/CRASH-CASES.md#budget) has the detail.
+The budget keeps no state of its own, so nothing needs repair: the next loop
+call measures the journal again at its first check. A crash between
+`budget.exceeded` and `run.completed` leaves a second `budget.exceeded`, so
+treat the event as "a stop was decided here", not as a counter.
+[internals/CRASH-CASES.md](internals/CRASH-CASES.md#budget) has the table of
+every case.
 
 A budget with a nonsense value throws `TypeError` before anything is
 appended: a negative or non-finite `maxCostUsd`; a negative or non-integer
 `maxTokens`, `maxActions` or `maxModelCalls`; an unknown `scope`; a pricing
 hook that is not a function.
-
-## What stays with the host
-
-For the gate:
-
-- The rules themselves, and who or what may approve.
-- Showing a request to someone and storing the answer. The kernel journals
-  that a request exists; it does not deliver it.
-- Calling `runAgentLoop()` again once there is an answer, with a hook that
-  returns it.
-- The meaning and verification of a `grant`.
-
-For the budget:
-
-- Price tables, currency, and quotas per user or tenant.
-- A total across a parent session and its children.
-- What happens after a `limited` outcome.

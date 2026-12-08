@@ -10,8 +10,8 @@
 // loop stops in both cases and leaves the decision to the host. With
 // `continueAfterOutputLimit` it asks the model for the rest of the answer;
 // with `recoverMalformedToolCalls` it answers the broken call with an error
-// result so the model can send it again. Both are bounded, so a model that
-// is cut off every time ends the run instead of looping.
+// result so the model can send it again. Both take a bound the host sets
+// (`maxConsecutive`), so a model that is cut off every time ends the run.
 //
 // The models here are scripts, so the example runs offline and prints the
 // same thing every time.
@@ -173,7 +173,7 @@ await scenario("the same, with the host's own wording", cutOffCall, {
 // ---- 3. Cut off every time: the bound ends the run ----
 
 // A model that never fits its answer in the output limit. After
-// `maxConsecutive` continuations in a row (default 3, here 2) the run ends
+// `maxConsecutive` continuations in a row (here 2) the run ends
 // `limited` with kind `output_limit`, which the host can tell from a
 // finished run by the status.
 const alwaysCutOff: ScriptedReplyInput[] = [

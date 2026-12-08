@@ -2,8 +2,10 @@
 
 Every export of `@sagapranav/harness-kernel`, one line each, with the guide
 that explains it. This page is an index: it says what each name is and where
-to read about it. Signatures are in the `.d.ts` files and the source, which
-ship in the package.
+to read about it. The linked guide has the fields of each type a host builds
+or reads: `ModelRequest`, `ContextProjection`, `ModelStreamEvent`,
+`ToolCallFacts` and the types inside it, and what `inspectActionState()`
+returns. The `.d.ts` files, which ship in the package, have every signature.
 
 ## Subpaths
 
@@ -64,7 +66,7 @@ Types only; this module has no code.
 | `ChildResult`             | type | The conclusion a child session returns to its parent                                   | [LOOP.md](LOOP.md#running-a-child-session)                          |
 | `ContentBlock`            | type | One block of a message: text, image, file, tool call, tool result, reasoning, provider | [EVENTS.md](EVENTS.md#messageappended)                              |
 | `ContextCompaction`       | type | The data of a compaction: the summary and the last event it covers                     | [CONCEPTS.md](CONCEPTS.md#compaction)                               |
-| `ContextProjection`       | type | The context: the messages a model call is shown, computed from the journal             | [CONCEPTS.md](CONCEPTS.md#context-and-derived-views)                |
+| `ContextProjection`       | type | The context: the messages a model call is shown, computed from the journal             | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-a-model-invoker)    |
 | `EnvironmentRecord`       | type | The starting conditions of a run, as `environment.recorded` stores them                | [RECORD.md](RECORD.md#environment)                                  |
 | `EvaluationRecord`        | type | One verdict from a check or a judge, as `evaluation.recorded` stores it                | [RECORD.md](RECORD.md#evaluations)                                  |
 | `EvaluationScore`         | type | One named score of an evaluation: a number, boolean, string or `null`                  | [RECORD.md](RECORD.md#evaluations)                                  |
@@ -212,23 +214,23 @@ Types only; this module has no code.
 
 ## `/sessions`
 
-| Name                             | Kind     | What it is                                                                              | Guide                                           |
-| -------------------------------- | -------- | --------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| `assertChildResult`              | function | Throws when a `ChildResult` is malformed                                                | [LOOP.md](LOOP.md#running-a-child-session)      |
-| `assertRunConfig`                | function | Throws when a config is malformed                                                       | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `assertSessionDescriptor`        | function | Throws when a session descriptor is malformed                                           | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `compareSessionOrder`            | function | Compares two sessions in the order `listSessions()` returns them; for adapters          | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `CreateSessionOptions`           | type     | Options of `SessionManager.create()`: an ID, a purpose, metadata                        | [CONCEPTS.md](CONCEPTS.md#sessions-and-configs) |
-| `DEFAULT_SESSION_PAGE_SIZE`      | constant | The page size of `listSessions()` when `limit` is omitted (100)                         | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `ForkSessionOptions`             | type     | Options of `SessionManager.fork()`: the fork point and whether to link it in the parent | [LOOP.md](LOOP.md#fork-options)                 |
-| `ImmutableConfigConflictError`   | class    | Thrown when a config ID already holds a different config; names the fields that differ  | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `isImmutableConfigConflictError` | function | Says whether a value is an `ImmutableConfigConflictError`, from any copy of the kernel  | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `MemorySessionCatalog`           | class    | A session catalog kept in memory                                                        | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `selectSessionPage`              | function | Sorts descriptors and cuts one page of `listSessions()`; for adapters                   | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `SessionCatalog`                 | type     | The interface that stores session descriptors and configs                               | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `SessionListOptions`             | type     | Options of `listSessions()`: `limit` and `cursor`                                       | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `SessionListPage`                | type     | One page of `listSessions()`: the sessions and the cursor of the next page              | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `SessionManager`                 | class    | Creates, forks and completes sessions, and computes a child's context                   | [LOOP.md](LOOP.md#running-a-child-session)      |
+| Name                             | Kind     | What it is                                                                              | Guide                                        |
+| -------------------------------- | -------- | --------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `assertChildResult`              | function | Throws when a `ChildResult` is malformed                                                | [LOOP.md](LOOP.md#running-a-child-session)   |
+| `assertRunConfig`                | function | Throws when a config is malformed                                                       | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `assertSessionDescriptor`        | function | Throws when a session descriptor is malformed                                           | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `compareSessionOrder`            | function | Compares two sessions in the order `listSessions()` returns them; for adapters          | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `CreateSessionOptions`           | type     | Options of `SessionManager.create()`: an ID, a purpose, metadata                        | [LOOP.md](LOOP.md#create-options)            |
+| `DEFAULT_SESSION_PAGE_SIZE`      | constant | The page size of `listSessions()` when `limit` is omitted (100)                         | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `ForkSessionOptions`             | type     | Options of `SessionManager.fork()`: the fork point and whether to link it in the parent | [LOOP.md](LOOP.md#fork-options)              |
+| `ImmutableConfigConflictError`   | class    | Thrown when a config ID already holds a different config; names the fields that differ  | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `isImmutableConfigConflictError` | function | Says whether a value is an `ImmutableConfigConflictError`, from any copy of the kernel  | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `MemorySessionCatalog`           | class    | A session catalog kept in memory                                                        | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `selectSessionPage`              | function | Sorts descriptors and cuts one page of `listSessions()`; for adapters                   | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `SessionCatalog`                 | type     | The interface that stores session descriptors and configs                               | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `SessionListOptions`             | type     | Options of `listSessions()`: `limit` and `cursor`                                       | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `SessionListPage`                | type     | One page of `listSessions()`: the sessions and the cursor of the next page              | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `SessionManager`                 | class    | Creates, forks and completes sessions, and computes a child's context                   | [LOOP.md](LOOP.md#running-a-child-session)   |
 
 ## `/providers`
 
@@ -472,18 +474,18 @@ Types only; this module has no code.
 
 Import these from `@sagapranav/harness-kernel/testing`. They are for tests and examples, and the package root does not re-export them.
 
-| Name                   | Kind     | What it is                                                                               | Guide                                                               |
-| ---------------------- | -------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `FIXED_RUNTIME_NOW`    | constant | The time `fixedRuntime()` reports when none is given                                     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `fixedRuntime`         | function | A `RuntimeServices` with counter IDs and a clock that does not move                      | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `FixedRuntimeOptions`  | type     | Options of `fixedRuntime()`: `now`                                                       | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedAnswer`       | type     | What one scripted call answers with: a string, a `ScriptedReply`, or a complete response | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedModel`        | type     | What `scriptedModel()` returns: a `ModelInvoker` with the requests it has `seen`         | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `scriptedModel`        | function | A `ModelInvoker` that returns scripted replies in order and records its requests         | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedModelOptions` | type     | Options of `scriptedModel()`: runtime, default usage, default latency, `recordSeen`      | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedReply`        | type     | One scripted reply: text, tool calls, stop reason, usage, cost, or an error to throw     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedReplyInput`   | type     | One script entry: a `ScriptedAnswer`, or a function that returns one for the request     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedToolCall`     | type     | One tool call of a scripted reply                                                        | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| Name                   | Kind     | What it is                                                                                        | Guide                                                               |
+| ---------------------- | -------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `FIXED_RUNTIME_NOW`    | constant | The time `fixedRuntime()` reports when none is given                                              | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `fixedRuntime`         | function | A `RuntimeServices` with counter IDs and a clock that does not move                               | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `FixedRuntimeOptions`  | type     | Options of `fixedRuntime()`: `now`                                                                | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedAnswer`       | type     | What one scripted call answers with: a string, a `ScriptedReply`, or a complete response          | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedModel`        | type     | What `scriptedModel()` returns: a `ModelInvoker` with the requests it has `seen`                  | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `scriptedModel`        | function | A `ModelInvoker` that returns scripted replies in order and records its requests                  | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedModelOptions` | type     | Options of `scriptedModel()`: runtime, default usage, default latency, `recordSeen`               | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedReply`        | type     | One scripted reply: text, tool calls, stop reason, usage, cost, or an error to throw              | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedReplyInput`   | type     | One script entry: an answer, or a function that returns one. A script is a `ScriptedReplyInput[]` | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedToolCall`     | type     | One tool call of a scripted reply                                                                 | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
 
 ## `/version`
 

@@ -6,11 +6,12 @@ the model-and-tools loop that writes it. Its value is a set of contracts
 that stay true across versions, so most of this guide is about what must
 not change.
 
-If you are building on the library, not changing it, read
-[README.md](README.md), then [docs/CONCEPTS.md](docs/CONCEPTS.md),
-[docs/LOOP.md](docs/LOOP.md),
-[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), and
-[docs/ADOPTION.md](docs/ADOPTION.md); those ship inside the package.
+This file is only for changing the library. If you are building on it,
+read [README.md](README.md), then [docs/LOOP.md](docs/LOOP.md) and
+[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), then one guide for each
+layer you need, with [docs/EVENTS.md](docs/EVENTS.md) as the reference and
+[docs/CONCEPTS.md](docs/CONCEPTS.md) for terms; those ship inside the
+package.
 
 Where a document and the code disagree, the code and its tests win. Fix the
 document in the same change.
@@ -159,7 +160,7 @@ library on the kernel's ports and hooks.
 ## Rules most easily broken
 
 The full table, with reasons and the test that pins each rule, is
-[the invariants in docs/CONCEPTS.md](docs/CONCEPTS.md#invariants). Before
+[docs/internals/INVARIANTS.md](docs/internals/INVARIANTS.md). Before
 changing `src/loop.ts`, read
 [docs/internals/CRASH-CASES.md](docs/internals/CRASH-CASES.md).
 

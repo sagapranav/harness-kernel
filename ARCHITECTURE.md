@@ -99,7 +99,9 @@ Four properties follow from how those steps are written.
   single loop call.
 - **Opt-in options.** The gate, the budget, and the other additions do
   nothing until set, and with none set a loop call journals the same in every release
-  ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the exact rule).
+  ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the exact rule, and
+  [docs/internals/INVARIANTS.md](docs/internals/INVARIANTS.md) every rule
+  with the test that pins it).
   Each is a host hook or flag plus journaled facts: the loop records what
   was decided and holds no rule of its own.
 

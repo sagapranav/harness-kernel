@@ -19,15 +19,37 @@ interface ModelInvoker {
 }
 ```
 
-The request contains:
+The request, a `ModelRequest`, contains:
+
+<!-- fields: ModelRequest -->
 
 | Field       | Contents                                                                                             |
 | ----------- | ---------------------------------------------------------------------------------------------------- |
 | `sessionId` | The session being run                                                                                |
 | `turnId`    | The ID of this turn; every event of the turn carries it                                              |
 | `config`    | The config passed to the loop: `provider`, `systemPrompt`, `tools`, `maxOutputTokens`, `temperature` |
-| `context`   | `messages` (what the model should see) plus `rawThroughEventId`, `compactionEventId`, `evidenceRefs` |
+| `context`   | A `ContextProjection`: what the model should see (next table)                                        |
 | `onStream`  | Present only when the host set `onModelStream`                                                       |
+
+`context` is what the `project` hook returned, or the loop's default. A host
+that builds one by hand, for a test or for its own `project` hook, fills in
+every required field:
+
+<!-- fields: ContextProjection -->
+
+| Field                | Type                 | Contents                                                              |
+| -------------------- | -------------------- | --------------------------------------------------------------------- |
+| `sessionId`          | `string`             | The session the context was computed for                              |
+| `messages`           | `CanonicalMessage[]` | What the model should see, in order                                   |
+| `rawThroughEventId`  | `string \| null`     | The last journal event the context accounts for; `null` for no events |
+| `rawThroughSequence` | `number`             | That event's sequence number; `0` for no events                       |
+| `compactionEventId`  | `string \| null`     | The `context.compacted` event whose summary the context starts with   |
+| `evidenceRefs`       | `ArtifactRef[]`      | The artifacts the context's messages and compaction refer to          |
+| `omittedMessageIds`  | `string[]`, optional | Child sessions only ([LOOP.md](LOOP.md#what-a-child-inherits))        |
+| `trimmedMessageIds`  | `string[]`, optional | Child sessions only ([LOOP.md](LOOP.md#what-a-child-inherits))        |
+
+The loop hands the projection to the invoker as it is and journals
+`rawThroughEventId` on `model.call.started` as `contextThroughEventId`.
 
 An invoker does five things:
 
@@ -91,11 +113,21 @@ the model sees it.
 
 When the host sets `onModelStream`, the request carries `onStream`. A
 streaming invoker calls it with `ModelStreamEvent` values as output arrives
-(`text_delta`, `reasoning_delta`, `tool_call_started`,
-`tool_call_arguments_delta`, `stream_completed`) and then returns the
-complete reply as usual. The loop passes each event to
+and then returns the complete reply as usual. The loop passes each event to
 `onModelStream(event, turnId)`. The journal records only the complete reply,
 so nothing durable depends on anyone having watched the stream.
+
+`ModelStreamEvent` is a union on `type`:
+
+<!-- fields: ModelStreamEvent -->
+
+| `type`                      | Other fields            | Sent when                                                    |
+| --------------------------- | ----------------------- | ------------------------------------------------------------ |
+| `text_delta`                | `text: string`          | A piece of answer text arrived                               |
+| `reasoning_delta`           | `text: string`          | A piece of reasoning text arrived                            |
+| `tool_call_started`         | `id`, `name`: strings   | A tool call began; `id` is the call's ID                     |
+| `tool_call_arguments_delta` | `id`, `delta`: strings  | A piece of that call's argument JSON arrived                 |
+| `stream_completed`          | `finishReason?: string` | The provider ended the stream; its finish reason as reported |
 
 ### When the invoker throws
 
@@ -197,7 +229,9 @@ their own, and `instanceof` is then false for an error the other copy
 built. The class carries a `Symbol.for()` mark that every copy shares, and
 the loop checks that mark, so the `failure` is journaled either way. Use
 `isModelCallError()` instead of `instanceof` in `modelRetryDelayMs` for the
-same reason.
+same reason. The error the hook receives has `detail`, `latencyMs` and
+`telemetry` as properties, as the invoker set them, so a retry policy can
+read a status code from `error.detail` instead of parsing the message.
 
 ### Cancelling a model call
 
@@ -307,6 +341,11 @@ The executor returns an `ActionReceipt`:
 | `failed`    | The tool did not do its work, and you know it                | Appends the result as an error; the model can react       |
 | `pending`   | The work was accepted and will finish later                  | Appends a provisional result, then returns `checkpointed` |
 | `unknown`   | You cannot tell whether the effect happened (a timeout, say) | The same as `pending`                                     |
+
+The provisional result shows the model the receipt's `content`, marked
+`isError: true` ([EVENTS.md](EVENTS.md#actioncompleted) has its shape). The
+loop call that journals it returns `checkpointed` and makes no further model
+call.
 
 Return `unknown` instead of guessing. A `failed` receipt tells the model the
 effect did not happen, and the model may ask for it again. After `pending` or
@@ -510,7 +549,9 @@ console.log(outcome, model.seen.length); // { status: "completed", turns: 2 } 2
 | `fixedRuntime({ now? })`          | A `RuntimeServices` with IDs `<prefix>_<n>` from one counter and a fixed `nowIso()` |
 
 `script` is a list with one entry per model call, in order, or one function
-called for every model call. An entry is one of:
+called for every model call. A script declared on its own is a
+`ScriptedReplyInput[]`, a type the `/testing` subpath exports. An entry is
+one of:
 
 | Entry               | What the model call returns                                                        |
 | ------------------- | ---------------------------------------------------------------------------------- |

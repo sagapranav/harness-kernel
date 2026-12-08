@@ -271,19 +271,20 @@ adapters and the transcript viewer and needs Node.js 20 or newer.
 | fork                | Creating a child session from a parent at one event (`SessionManager.fork()`)                              |
 | fork point          | The parent event a child session is forked at; the child inherits the parent's context through it          |
 | grant               | An optional string the gate returns with `allow`; the loop copies it to `invocation.authorityGrant`        |
-| guards              | The authorization gate and the budget                                                                      |
+| guards              | The authorization gate and the budget. The opt-in loop options are more ([Invariants](#invariants))        |
 | head                | The latest event of a journal                                                                              |
 | held                | Said of a tool call the gate answered `ask` for: it does not run until a later answer allows it            |
 | host                | The program that embeds the kernel: your harness                                                           |
 | idempotency key     | `invocation.idempotencyKey`: `<sessionId>:<callId>`, plus `#<n>` for the n-th reuse of a call ID           |
 | inherited context   | The parent messages a child session's model is shown, computed by `SessionManager.project()`               |
+| issuance            | One use of a tool call ID by an assistant message. A reused ID has several, each a different call          |
 | journal             | The append-only list of events for one session. The only source of truth                                   |
 | journal lease       | One worker's exclusive right to append to a session's journal for a time (`ExecutionLease`)                |
 | loop call           | One call of `runAgentLoop()`                                                                               |
 | mailbox             | A store sessions send each other messages through; the recipient's loop journals them between turns        |
 | model call          | One request to the model                                                                                   |
 | outcome             | What a loop call returns: `completed`, `checkpointed`, `failed`, `cancelled`, or `limited`                 |
-| placeholder         | The tool result the loop writes for a held call so the transcript stays whole; the answer replaces it      |
+| placeholder         | The tool result the loop writes for a held call. Also the zero telemetry of a model call with no response  |
 | policy              | The host's rules: what is allowed, what things cost, what counts as good. The kernel holds none            |
 | port                | An interface the kernel defines and an adapter implements, for example `JournalStore`                      |
 | portable core       | Everything except the `/node` subpath; it uses no Node built-in                                            |
@@ -292,72 +293,66 @@ adapters and the transcript viewer and needs Node.js 20 or newer.
 | queue lease         | One worker's temporary claim on a work item (`WorkLease`); it expires unless renewed                       |
 | receipt             | An `ActionReceipt`: the recorded result of one action                                                      |
 | reconcile           | Find out what an interrupted or `unknown` action really did and record the final receipt                   |
+| repair              | What a loop call does on entry, before its first turn, to finish what an earlier loop call left            |
 | retry               | A queue delivering a work item again after a failed delivery. Counted apart from continuations             |
 | run                 | The work from one request to an outcome that is not a checkpoint; it may span several loop calls           |
+| `run.completed`     | The event ending every loop call, whatever the outcome. Not the outcome `completed`, not `completesRun`    |
 | session             | One agent conversation with its own journal                                                                |
+| session catalog     | `SessionCatalog`, `storage.sessions`: the store of descriptors and configs. In snippets, `catalog`         |
+| session manager     | `SessionManager`: creates, forks and projects sessions. In snippets, `sessions`                            |
+| settle              | Said of a tool call: to get its final result, by a receipt, a denial, or reconciliation                    |
+| streak              | The number of cut-off turns in a row at the end of a journal, which `maxConsecutive` bounds                |
 | telemetry           | The usage record of one model call (tokens, cost, latency, stop reason) and the totals computed from those |
 | tool call           | What the model asks for: a `tool_call` block with an ID, a tool name, and input                            |
 | turn                | One model call and the tool calls it asked for                                                             |
 | unpriced            | Said of a model call that may have been billed and has no recorded cost. Never counted as zero             |
 
+### Words with more than one use
+
+Three words appear in the API with more than one sense. The guides keep
+them apart as follows.
+
+| Word                 | Where                                    | What it is there                                                     |
+| -------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
+| project, projection  | The `project` loop option                | A hook that returns the context for a turn                           |
+|                      | `sessions.project(id)`                   | A session's context: what it inherits, then its own messages         |
+|                      | `projectContext()`, `projectToolCalls()` | Pure functions that read a journal into a context or into call facts |
+|                      | `foldProjection()`, `ProjectionStore`    | A derived view computed from a journal, and where one is saved       |
+| result               | A `tool_result` block                    | The content a tool returned, inside a message                        |
+|                      | A tool message                           | The message with role `tool` that carries the block                  |
+|                      | `ToolCallFacts.result`                   | A wrapper naming the event, the message and the block                |
+| completed, completes | The outcome status `completed`           | The model, or a tool, finished the run                               |
+|                      | The event `run.completed`                | Written at the end of every loop call, whatever the outcome          |
+|                      | `completesRun` on a receipt              | A tool's request to end the run, acted on under `completeOnReceipt`  |
+
+A receipt is what the executor returned for an action; a result is what the
+model is shown for the call.
+
 ## Invariants
 
-These rules hold in every version. "Where enforced" names the test file
-that pins the rule, or the code or guide that specifies it. Test files are
-in `test/`.
+These rules hold in every version, and a host can build on them.
+[internals/INVARIANTS.md](internals/INVARIANTS.md) has the full list, with
+the test that pins each rule.
 
-| Rule                                                                                            | Why                                                                                              | Where enforced                                       |
-| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| Events are never edited or deleted. A compaction is another event                               | The original record is always there to audit, and every view can be rebuilt from it              | `projection-sessions.test.ts`                        |
-| Every event belongs to one journal, and a journal is one chain with one head                    | Sessions relate through data inside an event, and the order of what happened is never ambiguous  | `validateChain()`, `journal-artifacts.test.ts`       |
-| Every append the loop makes names the head it expects                                           | A second writer gets a `JournalConflictError`, not two transcripts mixed into one                | `loop-telemetry.test.ts`                             |
-| The host appends to a session between loop calls, not during one                                | The loop is the only writer while it runs; mail for a running session goes through its mailbox   | [MAILBOX.md](MAILBOX.md), `mailbox.test.ts`          |
-| Unknown event types survive reads                                                               | An older version can read a newer journal: it skips what it does not know and keeps it           | `journal-artifacts.test.ts`, `record.test.ts`        |
-| Kernel events change by addition: new types and new optional fields                             | A journal written today must mean the same under every later version                             | [SCOPE.md](SCOPE.md)                                 |
-| Configs are immutable. A change is a new config                                                 | You can always see which prompt, tools, and model produced a model call                          | `projection-sessions.test.ts`                        |
-| Provider content is converted without being dropped                                             | What the format has no field for is kept as a `provider` block, and the raw reply is retained    | `providers.test.ts`                                  |
-| An encoder encodes a block or a cache hint, or throws. Reasoning is the one exception           | Leaving content out sends a false transcript; reasoning another provider wrote cannot be sent    | `providers.test.ts`, `cache.test.ts`                 |
-| An encoder never reorders tools or changes its input, and adds nothing without a `cache` option | Requests stay reproducible, and prompt caches depend on a stable prefix                          | `cache.test.ts`                                      |
-| Cache figures go through `cacheUsage()`; unknown accounting is `null`                           | Providers disagree on whether input tokens include cached ones, so a guess corrupts the totals   | `cache.test.ts`                                      |
-| `action.started` is written before a tool runs, and a started action is never run again         | The effect may already have happened; the host reconciles it from the outside world              | `loop-telemetry.test.ts`                             |
-| A timeout is `unknown`, not `failed`                                                            | No answer is not proof of no effect                                                              | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md)             |
-| A tool call ID is unique only within the message that issued it                                 | Providers reuse IDs from turn to turn; a fact recorded by call ID belongs to the latest issuance | `loop-guards.test.ts`                                |
-| Every tool call has exactly one result in the context, next to its call                         | Providers reject a transcript with a missing, repeated, or separated result                      | `projection-sessions.test.ts`, `loop-guards.test.ts` |
-| A summary never ends between a tool call and its result, or past a held call                    | The same pairing rule, applied to compaction                                                     | `projection-sessions.test.ts`                        |
-| A child session owns its journal. No parent event is copied                                     | Each journal can be compacted and audited alone; inherited context is computed on demand         | `projection-sessions.test.ts`                        |
-| A child's context never holds an inherited tool call without a result                           | A child forked in the middle of a parent's turn still gets a transcript providers accept         | `fork.test.ts`                                       |
-| Absence is a value: `noneFound`, `not_evaluated`, a `null` score                                | "Found nothing" and "could not judge" must not look like an error, a failure, or silence         | `record.test.ts`, `mailbox.test.ts`                  |
-| A verdict carries its evidence references, even if the list is empty                            | A claim of verification can be checked, or is visibly unsupported                                | `record.test.ts`                                     |
-| Derived views are disposable and never the source of truth                                      | Context, telemetry, and indexes are caches rebuilt from the journal and artifacts                | `projection-sessions.test.ts`                        |
-| A projection's `version` rises when its state changes shape or meaning                          | Saved views are keyed by version, so an old one is rebuilt instead of extended wrongly           | `foldProjection()` in `src/projection.ts`            |
-| Guard events and run-record events never enter the context                                      | They are facts beside the conversation; the model is not shown them                              | `loop-guards.test.ts`, `record.test.ts`              |
-| With no guard option set, a loop call journals and returns the same in every version            | Existing sessions gain no event they did not ask for; the scope is below                         | `loop-guards.test.ts`, `default-journal.test.ts`     |
-| Hooks fail closed: a gate that throws or answers nonsense ends the loop call `failed`           | A broken check is never read as permission                                                       | `loop-guards.test.ts`                                |
-| A hook decides and cannot edit: the gate gets a copy of its input                               | Only the `grant` it returns reaches the journal and the executor                                 | `loop-guards.test.ts`                                |
-| Every call of a turn is decided before any call of that turn starts                             | A failing gate leaves nothing half-started                                                       | `loop-guards.test.ts`                                |
-| A denied or held tool call never executes, with or without a gate on the next loop call         | Dropping the gate must not turn an unanswered question into a yes                                | `loop-guards.test.ts`                                |
-| An allow covers one start and is asked again after a crash. A deny is final                     | Approval for an action that never began may be stale; a refusal stays refused                    | `loop-guards.test.ts`                                |
-| Unknown cost is not zero                                                                        | With `maxCostUsd`, an unpriced call fails the run; telemetry counts it as unpriced               | `loop-guards.test.ts`, `cache.test.ts`               |
-| Telemetry and the budget agree on cost and on which calls are unpriced                          | Two totals for one journal that disagree cannot both be trusted                                  | `loop-guards.test.ts`                                |
-| Limits are measured from the journal, never from memory                                         | A crash, a checkpoint, or a new process must not hand out a fresh allowance                      | `loop-guards.test.ts`, `loop-cutoff.test.ts`         |
-| `maxTurns` counts one loop call; `budget.maxModelCalls` counts the journal                      | They answer different questions and are never folded into one                                    | `loop-guards.test.ts`                                |
-| An unparsable tool call is never executed or shown to the gate; it gets one error result        | Its arguments are not what the model meant to send                                               | `loop-cutoff.test.ts`                                |
-| Cut-off recovery is bounded by a streak read from the journal                                   | A model that keeps overrunning its output limit must not loop forever                            | `loop-cutoff.test.ts`                                |
-| A tool ends a run only if every call of its turn succeeded and nothing followed                 | A failed, denied, or unsettled sibling call still needs the model's attention                    | `loop-guards.test.ts`                                |
-| A diagnostic never fails a run, and a marker is a field on the event it describes               | A fingerprint that cannot be computed is recorded as such; a crash cannot orphan a marker        | `loop-guards.test.ts`                                |
-| Crashes stall a run, never a session                                                            | Every point where the process can die has a defined repair on the next loop call                 | [CRASH-CASES.md](internals/CRASH-CASES.md)           |
-| An export invents nothing, counts what it left out, and is never read back as truth             | A field the journal cannot support is omitted; a journal cannot be rebuilt from an export        | `atif.test.ts`                                       |
-| Queue delivery is at least once. Retries and continuations are counted apart                    | Handlers must be safe to run again; a long healthy run must not look like a failing one          | `orchestration.test.ts`                              |
-| The queue lease and the journal lease are separate                                              | A queue lease stops a stale acknowledgement; only the journal lease stops a stale write          | `orchestration.test.ts`                              |
-| A fencing token is checked in the same step as the append                                       | A paused worker that wakes up believing it is in charge is rejected at the write                 | `orchestration.test.ts`, `checkFencedJournalStore()` |
-| Mail is acknowledged only after the recipient's journal event commits                           | A crash between the two redelivers the message instead of losing it                              | `mailbox.test.ts`                                    |
-| Delivered means journaled, not read or acted on                                                 | The mailbox knows what entered the journal, not what the model did with it                       | [MAILBOX.md](MAILBOX.md)                             |
-| A wake-up notification is a hint; pending mail and unfinished work are found by scanning        | A lost notification must not strand a message or a session                                       | [MAILBOX.md](MAILBOX.md), `mailbox.test.ts`          |
-| The portable core imports no Node built-in and the package has no runtime dependency            | The same code runs in Node, browsers, workers, and edge runtimes                                 | `storage-runtime.test.ts`                            |
-| An adapter declares a `StorageProfile` and passes the conformance checks                        | "Durable" and "distributed" are claims a test can check, not labels                              | `storage-runtime.test.ts`, `orchestration.test.ts`   |
-| The kernel holds no policy                                                                      | Rules, prices, judges, and screens differ per host; the kernel takes a hook and records facts    | [SCOPE.md](SCOPE.md)                                 |
+| Rule                                                                                     | Why                                                                                      |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Events are never edited or deleted. A compaction is another event                        | The original record is always there to audit, and every view can be rebuilt from it      |
+| The loop is the only writer during a loop call; every append names the head it expects   | A second writer gets a `JournalConflictError`, not two transcripts mixed into one        |
+| Kernel events change by addition, and unknown event types survive reads                  | A journal written today means the same under every later version                         |
+| Configs are immutable. A change is a new config                                          | You can always see which prompt, tools, and model produced a model call                  |
+| `action.started` is written before a tool runs, and a started action is never run again  | The effect may already have happened; the host reconciles it from the outside world      |
+| A timeout is `unknown`, not `failed`                                                     | No answer is not proof of no effect                                                      |
+| A tool call ID is unique only within the message that issued it                          | Providers reuse IDs from turn to turn; use `idempotencyKey` to tell two calls apart      |
+| Every tool call has exactly one result in the context, next to its call                  | Providers reject a transcript with a missing, repeated, or separated result              |
+| A child session owns its journal. No parent event is copied                              | Each journal can be compacted and audited alone; inherited context is computed on demand |
+| Derived views are disposable and never the source of truth                               | Context, telemetry, and indexes are rebuilt from the journal and artifacts               |
+| With none of the opt-in loop options set, a loop call journals the same in every version | Existing sessions gain no event they did not ask for; the scope is below                 |
+| Hooks fail closed, and a denied or held tool call never executes                         | A broken check, or a loop call without the gate, is never read as permission             |
+| Unknown cost is not zero                                                                 | With `maxCostUsd`, an unpriced call fails the run; telemetry counts it as unpriced       |
+| Every limit is one the host set, and each is measured from the journal                   | The kernel has no limit of its own, and a crash or a new process hands out no allowance  |
+| Crashes stall a run, never a session                                                     | Every point where the process can die has a defined repair on the next loop call         |
 
-Four of these need a sentence more.
+Three of these need a sentence more.
 
 **Never edited.** If the process dies while the file adapter is writing a
 line, the half-written last line was never an event: the append did not
@@ -371,17 +366,13 @@ event or field means; it adds a new event type or a new optional field. The
 field is there for a host that must change the data of one of its own event
 types.
 
-**Fencing.** When work runs on several machines, one worker at a time may
-write to a session. Ownership is a number that rises every time it changes
-hands, and the store checks that number in the same step as the write. A
-slow or paused worker that comes back still believing it is in charge is
-rejected at the append, whatever its own clock says.
-
-**Unchanged journal.** The guard options are `authorizeAction`, `budget`,
-`markConfigChanges`, `fingerprintContext`, `completeOnReceipt`,
-`recoverMalformedToolCalls` and `continueAfterOutputLimit`. With none of
-them set and no `ModelCallError` thrown, a loop call appends the same events
-and returns the same outcomes in every version, byte for byte. Pinned
+**Unchanged journal.** The opt-in loop options are `authorizeAction`,
+`budget`, `markConfigChanges`, `fingerprintContext`, `completeOnReceipt`,
+`recoverMalformedToolCalls` and `continueAfterOutputLimit`. The changelog
+and the test that pins this rule call them the guard options, a wider sense
+than the [glossary](#glossary)'s guards, which are the first two. With none
+of them set and no `ModelCallError` thrown, a loop call appends the same
+events and returns the same outcomes in every version, byte for byte. Pinned
 digests of whole journals hold the loop to this, in
 `test/loop-guards.test.ts` and `test/default-journal.test.ts`. The rule
 covers the default path only. A release may add a field to the events
