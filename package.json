@@ -73,6 +73,10 @@
       "types": "./dist/src/testing.d.ts",
       "import": "./dist/src/testing.js"
     },
+    "./version": {
+      "types": "./dist/src/version.d.ts",
+      "import": "./dist/src/version.js"
+    },
     "./work": {
       "types": "./dist/src/work.d.ts",
       "import": "./dist/src/work.js"
