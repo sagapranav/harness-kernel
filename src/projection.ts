@@ -293,6 +293,79 @@ export function projectContext(
 }
 
 /**
+ * Leaves out of a transcript every message that issued a tool call which has
+ * no result later in the list, together with the results that message's
+ * other calls did get. Every other message is returned as it was, in order.
+ *
+ * A provider rejects a tool call that is not followed by its result. A
+ * session's own context is never in that state when a model is called, but a
+ * slice of another session's context can be: a child forked while its parent
+ * was inside a tool call inherits the parent's transcript up to a point where
+ * the call is still running. `SessionManager.project()` applies this to the
+ * messages a child inherits; call it yourself on inherited messages you
+ * build by hand.
+ *
+ * The whole message is left out, not only its unanswered call. What would
+ * remain of it is not safe to send either: reasoning that a provider issued
+ * with the call is rejected without it, and so is a message with no content.
+ * Without the message the transcript is the one the parent's model was last
+ * called with, which any provider accepts and which shares its cached
+ * prefix.
+ *
+ * Pairing follows the loop's rule for reused call ids: a result belongs to
+ * the latest call issued with its id before it. The awaiting-authorization
+ * placeholder counts as a result, so a held call stays, paired with it. A
+ * result whose call is nowhere in the list is left alone. Pure: `messages`
+ * and its messages are not changed, and the returned array is a new one.
+ */
+export function omitUnansweredToolCalls(
+  messages: CanonicalMessage[],
+): CanonicalMessage[] {
+  // For each call id, the index of the latest message that issued it.
+  const issuer = new Map<string, number>();
+  const resultIssuer = new Map<ContentBlock, number>();
+  const open = new Map<number, Set<string>>();
+  messages.forEach((message, index) => {
+    if (!Array.isArray(message.content)) return;
+    for (const block of message.content as Array<ContentBlock | null>) {
+      if (block?.type === "tool_call" && typeof block.id === "string") {
+        issuer.set(block.id, index);
+        let calls = open.get(index);
+        if (calls === undefined) open.set(index, (calls = new Set()));
+        calls.add(block.id);
+      } else if (
+        block?.type === "tool_result" &&
+        typeof block.toolCallId === "string"
+      ) {
+        const from = issuer.get(block.toolCallId);
+        if (from === undefined) continue;
+        resultIssuer.set(block, from);
+        open.get(from)?.delete(block.toolCallId);
+      }
+    }
+  });
+  const omitted = new Set<number>();
+  for (const [index, calls] of open) if (calls.size > 0) omitted.add(index);
+  if (omitted.size === 0) return [...messages];
+
+  const kept: CanonicalMessage[] = [];
+  messages.forEach((message, index) => {
+    if (omitted.has(index)) return;
+    if (!Array.isArray(message.content)) {
+      kept.push(message);
+      return;
+    }
+    const content = message.content.filter((block) => {
+      const from = resultIssuer.get(block);
+      return from === undefined || !omitted.has(from);
+    });
+    if (content.length === message.content.length) kept.push(message);
+    else if (content.length > 0) kept.push({ ...message, content });
+  });
+  return kept;
+}
+
+/**
  * A reconciled action appends a second tool-result message for the same call.
  * Providers reject duplicate tool results, so the projected context keeps only
  * the latest result per call; the raw journal retains every receipt.

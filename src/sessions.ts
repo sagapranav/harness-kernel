@@ -1,7 +1,11 @@
 import { assertArtifactRef } from "./artifacts.js";
 import { assertJsonSerializable, cloneJson, jsonEqual } from "./json.js";
 import { JournalConflictError, type JournalStore } from "./journal.js";
-import { EVENT_TYPES, projectContext } from "./projection.js";
+import {
+  EVENT_TYPES,
+  omitUnansweredToolCalls,
+  projectContext,
+} from "./projection.js";
 import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 import type {
   ChildResult,
@@ -312,12 +316,46 @@ export class MemorySessionCatalog implements SessionCatalog {
 }
 
 export interface CreateSessionOptions {
+  /**
+   * The session id. Default: `runtime.createId("session")`. It must be new:
+   * the catalog stores a descriptor once, and the first journal append
+   * expects an empty journal, so reusing an id fails. Derive it from
+   * something stable (a tool call's idempotency key, a work item id) when a
+   * retried creation must find the same session.
+   */
   id?: string;
+  /**
+   * A short statement of what the session is for, kept in the descriptor
+   * and, for a fork, in the parent's `child.started` event. Not shown to the
+   * model. Default: none.
+   */
   purpose?: string;
+  /**
+   * Host data kept in the descriptor as it is given. Must be JSON. The
+   * kernel never reads it. Default: none.
+   */
   metadata?: Record<string, unknown>;
 }
 
 export interface ForkSessionOptions extends CreateSessionOptions {
+  /**
+   * The parent event the child forks at: the child's inherited context is
+   * the parent's context through this event, and nothing after it.
+   *
+   * Default: the last event in the parent's journal when `fork()` is called,
+   * whatever its type.
+   *
+   * Any event of the parent's journal is a legal fork point, context-visible
+   * or not: the first event (the child inherits nothing), a message, a trace
+   * event such as `run.completed`. An id that is not in the parent's journal
+   * (unknown, or another session's event) makes `fork()` throw
+   * `fork event not found in <parent id>` before anything is written.
+   *
+   * A point between a tool call and its result is legal too, and it is where
+   * the default lands when `fork()` is called from inside a tool executor.
+   * The child then does not inherit the assistant message whose call was
+   * unanswered at that point; see `SessionManager.project()`.
+   */
   atEventId?: string;
   /**
    * Whether to append the `child.started` trace to the parent journal.
@@ -367,6 +405,19 @@ export class SessionManager {
     return session;
   }
 
+  /**
+   * Creates a child session whose context starts as the parent's context
+   * through one parent event (`options.atEventId`, default the parent's last
+   * event). No parent event is copied: the child's journal starts with its
+   * own `session.started`, whose descriptor records `parentSessionId` and
+   * `forkEventId`, and `project()` resolves the inherited part on each call.
+   *
+   * Writes, in order: the config (once per id), the child descriptor, the
+   * child's `session.started`, and, unless `linkInParent` is false, a
+   * `child.started` trace on the parent. Throws `session not found: <id>`
+   * for an unknown parent and `fork event not found in <parent id>` for a
+   * fork point the parent's journal does not have; neither writes anything.
+   */
   async fork(
     parentSessionId: string,
     config: ImmutableRunConfig,
@@ -492,6 +543,22 @@ export class SessionManager {
     }
   }
 
+  /**
+   * The model-facing context of a session. For a root session this is
+   * `projectContext()` over its journal. For a child it is the parent's
+   * context through the child's fork event, followed by the child's own
+   * messages; a grandchild inherits through each ancestor's fork event in
+   * turn. Pass it to the loop as `project: () => sessions.project(id)`.
+   *
+   * The inherited part is always a transcript a provider accepts. If the
+   * fork event lies between a tool call and its result, as it does for a
+   * child forked from inside a tool executor, the assistant message that
+   * issued the unanswered call is left out of what the child inherits,
+   * together with any results its other calls already had
+   * (`omitUnansweredToolCalls()`). The child then starts from the context
+   * the parent's model was last called with. The parent's own projection is
+   * not affected, and nothing in either journal changes.
+   */
   async project(sessionId: string): Promise<ContextProjection> {
     return this.projectRecursive(sessionId, new Set());
   }
@@ -520,7 +587,7 @@ export class SessionManager {
       throw new Error(`missing fork event ${session.forkEventId}`);
     const inherited = await this.projectAt(parent, fork.sequence, visited);
     return projectContext(session.id, events, {
-      inheritedMessages: inherited.messages,
+      inheritedMessages: omitUnansweredToolCalls(inherited.messages),
       inheritedEvidenceRefs: inherited.evidenceRefs,
     });
   }
@@ -548,7 +615,7 @@ export class SessionManager {
       throw new Error(`missing fork event ${session.forkEventId}`);
     const inherited = await this.projectAt(parent, fork.sequence, visited);
     return projectContext(session.id, events, {
-      inheritedMessages: inherited.messages,
+      inheritedMessages: omitUnansweredToolCalls(inherited.messages),
       inheritedEvidenceRefs: inherited.evidenceRefs,
     });
   }
