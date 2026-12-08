@@ -197,7 +197,8 @@ function unpairedToolCallError(
 /**
  * A compaction boundary must not separate a tool call from its recorded
  * result; the projected transcript would carry unpaired blocks that provider
- * encoders and APIs reject. Returns null when the boundary is safe. Check
+ * APIs reject (the kernel's encoders do not check pairing and would send
+ * them). Returns null when the boundary is safe. Check
  * before appending a compaction event; projectContext() ignores compactions
  * with unsafe boundaries.
  */

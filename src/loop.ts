@@ -3378,7 +3378,13 @@ async function recoverCrashBoundary(
  *   model call. `recoverMalformedToolCalls` answers a tool call whose
  *   arguments did not parse with an error result instead of failing the
  *   run, and `continueAfterOutputLimit` asks for the rest of an answer cut
- *   off at the output limit; both are bounded. See docs/GUARDS.md.
+ *   off at the output limit; both are bounded.
+ *
+ * Guides: docs/GUARDS.md for the authorization gate and the budget;
+ * docs/LOOP.md for completion by a tool, cut-off tool calls and continued
+ * answers; docs/TELEMETRY.md for the config-change marker, the context
+ * fingerprint and cost figures; docs/EVENTS.md for the fields of each event;
+ * docs/internals/CRASH-CASES.md for what is repaired after each crash.
  */
 export async function runAgentLoop(
   options: AgentLoopOptions,

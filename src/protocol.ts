@@ -303,7 +303,7 @@ export interface ActionReceipt {
    * when every other tool call of the same turn also succeeded. The loop
    * then appends the tool result as usual and ends the run `completed`
    * without another model call. Otherwise the flag is journaled with the
-   * receipt and changes nothing. See docs/GUARDS.md.
+   * receipt and changes nothing. See docs/LOOP.md.
    */
   completesRun?: boolean;
   metadata?: Metadata;

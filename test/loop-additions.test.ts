@@ -436,7 +436,7 @@ test("the key to file an approval under is in the outcome and on both authorizat
     },
     "done",
   ]);
-  // The host's approval store, keyed the way docs/GUARDS.md recommends.
+  // The host's approval store, keyed on the idempotency key.
   const approvals = new Map<string, "approved" | "rejected">();
   const shown: string[] = [];
   const gate: AgentLoopOptions["authorizeAction"] = async (invocation) => {
