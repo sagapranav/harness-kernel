@@ -1,5 +1,11 @@
 // Run with:
 //   npm install && npm run build && node dist/examples/basic-agent.js
+//
+// The smallest complete harness: one session, one tool, and a model invoker
+// and an action executor written out by hand, so every field the loop needs
+// from each is visible. The model asks for the tool once and then answers.
+// The program prints the loop's outcome and the context computed from the
+// journal.
 import {
   SessionManager,
   createId,
