@@ -3,20 +3,22 @@ import test from "node:test";
 import {
   MemoryJournalStore,
   canonicalJson,
-  fixedRuntime,
   inspectActionState,
   messageEvent,
   projectToolCalls,
   runAgentLoop,
-  scriptedModel,
-  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
   type JournalEvent,
-  type ScriptedReplyInput,
   type ToolCallFacts,
 } from "../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
+  type ScriptedReplyInput,
+} from "../src/testing.js";
 import { kitchenSink } from "./support/kitchen-sink.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
@@ -42,7 +44,7 @@ const succeeding: ActionExecutor = {
 async function harness(sessionId: string) {
   const runtime = fixedRuntime();
   const journal = new MemoryJournalStore(runtime);
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   return {
     runtime,
     journal,

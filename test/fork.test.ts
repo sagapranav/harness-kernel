@@ -4,26 +4,28 @@ import {
   SessionManager,
   compactionEvent,
   createMemoryStorage,
-  fixedRuntime,
   messageEvent,
   omitUnansweredToolCalls,
   projectContext,
   runAgentLoop,
-  scriptedModel,
   toAnthropicInput,
   toAtifTrajectory,
   toOpenAIChatInput,
   toOpenAIInput,
-  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ArtifactRef,
   type CanonicalMessage,
   type ContentBlock,
   type ImmutableRunConfig,
-  type ScriptedReplyInput,
   type SessionDescriptor,
 } from "../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
+  type ScriptedReplyInput,
+} from "../src/testing.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
@@ -47,7 +49,7 @@ async function world() {
     runtime,
   );
   const parent = await sessions.create(config, { id: "parent" });
-  await storage.journal.append(parent.id, userMessage("the task", runtime));
+  await storage.journal.append(parent.id, userMessage("the task", { runtime }));
   const children: SessionDescriptor[] = [];
   const settings: {
     /** The child gets its task as the result of the call that spawned it. */
@@ -80,7 +82,7 @@ async function world() {
                   },
                 ],
               })
-            : userMessage(`child task from ${invocation.call.id}`, runtime),
+            : userMessage(`child task from ${invocation.call.id}`, { runtime }),
         );
       }
       return {
@@ -235,12 +237,18 @@ test("fork defaults to the parent's last event and inherits through it", async (
     "assistant:first answer",
   ]);
   // What the parent does next is not the child's.
-  await w.storage.journal.append("parent", userMessage("later", w.runtime));
+  await w.storage.journal.append(
+    "parent",
+    userMessage("later", { runtime: w.runtime }),
+  );
   assert.deepEqual(await w.seenBy("kid"), [
     "user:the task",
     "assistant:first answer",
   ]);
-  await w.storage.journal.append("kid", userMessage("own", w.runtime));
+  await w.storage.journal.append(
+    "kid",
+    userMessage("own", { runtime: w.runtime }),
+  );
   assert.deepEqual(await w.seenBy("kid"), [
     "user:the task",
     "assistant:first answer",
@@ -251,7 +259,10 @@ test("fork defaults to the parent's last event and inherits through it", async (
 test("fork accepts any event of the parent as atEventId", async () => {
   const w = await world();
   await w.run([{ toolCalls: [{ id: "c1", name: "lookup" }] }, "the answer"]);
-  await w.storage.journal.append("parent", userMessage("more", w.runtime));
+  await w.storage.journal.append(
+    "parent",
+    userMessage("more", { runtime: w.runtime }),
+  );
   const events = await w.storage.journal.read("parent");
   const at = (type: string, nth = 0) =>
     events.filter((event) => event.type === type)[nth]!;
@@ -853,7 +864,10 @@ test("a child's own compaction decides what answers an inherited call", async ()
       "delegated",
     ]);
     const child = w.children[0]!;
-    await w.storage.journal.append(child.id, userMessage("go on", w.runtime));
+    await w.storage.journal.append(
+      child.id,
+      userMessage("go on", { runtime: w.runtime }),
+    );
     const boundary = (await w.storage.journal.read(child.id)).at(-1)!;
     await w.storage.journal.append(
       child.id,

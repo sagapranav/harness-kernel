@@ -3,21 +3,23 @@ import test from "node:test";
 import {
   EVENT_TYPES,
   MemoryJournalStore,
-  fixedRuntime,
   foldProjection,
   measureBudgetUsage,
   messageEvent,
   runAgentLoop,
-  scriptedModel,
   telemetryProjection,
-  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
   type JournalEvent,
   type ModelInvoker,
-  type ScriptedReplyInput,
 } from "../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
+  type ScriptedReplyInput,
+} from "../src/testing.js";
 import { kitchenSink } from "./support/kitchen-sink.js";
 
 // Paths of the loop that were implemented and had no test: cancellation by
@@ -37,7 +39,7 @@ const config: ImmutableRunConfig = {
 async function harness(sessionId = "paths") {
   const runtime = fixedRuntime();
   const journal = new MemoryJournalStore(runtime);
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   const executed: string[] = [];
   const actions: ActionExecutor = {
     async execute(invocation) {
@@ -344,7 +346,10 @@ test("the `aborted` and `content_filter` stop reasons end the run cancelled and 
     "run.completed",
   ]);
 
-  await h.journal.append(h.sessionId, userMessage("again", h.runtime));
+  await h.journal.append(
+    h.sessionId,
+    userMessage("again", { runtime: h.runtime }),
+  );
   const refused = await h.run([{ stopReason: "content_filter" }]);
   assert.deepEqual(refused, {
     status: "failed",
@@ -366,7 +371,10 @@ test("the `aborted` and `content_filter` stop reasons end the run cancelled and 
   assert.ok(completed.every((event) => !("error" in (event.data as object))));
 
   // The cut-off options do not touch either stop reason.
-  await h.journal.append(h.sessionId, userMessage("and again", h.runtime));
+  await h.journal.append(
+    h.sessionId,
+    userMessage("and again", { runtime: h.runtime }),
+  );
   assert.deepEqual(
     await h.run([{ text: "partial", stopReason: "content_filter" }], {
       continueAfterOutputLimit: true,
@@ -493,7 +501,10 @@ test("crash between budget.exceeded and run.completed: the stop is journaled aga
     status: "completed",
     turns: 1,
   });
-  await h.journal.append(h.sessionId, userMessage("more", h.runtime));
+  await h.journal.append(
+    h.sessionId,
+    userMessage("more", { runtime: h.runtime }),
+  );
   const stopped = await h.run([], { budget });
   assert.equal(stopped.status, "limited");
   const whole = await h.events();

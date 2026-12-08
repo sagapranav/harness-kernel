@@ -4,6 +4,10 @@
  * message. Portable and dependency-free like the rest of the core. Nothing
  * here is used by the kernel itself; it exists so an adopter's first test
  * does not have to hand-write a `NormalizedModelResponse`.
+ *
+ * Import it from `@sagapranav/harness-kernel/testing`. The package root does
+ * not export these names: a runtime whose ids repeat must not be reachable
+ * from production code by accident.
  */
 import type { ModelInvoker, ModelRequest } from "./loop.js";
 import { messageEvent } from "./projection.js";
@@ -21,6 +25,7 @@ import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 /** The clock reading of `fixedRuntime()` when no `now` is given. */
 export const FIXED_RUNTIME_NOW = "2026-01-01T00:00:00.000Z";
 
+/** Options of `fixedRuntime()`. */
 export interface FixedRuntimeOptions {
   /** The timestamp every `nowIso()` call returns. Default `FIXED_RUNTIME_NOW`. */
   now?: string;
@@ -37,6 +42,16 @@ export interface FixedRuntimeOptions {
  * `SessionManager`, `runAgentLoop({ runtime })` and `scriptedModel()` of one
  * test so the ids it produces are the same on every run. Ids repeat across
  * instances and processes, so do not use it outside tests.
+ *
+ * Reproducible means: the same calls in the same order give the same ids.
+ * The loop starts the tool calls of one turn together and journals each
+ * receipt when its executor settles, so a journal is the same on every run
+ * only when the tool executors settle in a fixed order. Executors that
+ * finish in a different order from run to run (real I/O, timers of varying
+ * length) put their `action.completed` events in that order, with event
+ * ids from the shared counter to match, and give a different journal each
+ * time. Make the executors of a test settle in call order, or compare
+ * journals by something that does not depend on that order.
  */
 export function fixedRuntime(
   options: FixedRuntimeOptions = {},
@@ -80,7 +95,8 @@ export interface ScriptedReply {
   toolCalls?: ScriptedToolCall[];
   /**
    * The exact content blocks of the message. When set, `text` and
-   * `toolCalls` are ignored.
+   * `toolCalls` are ignored. The message gets a copy, so a reply used twice
+   * or an array shared by two replies gives each message its own blocks.
    */
   content?: ContentBlock[];
   /**
@@ -117,6 +133,7 @@ export type ScriptedReplyInput =
   | ScriptedReply
   | ((request: ModelRequest, call: number) => string | ScriptedReply);
 
+/** Options of `scriptedModel()`. */
 export interface ScriptedModelOptions {
   /**
    * Source of message ids, timestamps and default tool call ids. Default
@@ -135,7 +152,9 @@ export interface ScriptedModel extends ModelInvoker {
   /**
    * The context messages each invocation was shown, in call order, copied
    * at the time of the call. `seen.length` is the number of invocations so
-   * far, including ones that threw.
+   * far, including ones that threw. Arrays and plain objects are copied at
+   * every depth; anything else a test put in a message (a function, a class
+   * instance) is kept as the same value, so recording never throws.
    */
   readonly seen: CanonicalMessage[][];
 }
@@ -150,7 +169,7 @@ function buildResponse(
   const createdAt = runtime.nowIso();
   const content: ContentBlock[] =
     reply.content !== undefined
-      ? reply.content
+      ? deepCopy(reply.content)
       : [
           ...(reply.text === undefined || reply.text === ""
             ? []
@@ -227,7 +246,7 @@ export function scriptedModel(
     seen,
     async invoke(request) {
       const call = seen.length;
-      seen.push(structuredCopy(request.context.messages));
+      seen.push(deepCopy(request.context.messages));
       const entry = typeof script === "function" ? script : script[call];
       if (entry === undefined) throw new Error("model script exhausted");
       const resolved =
@@ -245,35 +264,71 @@ export function scriptedModel(
 }
 
 /**
- * A deep copy of what the model was shown. `structuredClone` where the
- * runtime has it, so a context a test made deliberately unusual (a value
- * JSON cannot carry) is still recorded; a JSON round trip otherwise.
+ * A deep copy of arrays and plain objects. Every other value is kept as it
+ * is: a test may put something in a message that no cloning algorithm
+ * accepts (a function, say) to see what the loop does with it, and the
+ * helper must not be the thing that throws. Shared and cyclic references
+ * are preserved.
  */
-function structuredCopy<T>(value: T): T {
-  const clone = (
-    globalThis as { structuredClone?: (input: unknown) => unknown }
-  ).structuredClone;
-  return (
-    typeof clone === "function"
-      ? clone(value)
-      : JSON.parse(JSON.stringify(value))
-  ) as T;
+function deepCopy<T>(value: T, copies = new Map<object, unknown>()): T {
+  if (typeof value !== "object" || value === null) return value;
+  const known = copies.get(value);
+  if (known !== undefined) return known as T;
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    copies.set(value, copy);
+    for (const item of value) copy.push(deepCopy(item, copies));
+    return copy as T;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const copy: Record<string, unknown> = {};
+  copies.set(value, copy);
+  for (const [key, item] of Object.entries(value)) {
+    copy[key] = deepCopy(item, copies);
+  }
+  return copy as T;
+}
+
+/** Options of `userMessage()`. */
+export interface UserMessageOptions {
+  /**
+   * Source of the message id and timestamp. Default `defaultRuntime`; pass
+   * the test's `fixedRuntime()` for reproducible journals.
+   */
+  runtime?: RuntimeServices;
 }
 
 /**
  * The append input for a user text message, for
  * `journal.append(sessionId, userMessage("Look up the answer."))`. The
- * message id and timestamp come from `runtime` (default `defaultRuntime`),
- * id first. It is `messageEvent()` over a one-block user message, so the
- * event is a context-visible `message.appended` with a null turn id.
+ * message id and timestamp come from `options.runtime` (default
+ * `defaultRuntime`), id first, the way `scriptedModel()` takes its runtime:
+ * `userMessage("Look up the answer.", { runtime })`. It is `messageEvent()`
+ * over a one-block user message, so the event is a context-visible
+ * `message.appended` with a null turn id.
+ *
+ * Throws `TypeError` for a `text` that is not a string, and for a second
+ * argument that is not an options object: a runtime passed bare is refused
+ * instead of being ignored.
  */
 export function userMessage(
   text: string,
-  runtime: RuntimeServices = defaultRuntime,
+  options: UserMessageOptions = {},
 ): AppendEventInput<{ message: CanonicalMessage }> {
   if (typeof text !== "string") {
     throw new TypeError("userMessage text must be a string");
   }
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof (options as Partial<RuntimeServices>).createId === "function"
+  ) {
+    throw new TypeError(
+      "userMessage options must be an object such as { runtime }",
+    );
+  }
+  const runtime = options.runtime ?? defaultRuntime;
   return messageEvent({
     id: runtime.createId("msg"),
     role: "user",

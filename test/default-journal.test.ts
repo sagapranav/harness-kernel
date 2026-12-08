@@ -8,10 +8,7 @@ import {
   MemoryMailboxStore,
   canonicalJson,
   defaultRuntime,
-  fixedRuntime,
   runAgentLoop,
-  scriptedModel,
-  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
@@ -19,8 +16,13 @@ import {
   type JournalStore,
   type LoopOutcome,
   type RuntimeServices,
-  type ScriptedReplyInput,
 } from "../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
+  type ScriptedReplyInput,
+} from "../src/testing.js";
 import { JsonlJournalStore } from "../src/node.js";
 
 // Pinned digests of journals written on default paths: no guard option, no
@@ -81,7 +83,7 @@ async function digestOf(
 ): Promise<{ digest: string; outcomes: LoopOutcome[]; types: string[] }> {
   const runtime = fixedRuntime();
   const journal = makeJournal(runtime);
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   const outcomes = await body({
     runtime,
     journal,
@@ -180,7 +182,7 @@ test("default journal: an answer that stops at the output limit", async () => {
         { text: "a long answer that", stopReason: "length" },
       ]);
       // The host's own reply after the checkpoint, and a plain end.
-      await journal.append(sessionId, userMessage("go on", runtime));
+      await journal.append(sessionId, userMessage("go on", { runtime }));
       return [first, await run([{ text: "ends here" }])];
     },
   );

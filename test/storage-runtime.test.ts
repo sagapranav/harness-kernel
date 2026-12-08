@@ -17,7 +17,6 @@ import {
   compareSessionOrder,
   createMemoryStorage,
   DEFAULT_SESSION_PAGE_SIZE,
-  fixedRuntime,
   fromAnthropicMessage,
   MemorySessionCatalog,
   selectSessionPage,
@@ -26,6 +25,7 @@ import {
   type SessionCatalog,
   type SessionDescriptor,
 } from "../src/index.js";
+import { fixedRuntime } from "../src/testing.js";
 import { createFileStorage, FileSessionCatalog } from "../src/node.js";
 
 const deterministicRuntime = fixedRuntime;

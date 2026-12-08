@@ -13,7 +13,6 @@ import {
   compareFingerprints,
   defaultRuntime,
   fingerprintContext,
-  fixedRuntime,
   foldProjection,
   inspectActionState,
   measureBudgetUsage,
@@ -21,9 +20,7 @@ import {
   messageEvent,
   projectContext,
   runAgentLoop,
-  scriptedModel as kernelScriptedModel,
   telemetryProjection,
-  userMessage,
   type ActionAuthorization,
   type ActionExecutor,
   type ActionInvocation,
@@ -34,9 +31,14 @@ import {
   type JournalEvent,
   type JournalStore,
   type RuntimeServices,
-  type ScriptedModel,
   type ToolResultBlock,
 } from "../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel as kernelScriptedModel,
+  userMessage,
+  type ScriptedModel,
+} from "../src/testing.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
@@ -111,7 +113,7 @@ function recordingExecutor(): ActionExecutor & { ran: ActionInvocation[] } {
 }
 
 function userEvent(runtime: RuntimeServices, text: string) {
-  return userMessage(text, runtime);
+  return userMessage(text, { runtime });
 }
 
 function ofType(events: JournalEvent[], type: string): JournalEvent[] {

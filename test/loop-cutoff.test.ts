@@ -6,7 +6,6 @@ import {
   MemoryMailboxStore,
   ProviderEncodingError,
   createChatCompletionStreamAccumulator,
-  fixedRuntime,
   foldProjection,
   fromOpenAIChatCompletion,
   inspectActionState,
@@ -33,6 +32,7 @@ import {
   type ToolCallBlock,
   type ToolResultBlock,
 } from "../src/index.js";
+import { fixedRuntime } from "../src/testing.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 

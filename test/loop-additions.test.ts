@@ -4,18 +4,14 @@ import {
   AWAITING_AUTHORIZATION_STATUS,
   DENIED_STATUS,
   EVENT_TYPES,
-  FIXED_RUNTIME_NOW,
   MALFORMED_CALL_STATUS,
   MemoryJournalStore,
   ModelCallError,
   OUTPUT_LIMIT_CONTINUATION_STATUS,
-  fixedRuntime,
   foldProjection,
   measureBudgetUsage,
   runAgentLoop,
-  scriptedModel,
   telemetryProjection,
-  userMessage,
   type ActionExecutor,
   type ActionInvocation,
   type AgentLoopOptions,
@@ -27,9 +23,15 @@ import {
   type LoopOutcome,
   type MalformedToolCallDescription,
   type RuntimeServices,
+} from "../src/index.js";
+import {
+  FIXED_RUNTIME_NOW,
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
   type ScriptedModel,
   type ScriptedReplyInput,
-} from "../src/index.js";
+} from "../src/testing.js";
 
 // Contract tests for the small additions of 0.3.2 that are not guards of
 // their own: the exported status strings, the wording hook of
@@ -91,7 +93,7 @@ async function harness(
       };
     },
   };
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   const events = () => journal.read(sessionId);
   return {
     runtime,

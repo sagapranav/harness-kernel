@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  FIXED_RUNTIME_NOW,
   MemoryJournalStore,
   defaultRuntime,
-  fixedRuntime,
   runAgentLoop,
-  scriptedModel,
-  userMessage,
   type ActionExecutor,
   type ImmutableRunConfig,
+  type JournalEvent,
   type ModelRequest,
 } from "../src/index.js";
+import {
+  FIXED_RUNTIME_NOW,
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
+} from "../src/testing.js";
+import * as root from "../src/index.js";
 import * as testing from "../src/testing.js";
 
 const config: ImmutableRunConfig = {
@@ -41,16 +45,17 @@ function request(overrides: Partial<ModelRequest> = {}): ModelRequest {
   };
 }
 
-test("the testing subpath exports the helpers the root re-exports", () => {
-  assert.equal(testing.fixedRuntime, fixedRuntime);
-  assert.equal(testing.scriptedModel, scriptedModel);
-  assert.equal(testing.userMessage, userMessage);
+test("the helpers are exported from the testing subpath and not from the root", () => {
   assert.deepEqual(Object.keys(testing).sort(), [
     "FIXED_RUNTIME_NOW",
     "fixedRuntime",
     "scriptedModel",
     "userMessage",
   ]);
+  // A runtime whose ids repeat is not one import away from production code.
+  for (const name of Object.keys(testing)) {
+    assert.equal(name in root, false, `${name} is exported from the root`);
+  }
 });
 
 test("fixedRuntime counts ids from one counter and never moves its clock", async () => {
@@ -237,7 +242,7 @@ test("scriptedModel can answer from what it is shown, and copies what it saw", a
 
 test("userMessage is a context-visible user text message from the runtime", () => {
   const runtime = fixedRuntime();
-  assert.deepEqual(userMessage("Look up the answer.", runtime), {
+  assert.deepEqual(userMessage("Look up the answer.", { runtime }), {
     category: "context",
     type: "message.appended",
     affectsContext: true,
@@ -254,9 +259,118 @@ test("userMessage is a context-visible user text message from the runtime", () =
   // Without a runtime the ids are real ones.
   const live = userMessage("hi").data.message;
   assert.match(live.id, /^msg_[0-9a-f-]{36}$/);
+  assert.match(userMessage("hi", {}).data.message.id, /^msg_[0-9a-f-]{36}$/);
   assert.throws(
     () => userMessage(undefined as unknown as string),
     /userMessage text must be a string/,
+  );
+  // The runtime goes in an options object, as for scriptedModel(). Passed
+  // bare it is refused, not silently replaced by the default runtime.
+  assert.throws(
+    () => userMessage("hi", runtime as never),
+    /^TypeError: userMessage options must be an object such as \{ runtime \}$/,
+  );
+  assert.throws(
+    () => userMessage("hi", null as never),
+    /userMessage options must be an object/,
+  );
+});
+
+test("a scripted reply's content is copied, and a context no cloner accepts is still recorded", async () => {
+  const runtime = fixedRuntime();
+  const shared = [{ type: "text" as const, text: "same words" }];
+  const model = scriptedModel([{ content: shared }, { content: shared }], {
+    runtime,
+  });
+  const first = (await model.invoke(request())).message;
+  const second = (await model.invoke(request())).message;
+  assert.deepEqual(first.content, shared);
+  assert.notEqual(first.content, shared);
+  assert.notEqual(first.content, second.content);
+  assert.notEqual(first.content[0], second.content[0]);
+  // Changing one message, as a host that post-processes a response might,
+  // changes neither the other message nor the script.
+  (first.content[0] as { text: string }).text = "edited";
+  assert.equal((second.content[0] as { text: string }).text, "same words");
+  assert.equal(shared[0]!.text, "same words");
+
+  // A message holding a function cannot be cloned by structuredClone; the
+  // helper records it anyway and keeps the function as it is.
+  const callback = () => "not data";
+  const odd = {
+    id: "m1",
+    role: "user" as const,
+    createdAt: FIXED_RUNTIME_NOW,
+    content: [{ type: "text" as const, text: "hello" }],
+    metadata: { callback } as never,
+  };
+  const recorder = scriptedModel(["ok"], { runtime });
+  await recorder.invoke(
+    request({ context: { ...request().context, messages: [odd] } }),
+  );
+  const seen = recorder.seen[0]![0]!;
+  assert.notEqual(seen, odd);
+  assert.notEqual(seen.content, odd.content);
+  assert.deepEqual(seen.content, odd.content);
+  assert.equal((seen.metadata as { callback?: unknown }).callback, callback);
+});
+
+test("with fixedRuntime a journal is reproducible only when tools settle in a fixed order", async () => {
+  const run = async (delays: Record<string, number>) => {
+    const runtime = fixedRuntime();
+    const journal = new MemoryJournalStore(runtime);
+    await journal.append("demo", userMessage("two lookups", { runtime }));
+    const actions: ActionExecutor = {
+      async execute(invocation) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, delays[invocation.call.id]),
+        );
+        return {
+          invocationId: invocation.invocationId,
+          status: "succeeded",
+          content: [{ type: "text", text: "found" }],
+        };
+      },
+    };
+    await runAgentLoop({
+      sessionId: "demo",
+      config,
+      journal,
+      model: scriptedModel(
+        [
+          {
+            toolCalls: [
+              { id: "a", name: "lookup" },
+              { id: "b", name: "lookup" },
+            ],
+          },
+          "done",
+        ],
+        { runtime },
+      ),
+      actions,
+      runtime,
+    });
+    return journal.read("demo");
+  };
+  const inOrder = { a: 1, b: 15 };
+  assert.deepEqual(await run(inOrder), await run(inOrder));
+  // The same script with the tools settling the other way round: each
+  // receipt is journaled when its tool settles, so the receipts change
+  // places and take their event ids in the other order.
+  const reversed = await run({ a: 15, b: 1 });
+  assert.notDeepEqual(reversed, await run(inOrder));
+  const receipts = (events: JournalEvent[]) =>
+    events
+      .filter((event) => event.type === "action.completed")
+      .map(
+        (event) =>
+          (event.data as { receipt: { invocationId: string } }).receipt
+            .invocationId,
+      );
+  assert.deepEqual(
+    receipts(reversed),
+    [...receipts(await run(inOrder))].reverse(),
   );
 });
 
@@ -277,7 +391,10 @@ test("the three helpers are enough to run the loop reproducibly", async () => {
         };
       },
     };
-    await journal.append("demo", userMessage("Look up the answer.", runtime));
+    await journal.append(
+      "demo",
+      userMessage("Look up the answer.", { runtime }),
+    );
     const outcome = await runAgentLoop({
       sessionId: "demo",
       config,

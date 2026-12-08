@@ -70,7 +70,7 @@ async function scenario(
       };
     },
   };
-  await journal.append("demo", userMessage("Write the report.", runtime));
+  await journal.append("demo", userMessage("Write the report.", { runtime }));
   const outcome = await runAgentLoop({
     sessionId: "demo",
     config,
