@@ -1,342 +1,543 @@
-# Provider adapters
+# Providers
 
-The canonical protocol is a semantic intermediate representation. It does not
-pretend OpenAI and Anthropic have the same native grammar.
+The kernel stores messages in one format of its own, `CanonicalMessage`.
+Converters translate each provider's JSON into that format and back. Whatever a
+provider sends that the format has no field for is kept as a `provider` block,
+not dropped.
+
+A canonical message is a role (`system`, `user`, `assistant` or `tool`) and a
+list of content blocks. A block is one of `text`, `image`, `file`,
+`tool_call`, `tool_result`, `reasoning` or `provider`.
+
+The kernel never sends a request to a model. You write the `ModelInvoker`
+([Writing a model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker) has its contract),
+and two kinds of converter do the translation on either side of your HTTP call:
+
+- An **encoder** turns the canonical messages of the
+  [context](CONCEPTS.md#glossary) into one provider's request shape.
+- A **normalizer** turns one provider's response JSON into a
+  `NormalizedModelResponse`: a canonical assistant message plus telemetry.
+
+The converters are pure functions over JSON. They need no vendor SDK and make
+no network calls.
+
+## What ships for each provider
+
+|                                      | OpenAI Responses       | Chat Completions                          | Anthropic Messages       |
+| ------------------------------------ | ---------------------- | ----------------------------------------- | ------------------------ |
+| Normalizer                           | `fromOpenAIResponse()` | `fromOpenAIChatCompletion()`              | `fromAnthropicMessage()` |
+| `telemetry.provider`                 | `openai`               | `openai-chat`                             | `anthropic`              |
+| Message encoder                      | `toOpenAIInput()`      | `toOpenAIChatInput()`                     | `toAnthropicInput()`     |
+| Tools encoder                        | none                   | `toOpenAIChatTools()`                     | `toAnthropicTools()`     |
+| Stream accumulator                   | none                   | `createChatCompletionStreamAccumulator()` | none                     |
+| Cache hints (`cache` option)         | throws `TypeError`     | yes                                       | yes                      |
+| Image in a user message              | `input_image` part     | `image_url` part                          | `image` block            |
+| Image in a tool result               | throws                 | throws, or `toolResultImages: "relay"`    | inside the `tool_result` |
+| `imageDetail` option                 | applied                | applied                                   | ignored                  |
+| Sets `telemetry.costUsd`             | no                     | from `usage.cost`                         | no                       |
+| Sets `telemetry.upstreamProvider`    | no                     | from the response's top-level `provider`  | no                       |
+| Marks unparsable tool-call arguments | yes                    | yes                                       | no                       |
+
+The Chat Completions column covers OpenAI's endpoint, OpenRouter, and other
+endpoints that use the same request and response JSON. Where the table says
+"none", you write that part yourself.
+
+`costUsd` is set only when the response reports a cost, which OpenRouter does.
+For every other call you supply the price ([TELEMETRY.md](TELEMETRY.md#cost)).
+
+## A model invoker for an OpenAI-compatible endpoint
+
+The two invokers below are complete and compile as shown. They are examples
+that your host owns: they have no retry logic, no timeout and no rate-limit
+handling. What the loop does when an invoker throws is in
+[When the invoker throws](MODEL-AND-TOOLS.md#when-the-invoker-throws).
+
+This one works against OpenAI Chat Completions, OpenRouter, and compatible
+endpoints. It streams when the loop was given `onModelStream`, and otherwise
+makes a plain request.
+
+```ts
+import {
+  createChatCompletionStreamAccumulator,
+  fromOpenAIChatCompletion,
+  sseJsonEvents,
+  toOpenAIChatInput,
+  toOpenAIChatTools,
+  type ModelInvoker,
+} from "@sagapranav/harness-kernel";
+
+export function chatCompletionsInvoker(apiKey: string): ModelInvoker {
+  return {
+    async invoke(request, signal) {
+      const { config } = request;
+      const stream = request.onStream !== undefined;
+      const started = Date.now();
+      const response = await fetch(
+        config.provider.endpoint ??
+          "https://api.openai.com/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          ...(signal === undefined ? {} : { signal }),
+          body: JSON.stringify({
+            model: config.provider.model,
+            messages: [
+              // The system prompt is not in request.context.messages.
+              ...(config.systemPrompt === undefined
+                ? []
+                : [{ role: "system", content: config.systemPrompt }]),
+              ...toOpenAIChatInput(request.context.messages),
+            ],
+            ...(config.tools.length === 0
+              ? {}
+              : { tools: toOpenAIChatTools(config.tools) }),
+            ...(config.maxOutputTokens === undefined
+              ? {}
+              : { max_tokens: config.maxOutputTokens }),
+            ...(config.temperature === undefined
+              ? {}
+              : { temperature: config.temperature }),
+            ...(stream
+              ? { stream: true, stream_options: { include_usage: true } }
+              : {}),
+          }),
+        },
+      );
+      if (!response.ok || response.body === null) {
+        throw new Error(
+          `chat completions ${response.status}: ${await response.text()}`,
+        );
+      }
+      let raw: unknown;
+      if (stream) {
+        const accumulator = createChatCompletionStreamAccumulator();
+        for await (const chunk of sseJsonEvents(response.body)) {
+          for (const event of accumulator.push(chunk)) {
+            request.onStream?.(event);
+          }
+        }
+        raw = accumulator.response();
+      } else {
+        raw = await response.json();
+      }
+      return fromOpenAIChatCompletion(raw, {
+        model: config.provider.model,
+        latencyMs: Date.now() - started,
+      });
+    },
+  };
+}
+```
+
+Three things to notice:
+
+- **System prompt.** It comes from `config.systemPrompt` and goes in as the
+  first message, with the role `system`.
+- **Tools.** `toOpenAIChatTools()` turns each `ToolDefinition` into
+  `{ type: "function", function: { name, description, parameters } }`.
+- **Normalization.** The streamed and the plain response end in the same JSON
+  shape, so one normalizer call covers both. `model` is the model you asked
+  for; the normalizer records the model the provider reports as
+  `telemetry.servedModel`.
+
+OpenAI's reasoning models take `max_completion_tokens` in place of
+`max_tokens`. [`examples/openrouter-streaming.ts`](../examples/openrouter-streaming.ts)
+runs this composition against the live OpenRouter API.
+
+## A model invoker for Anthropic
+
+```ts
+import {
+  fromAnthropicMessage,
+  toAnthropicInput,
+  toAnthropicTools,
+  type ModelInvoker,
+} from "@sagapranav/harness-kernel";
+
+export function anthropicInvoker(apiKey: string): ModelInvoker {
+  return {
+    async invoke(request, signal) {
+      const { config } = request;
+      const input = toAnthropicInput(request.context.messages);
+      // The system prompt is a top-level field, never a message.
+      const system = [config.systemPrompt, input.system]
+        .filter((part) => part !== undefined && part !== "")
+        .join("\n\n");
+      const started = Date.now();
+      const response = await fetch(
+        config.provider.endpoint ?? "https://api.anthropic.com/v1/messages",
+        {
+          method: "POST",
+          headers: {
+            "x-api-key": apiKey,
+            "anthropic-version": "2026-10-21",
+            "Content-Type": "application/json",
+          },
+          ...(signal === undefined ? {} : { signal }),
+          body: JSON.stringify({
+            model: config.provider.model,
+            max_tokens: config.maxOutputTokens ?? 16000,
+            ...(system === "" ? {} : { system }),
+            messages: input.messages,
+            ...(config.tools.length === 0
+              ? {}
+              : { tools: toAnthropicTools(config.tools) }),
+          }),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(
+          `anthropic ${response.status}: ${await response.text()}`,
+        );
+      }
+      return fromAnthropicMessage(await response.json(), {
+        model: config.provider.model,
+        latencyMs: Date.now() - started,
+      });
+    },
+  };
+}
+```
+
+- **System prompt.** Anthropic takes it in the top-level `system` field.
+  `toAnthropicInput()` returns `{ system, messages }`, where `system` holds
+  any system-role messages found in the context. The invoker joins
+  `config.systemPrompt` with it.
+- **Tools.** `toAnthropicTools()` turns each `ToolDefinition` into
+  `{ name, description, input_schema }`.
+- **Required and rejected fields.** The API requires `max_tokens`, so the
+  example falls back to 16000 when the config sets none. API version
+  `2026-10-21` rejects `temperature`, so the example does not send
+  `config.temperature`.
+- **Streaming.** The kernel has no accumulator for Anthropic's stream. To
+  stream, accumulate the final message yourself (or with the vendor SDK),
+  forward deltas to `request.onStream`, and pass the final message JSON to
+  `fromAnthropicMessage()`.
+
+To place prompt-cache breakpoints, the system prompt has to reach the encoder
+as a system-role message instead of being joined afterwards. That variant is
+in [CACHING.md](CACHING.md#anthropic).
 
 ## Normalization
 
-The built-in pure adapters accept a durable JSON response object, so they do
-not require vendor SDKs:
+Every normalizer takes the provider's response as a plain JSON object, plus
+options. It returns the canonical assistant message, a `telemetry` record
+(stop reason, token usage, requested and served model, request ID, latency),
+and a snapshot of the exact response.
 
-- `fromOpenAIResponse()`
-- `fromOpenAIChatCompletion()`
-- `fromAnthropicMessage()`
+| Option                     | Default   | Effect                                                                    |
+| -------------------------- | --------- | ------------------------------------------------------------------------- |
+| `model`                    | required  | The model you requested. Recorded as `telemetry.model`                    |
+| `latencyMs`                | absent    | Recorded as `telemetry.latencyMs`. You measure it                         |
+| `requestId`                | from `id` | Overrides the response's own `id` as `telemetry.requestId`                |
+| `preserveUnknownBlocks`    | `true`    | Keep content the format has no field for as `provider` blocks             |
+| `preserveProviderMetadata` | `true`    | Keep each recognized block's original JSON in `providerMetadata.raw`      |
+| `rawArtifact`              | absent    | An `ArtifactRef` to the response you stored; replaces the inline snapshot |
+| `preserveRawResponse`      | `true`    | `false` keeps no snapshot, for when another layer stores the response     |
 
-They normalize shared semantics—text, client tool calls, reasoning, stop
-reason, requested/served model, token usage, caching, request identity, and
-latency—while retaining:
+The input must be plain JSON. A vendor SDK object that is a class instance, or
+a value such as a `Date`, is rejected with `TypeError`: convert it to its JSON
+form first.
 
-- provider metadata on recognized blocks;
-- unknown content as `provider` blocks;
-- an exact response snapshot, inline by default or as `rawArtifact`.
+Each provider's stop reason maps to one `ModelStopReason`. What the loop does
+with each is in [Stop reasons](MODEL-AND-TOOLS.md#stop-reasons).
 
-Inputs that cannot round-trip through JSON are rejected at the adapter
-boundary. Convert SDK class instances to their JSON response shape before
-normalizing them.
+| Provider value                                            | `stopReason`     |
+| --------------------------------------------------------- | ---------------- |
+| `stop`, `end_turn`, `stop_sequence`, `completed`          | `end`            |
+| `tool_calls`, `tool_use`                                  | `tool_use`       |
+| `length`, `max_tokens`, `max_output_tokens`, `incomplete` | `length`         |
+| `model_context_window_exceeded`                           | `length`         |
+| `content_filter`, `refusal`                               | `content_filter` |
+| `pause_turn`                                              | `pause`          |
+| `cancelled`                                               | `aborted`        |
+| `failed`, `error`                                         | `error`          |
+| anything else                                             | `unknown`        |
 
-Set `preserveRawResponse: false` only when another layer already stores the
-exact provider response.
+`fromOpenAIChatCompletion()` also reads what OpenAI-compatible endpoints add
+to the Chat Completions shape:
 
-`fromOpenAIChatCompletion()` also covers OpenAI-compatible aggregators such as
-OpenRouter: it reads the `reasoning` field OpenRouter uses (alongside
-DeepSeek-style `reasoning_content`) and records OpenRouter's `usage.cost` as
-`telemetry.costUsd`, which the built-in telemetry projection aggregates.
+- Reasoning text in `reasoning` or `reasoning_content`, and the
+  `reasoning_details` array.
+- `usage.cost`, recorded as `telemetry.costUsd`. `usage.cost_details` is
+  recorded unchanged as `telemetry.providerMetadata.costDetails` and is never
+  added to `costUsd`.
+- The top-level `provider` string, recorded as `telemetry.upstreamProvider`:
+  the upstream that served the call, for example `"Anthropic"`. An absent
+  field means "not reported".
 
-Two more OpenRouter response fields are kept on the telemetry, so they reach
-the journal with the call instead of living only in the raw snapshot:
+`telemetry.provider` is `openai-chat` for such a call whatever the upstream,
+because that name tells the kernel how the provider counts cached input
+tokens ([CACHING.md](CACHING.md)). OpenRouter documents `cost` as the total
+charged to your account and `cost_details.upstream_inference_cost` as what the
+upstream charged
+([usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting)).
+Which of the two counts as your spend is your decision.
 
-| Response field       | Recorded as                              | Meaning                                                              |
-| -------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
-| top-level `provider` | `telemetry.upstreamProvider`             | The upstream that served the call, e.g. `"Anthropic"`, as reported   |
-| `usage.cost_details` | `telemetry.providerMetadata.costDetails` | The cost breakdown object, verbatim (`upstream_inference_cost`, ...) |
+### Tool calls whose arguments did not parse
 
-`telemetry.provider` is still the adapter name, `"openai-chat"`, because that
-is what identifies the input-token accounting ([CACHING.md](CACHING.md)).
-`upstreamProvider` is absent when the response has no `provider` string;
-absence means "not reported", not "served by the endpoint itself". Neither
-field changes `costUsd`, which is `usage.cost` and nothing else: the
-breakdown is recorded, not added up. OpenRouter documents `cost` as the
-total charged to the account and `cost_details.upstream_inference_cost` as
-what the upstream provider charged
-([usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting));
-which of the two is the host's spend is the host's call.
+A response cut off inside a tool call carries arguments that are not valid
+JSON. `fromOpenAIResponse()` and `fromOpenAIChatCompletion()` keep such a
+call: its `input` is `{ raw: "<the unparsed text>" }` and its
+`inputParseError` holds the parser's message. `fromAnthropicMessage()` never
+sets `inputParseError`, because the Messages API returns tool input as an
+object, not as a string to parse. What the loop does with a marked call is in
+[Cut-off tool calls](CUTOFF.md#cut-off-tool-calls).
 
 ## Encoding
 
-`toOpenAIInput()` emits Responses API input Items. Assistant output messages,
-function calls, reasoning items, and function-call outputs remain distinct
-items. This follows OpenAI’s documented mapping:
+Each encoder takes the context's canonical messages and returns the provider's
+message list.
 
-- [Responses migration: map messages to Items](https://developers.openai.com/api/docs/guides/migrate-to-responses#2-map-messages-to-items)
-- [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+| Encoder               | Output                                                                              |
+| --------------------- | ----------------------------------------------------------------------------------- |
+| `toOpenAIInput()`     | Responses API input items: messages, function calls, reasoning items, call outputs  |
+| `toOpenAIChatInput()` | Chat Completions `messages`; each tool result is its own `role: "tool"` message     |
+| `toAnthropicInput()`  | `{ system?, messages }`; tool results become `tool_result` blocks in a user message |
 
-`toAnthropicInput()` emits a top-level `system` string and alternating
-user/assistant messages. Canonical tool-role messages become Anthropic user
-messages containing `tool_result` blocks. The loop journals one tool-role
-message per tool result, but Anthropic expects every `tool_result` answering
-one assistant turn in a single user message — splitting them suppresses
-parallel tool use — so consecutive tool-role messages merge into one user
-message, preserving result order:
+The loop journals one tool-role message per tool result. Anthropic expects
+every result that answers one assistant turn in a single user message, so
+`toAnthropicInput()` merges consecutive tool-role messages into one user
+message and keeps the results in order.
 
-- [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages/create)
-- [Anthropic tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)
+### The encoders fail loudly
 
-Anthropic accepts image blocks inside `tool_result` content. A canonical image
-block in a tool result encodes to its native base64 source block when the block
-retained that source in `providerMetadata.raw`; text-only results stay a plain
-string.
+An encoder that meets a block the target provider cannot express throws
+`ProviderEncodingError`, which names the provider and the block type. The
+cases are:
 
-### Passing images (and files) to the model
+- an `image` block whose bytes were not resolved, or one in a place the
+  provider does not take images;
+- any `file` block;
+- a `provider` block that came from a different provider;
+- a tool call marked with `inputParseError`.
 
-Image and file blocks carry an `ArtifactRef`, not bytes. The encoders are
-synchronous and cannot read the artifact store, so resolve the bytes first with
-`inlineArtifactBytes(messages, artifacts)` — it fetches each block's bytes
-(including images nested inside tool results) and attaches base64 that the
-encoders emit as a provider image payload. Call it in the `ModelInvoker` before
-encoding.
+Two options, accepted by all three encoders, change this:
 
-Where an image may appear differs by API. What each API's documentation
-says about an image inside a tool result, checked on 2026-12-05:
+| Option               | Values                            | Effect of the non-default value                                   |
+| -------------------- | --------------------------------- | ----------------------------------------------------------------- |
+| `unencodable`        | `"throw"` (default), `"describe"` | Replaces the block with a text placeholder that names it          |
+| `malformedToolCalls` | `"throw"` (default), `"encode"`   | Sends a call marked with `inputParseError`, with its stored input |
 
-| API                     | Image inside a tool result?                                                                                                                                                                                                                                        | What the kernel's encoder does                                                           |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| Anthropic Messages      | Yes. `tool_result` content is a string or a list of `text`, `image`, `document`, or `search_result` blocks ([handle tool calls](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls))                                                  | `toAnthropicInput()` emits the image in the `tool_result`                                |
-| OpenAI Responses        | Yes. A `function_call_output` is normally a string; a function that returns images or files may pass an array of image or file objects instead ([function calling](https://developers.openai.com/api/docs/guides/function-calling))                                | `toOpenAIInput()` does not emit that array form; an image in a tool result throws        |
-| OpenAI Chat Completions | No. A tool message's `content` is a string or an array of content parts, and for tool messages only text parts are supported ([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create))                 | `toOpenAIChatInput()` throws by default; `toolResultImages: "relay"` relays the image    |
-| OpenRouter              | No, by its request schema: a tool message's `content` is typed as a string, and content parts are for the user role ([API overview](https://openrouter.ai/docs/api/reference/overview)). The kernel makes no claim about what an individual upstream model accepts | The same encoder and option as Chat Completions, which is the wire shape OpenRouter uses |
+With `unencodable: "describe"` the placeholder names the block type and any
+artifact it referred to:
 
-The encoders place an image in a user message for every one of them:
-inlining produces an `image` block (Anthropic), an `image_url` part (Chat
-Completions and OpenRouter), or an `input_image` part (Responses).
-
-#### Relaying tool-result images on Chat Completions
-
-Because a Chat Completions tool message carries text only, a tool that
-returns an image needs its result split: the text stays in the tool message
-and the image follows in a user message. `toOpenAIChatInput()` does this when
-asked:
-
-```ts
-const messages = await inlineArtifactBytes(context.messages, artifacts);
-const wire = toOpenAIChatInput(messages, { toolResultImages: "relay" });
+```text
+[unencodable image block: sha256:9f2c…]
 ```
 
-- Each tool result still becomes its own `role: "tool"` message. Its text
-  blocks are kept in order, and each image is replaced, in place, by a marker:
+The model reads the placeholder, so the request states what was left out. Use
+it to keep encoding a journal after switching providers, or when a tool result
+holds an image you chose not to resolve. Errors in the structure of the
+messages (an invalid canonical message, a block on a role that cannot hold it)
+throw under either setting.
+
+With `malformedToolCalls: "encode"` the OpenAI encoders send
+`arguments: JSON.stringify(input)` and `toAnthropicInput()` sends `input` as
+journaled. `inputParseError` is not sent. The option exists for the loop's
+`recoverMalformedToolCalls`, which answers the call with an error tool result;
+the encoder does not check that the result is there, the provider does.
+
+Two things are not covered by these options. Reasoning that the target
+provider cannot accept is left out of the request without an error
+([Reasoning](#reasoning)). And an option an encoder cannot honor throws
+`TypeError`: `cache` on `toOpenAIInput()`, `toolResultImages` on any encoder
+but `toOpenAIChatInput()`, or an unknown value of `malformedToolCalls`. The
+`cache` option itself is described in
+[Cache hints in the encoders](CACHING.md#cache-hints-in-the-encoders).
+
+## Images and files
+
+An `image` or `file` block carries an `ArtifactRef`, not bytes
+([STORAGE.md](STORAGE.md#artifacts) says where the bytes live). The encoders
+are synchronous and cannot read the artifact store, so resolve the bytes
+first:
+
+```ts
+// Fragment: assumes request from ModelInvoker.invoke and storage from createMemoryStorage().
+const messages = await inlineArtifactBytes(
+  request.context.messages,
+  storage.artifacts,
+);
+const input = toAnthropicInput(messages);
+```
+
+`inlineArtifactBytes()` reads each image and file block's bytes, including
+images inside tool results, and attaches them to a copy of the message as
+base64. The journal is not changed. The encoders then send each image as the
+provider's own image type, never as base64 text in a text block.
+
+Where an image may appear differs by provider:
+
+| Provider         | User message | Tool result                                             |
+| ---------------- | ------------ | ------------------------------------------------------- |
+| OpenAI Responses | yes          | throws                                                  |
+| Chat Completions | yes          | throws by default; `toolResultImages: "relay"` moves it |
+| Anthropic        | yes          | yes, inside the `tool_result`                           |
+
+This follows what each provider's documentation said when checked on
+2026-12-05 ([Sources](#sources)). Chat Completions tool messages take text
+only. The Responses API accepts an
+array of image objects as a function call's output, and `toOpenAIInput()` does
+not emit that form. OpenRouter uses the Chat Completions shape; the kernel
+makes no claim about what an individual upstream model accepts.
+
+### Relaying a tool result's image on Chat Completions
+
+`toOpenAIChatInput(messages, { toolResultImages: "relay" })` splits a tool
+result that holds an image. The text stays in the tool message and the image
+follows in a user message:
+
+- Each image in a tool result is replaced, in place, by a marker:
   `[image 1: attached to the following user message]`.
-- The images are attached to one `user` message placed after the **last**
-  tool message of that turn. Chat Completions requires every tool message
-  answering an assistant turn to follow it directly, so nothing is inserted
-  between them. Each image is preceded by a text part naming it:
-  `Image 1 from the result of tool call call_7 (screenshot):`, with
-  `, described as: <alt>` in place of the colon when the block has `alt`
-  text.
-- Numbers start at 1 for each relayed message and match the markers.
-- `imageDetail` applies to relayed images, and a `cache.tail` breakpoint can
-  land on the relayed message, as with any user message. The breakpoint goes
-  on a text part, and the last text part of a relayed message is the label
-  of its last image, so that image itself is after the breakpoint and is
-  not part of the prefix that request writes. It is cached from the next
-  request on, when the tail has moved to a later message.
+- The images go into one user message placed after the last tool message of
+  that turn, because Chat Completions requires the tool messages that answer
+  an assistant turn to follow it directly.
+- Each image is preceded by a text part that names it:
+  `Image 1 from the result of tool call call_7 (screenshot):`. When the block
+  has `alt` text, the label ends with `, described as: <alt>` in place of the
+  colon. Numbers start at 1 in each relayed message and match the markers.
 - An image whose bytes were not resolved cannot be relayed. It throws, or
-  becomes an `[unencodable image block: …]` placeholder under
-  `unencodable: "describe"`. Call `inlineArtifactBytes()` first.
-- With no image in any tool result, the output is the same as without the
-  option.
+  becomes a placeholder under `unencodable: "describe"`.
 
-The relayed user message exists only on the wire. It is not journaled, so
-the journal still records one tool result per call and the same journal
-encodes for Anthropic with the image inside the `tool_result`. The option
-is `"reject"` when omitted, which is the behavior of earlier versions: the
-encode throws with guidance. `toAnthropicInput()` needs no relay, because
-it places the image inside the `tool_result`, and `toOpenAIInput()` has
-none; both throw `TypeError` if given the option rather than ignore it. Relaying
-by hand for the Responses API still works; emitting its array output form
-is not implemented.
+The relayed user message exists only in the request. It is not journaled, so
+the journal records one tool result per call, and the same journal encodes for
+Anthropic with the image inside the `tool_result`. How a `cache.tail`
+breakpoint lands on a relayed message is in [CACHING.md](CACHING.md).
 
-Files follow the same reference model; there is no built-in provider mapping
-for file blocks yet, so they stay unencodable (or `describe` placeholders)
-until an application adapter encodes them.
+### Image detail
 
-OpenAI bills image input by tiles, so a single image can cost a large number of
-input tokens at the default `auto` fidelity. The encoders send a proper
-`image_url`/`input_image` (not base64 text), whose token count responds to the
-`detail` field. Pass `{ imageDetail: "low" }` to the OpenAI encoders to send a
-fixed low-resolution image and reduce those tokens when exact detail is not
-needed; `"high"` forces full tiling. Anthropic has no equivalent knob, so
-`imageDetail` is ignored there.
+OpenAI bills image input by tiles, so one image can cost many input tokens.
+Pass `{ imageDetail: "low" }` to `toOpenAIInput()` or `toOpenAIChatInput()` to
+send a fixed low-resolution image, or `"high"` to force full tiling. With no
+option the provider chooses. `toAnthropicInput()` ignores the option.
 
-`toOpenAIChatInput()` emits the Chat Completions `messages` shape used by
-OpenRouter and most OpenAI-compatible endpoints: assistant tool calls become
-`tool_calls` entries with JSON-string arguments, and each canonical tool
-result becomes its own `role: "tool"` message keyed by `tool_call_id`.
-A tool result that carries an image needs
-[`toolResultImages: "relay"`](#relaying-tool-result-images-on-chat-completions).
-`toOpenAIChatTools()` encodes `ToolDefinition`s for the same requests, and
-`toAnthropicTools()` encodes them for the Anthropic Messages `tools` array.
-Reasoning blocks have no Chat Completions input form and follow the
-fail-loud/downgrade policy below.
+### Files
 
-### Prompt-cache breakpoints
-
-`toAnthropicInput()`, `toAnthropicTools()`, `toOpenAIChatInput()`, and
-`toOpenAIChatTools()` accept an optional `cache` option that places
-`cache_control` breakpoints on the last tool, the system prompt, and the tail
-of the message list. With it, `toAnthropicInput()` may return `system` as a
-one-element block array instead of a string. Without it, every encoder's
-output is unchanged. `toOpenAIInput()` throws if given one. The rules and the
-usage fields are in [CACHING.md](CACHING.md).
+No encoder emits a `file` block, with or without resolved bytes: it throws, or
+becomes a placeholder under `unencodable: "describe"`. To send a file, put the
+provider's own JSON in a `provider` block. `toAnthropicInput()` emits a block
+with `provider: "anthropic"` unchanged (for example a `document` block), and
+`toOpenAIInput()` does the same for `provider: "openai"` with
+`placement: "content"` (for example an `input_file` part).
+`toOpenAIChatInput()` cannot carry a `provider` block in a user message.
 
 ## Streaming
 
-Streaming is a live projection, never durable state: the loop journals only
-the complete normalized response, so a consumer that missed the stream loses
-nothing durable.
+A stream is a live view of one model call. The loop journals only the complete
+normalized response, so a consumer that missed the stream has lost nothing.
+The loop's side (`onModelStream`, `request.onStream` and the event types) is
+in [Streaming](MODEL-AND-TOOLS.md#streaming). Two helpers build the invoker's side:
 
-- `runAgentLoop({ onModelStream })` forwards `ModelStreamEvent`s (text,
-  reasoning, and tool-call deltas) from the invoker to the host with the
-  current turn ID; the invoker sees the sink as `request.onStream`.
-- `sseJsonEvents(responseBody)` parses an SSE byte stream into JSON chunks,
-  skipping comment heartbeats and ending on `[DONE]`.
-- `createChatCompletionStreamAccumulator()` folds OpenAI-style chunks
-  (OpenRouter included) into the complete non-streaming response shape while
-  emitting stream events. Feed the accumulated `response()` to
-  `fromOpenAIChatCompletion()` and return that from the invoker.
-
-See [`examples/openrouter-streaming.ts`](../examples/openrouter-streaming.ts)
-for the full composition against the live OpenRouter API. Anthropic SDK users
-stream via the SDK's own accumulation and normalize the final message with
-`fromAnthropicMessage()`, forwarding `request.onStream` events from the SDK's
-delta callbacks.
+- `sseJsonEvents(response.body)` parses a server-sent-events byte stream into
+  JSON chunks. It skips comment lines and ends on `[DONE]`.
+- `createChatCompletionStreamAccumulator()` takes Chat Completions chunks
+  through `push()`, returns the stream events for each chunk, and builds the
+  response JSON that a non-streaming call would have returned. Pass
+  `response()` to `fromOpenAIChatCompletion()`.
 
 ## Reasoning
 
-Reasoning is first-class, because providers treat it in two different ways:
+Providers return reasoning in two forms, and the kernel treats them
+differently.
 
-- **Plaintext reasoning** (visible chain-of-thought): DeepSeek `reasoning_content`,
-  and the plaintext `reasoning` string. It is output-only — the APIs do not
-  accept it back as input — so encoders drop it on the wire (the journal keeps
-  it).
-- **Opaque, must-return reasoning**: the provider hands back a blob it requires
-  returned verbatim on the next turn, or tool use across turns breaks. Examples:
-  an Anthropic thinking **signature**, an OpenAI Responses reasoning item's
-  **`encrypted_content`**, and the `reasoning_details` array that OpenRouter-style
-  APIs return for both.
+**Plain-text reasoning** is visible text and nothing else: a `reasoning` or
+`reasoning_content` string. Providers do not accept it back as input. The
+journal keeps it, and the encoders leave it out of the request.
 
-Normalization captures `reasoning_details` verbatim into
-`ReasoningBlock.details` (a first-class field, so it survives even when
-`providerMetadata` is stripped). Each detail keeps its `type`, `format`
-(`anthropic-claude-v1`, `openai-responses-v1`, …), `text`, `signature`, `data`,
-`id`, and `index`, and any other field the provider sent, such as the
-`summary` of a `reasoning.summary` detail. A detail with no visible text is
-marked `redacted`.
+**Reasoning that must be returned** comes with an opaque value the provider
+requires on the next turn, or tool use across turns breaks: an Anthropic
+thinking `signature`, the `encrypted_content` of an OpenAI Responses reasoning
+item, or the `reasoning_details` array that OpenRouter returns for both.
+Normalizers copy `reasoning_details` unchanged into `ReasoningBlock.details`.
+Each detail keeps its `type`, `format`, `text`, `signature`, `data`, `id` and
+`index`, and any other field the provider sent. A detail with no visible text
+is marked `redacted`.
 
-The streaming accumulator rebuilds the same array from
+Each encoder sends such reasoning back to the provider it came from:
+
+| Encoder               | What it sends                                                                       |
+| --------------------- | ----------------------------------------------------------------------------------- |
+| `toOpenAIChatInput()` | `reasoning_details` on the assistant message                                        |
+| `toAnthropicInput()`  | The original thinking block, or `thinking` / `redacted_thinking` built from details |
+| `toOpenAIInput()`     | The original reasoning item, or one built with `encrypted_content` from details     |
+
+Reasoning from a different provider (a signed Anthropic thinking block sent to
+OpenAI, for example) is left out of the request. It does not throw, and it is
+never turned into a text placeholder, because a placeholder in the place of
+reasoning would break the provider's rules for the turn. If an assistant
+message held nothing but such reasoning, `toAnthropicInput()` throws
+`Anthropic messages cannot be empty`.
+
+### Reasoning details in a stream
+
+The stream accumulator rebuilds `reasoning_details` from
 `delta.reasoning_details`, so the accumulated response carries what the
 non-streaming one would:
 
 - Fragments of one detail share an `index` and a `type`. A fragment with no
   `type`, such as a trailing signature, continues the detail the previous
-  fragment at that index went to. A fragment of a different `type` at an
-  index already in use starts a second detail; it never overwrites the first.
-- Every field is kept, whether or not the kernel has a name for it, and
-  whatever it is called: a key named `__proto__` is stored as data like any
-  other.
-- `text` and `summary` arrive as deltas and are concatenated
+  fragment at that index went to. A fragment with a different `type` at an
+  index already in use starts a second detail.
+- Every field is kept, whatever its name. A key named `__proto__` is stored as
+  data like any other.
+- `text` and `summary` arrive in pieces and are concatenated
   (`REASONING_DETAIL_DELTA_FIELDS`). Every other field is taken whole: the
-  latest fragment's value replaces an earlier one, which is how a signature,
-  an `id`, or encrypted `data` arrives. A `null` never replaces a value that
-  already arrived.
-- A delta field is joined from strings only. If a delta field's first value
-  is not a string it is kept as it is; a later piece that would have to be
-  joined to a value of another type throws `TypeError` from `push()` rather
-  than replace what arrived before it. The invoker then fails that call,
-  which the loop journals like any other thrown invocation.
-- The kernel cannot tell from a stream whether a field it does not know is a
-  delta. If a provider streams another string field in pieces, name it:
-  `createChatCompletionStreamAccumulator({ reasoningDetailDeltaFields:
-["text", "summary", "data"] })`. Left unnamed, such a field keeps only its
-  last piece.
+  latest value replaces an earlier one, which is how a signature, an `id` or
+  encrypted `data` arrives. A `null` never replaces a value.
+- A concatenated field is joined from strings only. If a piece would have to
+  be joined to a value of another type, `push()` throws `TypeError`, and your
+  invoker fails that model call.
+- If a provider streams another string field in pieces, name it with
+  `createChatCompletionStreamAccumulator({ reasoningDetailDeltaFields })`,
+  for example `["text", "summary", "data"]`. The accumulator cannot detect
+  this from the stream; left unnamed, such a field keeps only its last piece.
 
-Encoding always echoes the opaque reasoning; it never drops or placeholders it:
+## Adding a provider
 
-- `toOpenAIChatInput` re-emits `reasoning_details` on the assistant message, so
-  a reasoning model keeps tool-call continuity across turns.
-- `toAnthropicInput` echoes a native thinking block if present, otherwise
-  reconstructs `thinking` (signature + text) or `redacted_thinking` (encrypted
-  data) from the details.
-- `toOpenAIInput` echoes a native reasoning item if present, otherwise
-  reconstructs one with `encrypted_content` from OpenAI-format details.
+Adding a provider means writing a normalizer and an encoder. It needs no
+journal migration: `provider` is a free string in the config and in
+telemetry.
 
-Only plaintext-only reasoning (no details, no signature) is dropped, and
-`unencodable: "describe"` never applies to reasoning — an opaque reasoning blob
-is echoed or, if it genuinely cannot be encoded to the target, omitted, but it
-is never turned into a text placeholder (which would corrupt the API contract).
-
-## Fail-loud boundary
-
-Artifacts contain bytes, while provider image/file inputs require a URL,
-provider file ID, or base64 payload. The kernel cannot invent that mapping.
-Therefore the built-in encoders throw `ProviderEncodingError` for image/file
-blocks whose native payload is unavailable. Applications should resolve the
-artifact, then add their own adapter.
-
-The same rule applies to cross-provider reasoning blocks. A signed Anthropic
-thinking block is not an OpenAI reasoning Item. Provider-native reasoning can
-only be replayed to its originating provider unless an application deliberately
-defines a lossy conversion.
-
-No encoder silently filters unsupported content.
-
-## Explicit downgrades
-
-Both encoders accept an options argument with `unencodable: "throw" |
-"describe"`. The default, `"throw"`, keeps the fail-loud boundary above. With
-`"describe"`, a block the target provider cannot express is replaced by a
-deterministic text placeholder naming the block type and any artifact
-reference it carried, for example:
-
-```
-[unencodable image block: sha256:9f2c…]
-```
-
-This is an explicit, auditable downgrade — the transcript states what was
-dropped — not a silent omission, so it is the supported way to keep encoding a
-journal that contains provider-native reasoning after switching providers, or
-tool results with unresolved image/file artifacts. Structural errors (invalid
-canonical envelopes, malformed tool arguments, blocks on impossible roles)
-still throw under either setting.
-
-### Tool calls whose arguments did not parse
-
-A normalizer that cannot parse a tool call's arguments keeps the call: its
-`input` is `{ raw: "<the unparsed text>" }` and `inputParseError` holds the
-parser's message. That is what a response cut off inside a tool call looks
-like. All three encoders reject such a block with `ProviderEncodingError`
-(`cannot encode malformed tool arguments`) by default.
-
-`malformedToolCalls: "encode"` sends it instead, with the `input` the block
-carries and nothing else changed:
-
-| Encoder               | What is sent for the call                                                        |
-| --------------------- | -------------------------------------------------------------------------------- |
-| `toOpenAIInput()`     | `function_call` with `arguments: JSON.stringify(input)`, e.g. `{"raw":"{\"pa…"}` |
-| `toOpenAIChatInput()` | `tool_calls[]` entry with the same `arguments` string                            |
-| `toAnthropicInput()`  | `tool_use` with `input` as journaled, e.g. `{ raw: "{\"pa…" }`                   |
-
-The arguments are valid JSON and the Anthropic input is an object, so the
-request is well-formed, and the model sees the text it sent. `inputParseError`
-is not sent. The option exists for the loop's `recoverMalformedToolCalls`,
-which journals the call and answers it with an error tool result
-([GUARDS.md](GUARDS.md#6-cut-off-tool-calls)); the encoder does not check
-that the result is there, the provider does. An adapter that stores
-something other than an object as the `input` of an unparsed call has it
-passed to Anthropic as it is. Any other value of the option throws
-`TypeError`.
-
-## Adding another provider
-
-1. Normalize provider output into canonical blocks.
-2. Preserve the exact raw response or an artifact reference.
-3. Carry requested and served model identities separately, and set
+1. Normalize the response into canonical blocks, and keep what has no field
+   as `provider` blocks.
+2. Keep the exact response, inline or as an artifact reference.
+3. Record the requested and the served model separately. Set
    `upstreamProvider` when the response names the upstream that served it.
-4. Distinguish end, tool use, length, pause, refusal, cancellation, and error.
-5. Record cache-read, cache-write, and reasoning usage separately, and say
-   whether `inputTokens` contains the cached tokens: set
-   `usage.inputAccounting` unless the adapter uses a built-in provider name
-   (see [CACHING.md](CACHING.md)).
-6. Preserve unknown blocks.
-7. Make unsupported outbound blocks throw by default; honor
+4. Map the stop reason to a `ModelStopReason`, keeping end, tool use, length,
+   pause, refusal, cancellation and error distinct.
+5. Record cache-read, cache-write and reasoning tokens separately, and set
+   `usage.inputAccounting` to say whether `inputTokens` includes cached
+   tokens ([CACHING.md](CACHING.md)).
+6. In the encoder, throw for blocks the provider cannot express, and honor
    `unencodable: "describe"` with the same placeholder shape. Honor `cache`
-   hints or throw when given them; never ignore one.
-8. Add official response fixtures and round-trip tests.
+   hints or throw when given them.
+7. Add the provider's documented response examples as test fixtures, with
+   tests that normalize a response and encode it back.
+
+## What stays with the host
+
+- The HTTP call, credentials, retries, timeouts and rate limits.
+- The system prompt's place in the request, and any request field the config
+  does not hold.
+- Prices for providers that do not report a cost.
+- Encodings for files, and converters for any other provider.
+
+## Sources
+
+Provider documentation, checked on 2026-12-05:
+
+- OpenAI:
+  [mapping messages to Responses items](https://developers.openai.com/api/docs/guides/migrate-to-responses#2-map-messages-to-items),
+  [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create),
+  [function calling](https://developers.openai.com/api/docs/guides/function-calling),
+  [Chat Completions API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
+- Anthropic:
+  [Messages API](https://platform.claude.com/docs/en/api/messages/create),
+  [handling tool calls](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls).
+- OpenRouter:
+  [API overview](https://openrouter.ai/docs/api/reference/overview),
+  [usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting).

@@ -1,131 +1,402 @@
 # Adoption recipes
 
-## Add the kernel to an existing single-agent harness
+These recipes add the kernel to a harness you already have, one step at a
+time. They are in the order most hosts adopt them. Each one works without the
+ones after it, and each links to the guide that owns the detail.
 
-Start at the append boundary:
+| Step | Recipe                                                              | Guide                                |
+| ---- | ------------------------------------------------------------------- | ------------------------------------ |
+| 1    | [Wrap your agent loop](#wrap-your-agent-loop)                       | [LOOP.md](LOOP.md)                   |
+| 2    | [Keep the data](#keep-the-data)                                     | [STORAGE.md](STORAGE.md)             |
+| 3    | [Add approvals and a budget](#add-approvals-and-a-budget)           | [GUARDS.md](GUARDS.md)               |
+| 4    | [Record feedback and evaluations](#record-feedback-and-evaluations) | [RECORD.md](RECORD.md)               |
+| 5    | [Inspect and export](#inspect-and-export)                           | [INSPECTING.md](INSPECTING.md)       |
+| 6    | [Add child sessions](#add-child-sessions)                           | [LOOP.md](LOOP.md)                   |
+| 7    | [Move to workers and a queue](#move-to-workers-and-a-queue)         | [ORCHESTRATION.md](ORCHESTRATION.md) |
 
-1. Convert the current transcript into `message.appended` events.
-2. Emit model-call telemetry beside messages.
-3. Wrap tools in `ActionExecutor` and produce receipts.
-4. Derive the old transcript shape with `projectContext()`.
-5. Switch the model caller to the projection only after replay tests match.
+## Wrap your agent loop
 
-This lets storage change before orchestration.
+You keep your model call and your tools. The kernel takes over the loop that
+connects them and writes every step to a journal. You supply three things: a
+`ModelInvoker` around your model call, an `ActionExecutor` around your tools,
+and one immutable config that names the model, the system prompt and the
+tools.
 
-## Use a database
+```ts
+import {
+  SessionManager,
+  createId,
+  createMemoryStorage,
+  fromOpenAIChatCompletion,
+  messageEvent,
+  nowIso,
+  runAgentLoop,
+  toOpenAIChatInput,
+  toOpenAIChatTools,
+  type ActionExecutor,
+  type ImmutableRunConfig,
+  type ModelInvoker,
+} from "@sagapranav/harness-kernel";
 
-Implement `JournalStore` with a unique key on `(session_id, sequence)` and a
-transactional compare-and-append against the expected head. Keep event JSON
-opaque enough to preserve unknown types.
+/** What your harness already has. */
+export interface ExistingHarness {
+  /** Sends a Chat Completions request body and returns the response JSON. */
+  callModel(body: Record<string, unknown>): Promise<unknown>;
+  /** Your tools, by name. Each returns text for the model. */
+  tools: Record<string, (input: unknown) => Promise<string>>;
+}
 
-Store artifacts by SHA-256 in object storage. Store cold projections in normal
-tables or search indexes with `(projection_name, version, through_sequence)`.
+export function createAgent(existing: ExistingHarness) {
+  const storage = createMemoryStorage();
+  const sessions = new SessionManager(storage.journal, storage.sessions);
 
-Assemble the four implementations into `HarnessStorage`, declare their
-durability and coordination in `StorageProfile`, then run
-`checkHarnessStorage()` against a disposable adapter namespace. See
-[STORAGE.md](STORAGE.md) for the complete contract.
+  // Stored once under its id. Keep every field fixed, createdAt included.
+  const config: ImmutableRunConfig = {
+    id: "support-agent-v1",
+    version: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    provider: { provider: "openai-chat", model: "your-model" },
+    systemPrompt: "You are a support agent.",
+    tools: [
+      {
+        name: "lookup_order",
+        description: "Look up an order by its number.",
+        inputSchema: {
+          type: "object",
+          properties: { orderNumber: { type: "string" } },
+          required: ["orderNumber"],
+        },
+      },
+    ],
+  };
 
-## Add retrieval
+  const model: ModelInvoker = {
+    async invoke(request) {
+      const started = Date.now();
+      const raw = await existing.callModel({
+        model: request.config.provider.model,
+        messages: [
+          { role: "system", content: request.config.systemPrompt },
+          ...toOpenAIChatInput(request.context.messages),
+        ],
+        tools: toOpenAIChatTools(request.config.tools),
+      });
+      return fromOpenAIChatCompletion(raw, {
+        model: request.config.provider.model,
+        latencyMs: Date.now() - started,
+      });
+    },
+  };
 
-Do not mutate the raw journal. Supply a custom `project` function to
-`runAgentLoop()` that:
+  const actions: ActionExecutor = {
+    async execute(invocation) {
+      // The loop does not check tool names or inputs. This is the place.
+      const tool = existing.tools[invocation.call.name];
+      if (tool === undefined) {
+        return {
+          invocationId: invocation.invocationId,
+          status: "failed",
+          content: [{ type: "text", text: "unknown tool" }],
+        };
+      }
+      const text = await tool(invocation.call.input);
+      return {
+        invocationId: invocation.invocationId,
+        status: "succeeded",
+        content: [{ type: "text", text }],
+      };
+    },
+  };
 
-1. calls `projectContext()`;
-2. retrieves relevant durable memory;
-3. adds clearly labeled retrieval messages;
-4. returns a `ContextProjection`.
+  const run = (sessionId: string) =>
+    runAgentLoop({
+      sessionId,
+      config,
+      journal: storage.journal,
+      model,
+      actions,
+    });
 
-Record retrieval queries and result artifact references as trace events if they
-matter for debugging or evaluation.
+  return {
+    storage,
+    sessions,
+    async start(userText: string) {
+      const session = await sessions.create(config);
+      await storage.journal.append(
+        session.id,
+        messageEvent({
+          id: createId("msg"),
+          role: "user",
+          createdAt: nowIso(),
+          content: [{ type: "text", text: userText }],
+        }),
+      );
+      return { sessionId: session.id, outcome: await run(session.id) };
+    },
+    /** After a crash or a checkpoint: the same call, the same session ID. */
+    resume: run,
+  };
+}
+```
 
-## Add policy and approvals
+The loop returns an outcome: `completed`, `checkpointed`, `failed`,
+`cancelled` or `limited`. To continue a session, append the next user message
+with `messageEvent()` and call the loop again with the same session ID. To
+recover after a crash, call it again without appending anything. The options,
+the outcomes and what the loop repairs when it starts are in
+[LOOP.md](LOOP.md). Complete invokers that call a provider with `fetch` are
+in [PROVIDERS.md](PROVIDERS.md).
 
-Pass an `authorizeAction` hook to `runAgentLoop()`. It is consulted for every
-tool call before the call starts and returns `allow`, `deny`, or `ask`. The
-loop journals each decision, shows the model the reason for a denial, and
-holds an `ask` call behind a checkpoint until a later invocation's hook
-answers it. The checkpoint's outcome lists the held calls in `heldCallIds`.
-Keep passing the hook for the life of a gated session. Your rules, your approval store, and the screen that shows a
-request stay in the host. Write denial reasons the model can act on.
+If your harness has transcripts from before the kernel, you can migrate in
+two stages. First append each old message as a `message.appended` event and
+compare `projectContext()` with your old transcript. Switch the model call
+over to the loop once they match.
 
-Do not put a second gate inside `ActionExecutor.execute()` for the same
-decision: by then `action.started` is journaled, and a refusal is a failed
-action rather than a call that never began.
+The session catalog stores a config once under its `id` and rejects a
+different config with the same `id`. A different `createdAt` counts as
+different, so write the config as a constant and give every changed version a
+new `id`.
 
-Credentials should not enter messages or action parameters. Resolve them at the
-executor boundary from an authority grant; an `allow` decision's `grant` is
-copied to `invocation.authorityGrant` for that purpose.
+## Keep the data
 
-Add a `budget` to stop a session before it overspends. See
-[GUARDS.md](GUARDS.md) for both.
+Changing one line stores everything on disk:
 
-## Add prompt caching
+```ts
+// Fragment: replaces the createMemoryStorage() line in the first recipe.
+import { createFileStorage } from "@sagapranav/harness-kernel/node";
 
-Pass the same `cache` hints to the tool encoder and the message encoder in
-your `ModelInvoker`, set any request-level cache key yourself, and watch
-`telemetryProjection`'s `cache` section. If a custom adapter reports cache
-tokens, have it declare `usage.inputAccounting`. See [CACHING.md](CACHING.md).
+const storage = createFileStorage("./harness-data");
+```
 
-## Add feedback and evaluation
+For a database, implement the ports you need, starting with `JournalStore`,
+and put them in a bundle. Then run the conformance checks against a
+disposable database. The contract for each port, including what must be
+atomic, is in [STORAGE.md](STORAGE.md).
 
-Record the starting environment once before the first turn. After a run,
-append `feedback.recorded` and `evaluation.recorded` events with the builders
-and read them back with `evaluationProjection`. Run the checks and judges in
-your own code or in a separate library; an evaluator that could not reach a
-verdict records `not_evaluated`, not a failing score. See
+```ts
+// Fragment: assumes journal is your own JournalStore adapter on a disposable database.
+const base = createMemoryStorage();
+const storage: HarnessStorage = {
+  ...base,
+  journal,
+  profile: {
+    ...base.profile,
+    name: "postgres-journal",
+    journal: {
+      adapter: "PostgresJournalStore",
+      durability: "durable",
+      coordination: "distributed",
+    },
+  },
+};
+assertStorageConformance(await checkHarnessStorage(storage));
+```
+
+## Add approvals and a budget
+
+The authorization gate is a hook the loop calls for every tool call before
+the tool starts. It returns `allow`, `deny` or `ask`. A denied call never
+runs, and the model is shown your reason. An `ask` holds the call: the loop
+returns a `checkpointed` outcome with `awaiting: "authorization"`, and you
+call the loop again when you have an answer. A budget stops the loop with a
+`limited` outcome before the model call that would exceed a bound.
+
+```ts
+// Fragment: assumes sessionId, config, journal, model and actions from the first recipe, and approvals, a Map your host fills in.
+const outcome = await runAgentLoop({
+  sessionId,
+  config,
+  journal,
+  model,
+  actions,
+  authorizeAction: async (invocation) => {
+    if (invocation.call.name === "lookup_order") return { decision: "allow" };
+    const answer = approvals.get(invocation.idempotencyKey ?? "");
+    if (answer === "approved") return { decision: "allow" };
+    if (answer === "rejected") {
+      return { decision: "deny", reason: "A supervisor declined this." };
+    }
+    return { decision: "ask", reason: "Refunds need a supervisor." };
+  },
+  budget: {
+    maxModelCalls: 40,
+    maxCostUsd: 2,
+    priceModelCall: (telemetry) =>
+      (telemetry.usage.inputTokens * 3 + telemetry.usage.outputTokens * 15) /
+      1_000_000,
+  },
+});
+```
+
+Key your approvals on `invocation.idempotencyKey`, because providers can
+reuse a call ID in a later turn. Your rules, the place approvals are stored
+and the screen that shows a request stay in your host. Make the gate the only
+place that decides: a second check inside `ActionExecutor.execute()` runs
+after the action is journaled as started, so its refusal is recorded as a
+failed action. Keep credentials out of messages and tool inputs; an `allow`
+decision can carry a `grant` string, which reaches the executor as
+`invocation.authorityGrant`. How a held call gets its answer is in
+[After an authorization checkpoint](GUARDS.md#after-an-authorization-checkpoint).
+
+## Record feedback and evaluations
+
+Record the starting environment once, before the first turn. After a loop
+call has returned, append what people and checks said about the session. These
+are ordinary journal events that your host appends; the kernel runs no checks
+and no judges.
+
+```ts
+// Fragment: assumes session and journal from the first recipe.
+await journal.append(
+  session.id,
+  environmentEvent({ harness: { name: "support-agent", version: "1.4.0" } }),
+);
+
+// ...the loop call...
+
+const target = { sessionId: session.id };
+await journal.append(
+  session.id,
+  feedbackEvent({
+    target,
+    author: { kind: "human", id: "agent-lead" },
+    kind: "rating",
+    value: true,
+  }),
+);
+await journal.append(
+  session.id,
+  evaluationEvent({
+    evaluator: { kind: "code", id: "refund-policy-check", version: "1.0.0" },
+    target,
+    outcome: "evaluated",
+    scores: { violations: 0 },
+    passed: true,
+    evidenceRefs: [],
+  }),
+);
+
+const events = await journal.read(session.id);
+const summary = foldProjection(session.id, events, evaluationProjection).state;
+```
+
+`evaluationProjection` is a derived view (a projection, in the code):
+`foldProjection()` computes it from the events, and you can compute it again
+at any time. An evaluator that could not reach a verdict records
+`outcome: "not_evaluated"`, which is distinct from a failing score. See
 [RECORD.md](RECORD.md).
 
-## Export sessions to other tools
+## Inspect and export
 
-Call `toAtifTrajectory()` with the session descriptor, its events, and its
-config, and write the result yourself. Keep the journal: the export is a
-lossy view. See [EXPORT.md](EXPORT.md).
+Everything about a session can be computed from its journal. Three views
+ship: an HTML viewer, a telemetry summary, and an export to the Agent
+Trajectory Interchange Format (ATIF) for other tools.
 
-## Add workflows
+```ts
+// Fragment: assumes storage, session and config from the first recipe; renderSessionViewer is from the /node subpath.
+const html = await renderSessionViewer(storage, session.id);
 
-A workflow chooses which session journal runs next. It should not bypass the
-kernel:
+const events = await storage.journal.read(session.id);
+const telemetry = foldProjection(session.id, events, telemetryProjection).state;
 
-- persist the workflow definition and version;
-- journal each step and dependency;
-- call `runAgentLoop()` for model-controlled leaf work;
-- record nondeterministic results rather than recomputing them on resume;
-- pass evidence pointers between steps;
-- serialize writes to coupled artifacts.
+const trajectory = toAtifTrajectory({
+  session,
+  events,
+  config,
+  agent: { name: "support-agent", version: "1.4.0" },
+});
+```
 
-Runtime-authored workflows should freeze the generated definition before
-execution and then use the same deterministic journal.
+For a view of your own (a UI index, a search table), write a
+`ProjectionDefinition` and fold it the same way; `storage.projections` can
+save the result ([STORAGE.md](STORAGE.md#projections)).
 
-## Add bidirectional agent communication
+Your host writes the HTML and the JSON to files. The export leaves out what
+ATIF has no field for, so keep the journal. See
+[INSPECTING.md](INSPECTING.md), [TELEMETRY.md](TELEMETRY.md) and
+[EXPORT.md](EXPORT.md).
 
-Supply a `MailboxStore` separately from `HarnessStorage` and qualify it with
-`checkMailboxStore()`. Send immutable, stable-ID envelopes; pass the mailbox to
-each recipient's loop. Use ordinary messages for notes/progress and `child_result`
-for final conclusions. Delivery does not change the parent's fork inheritance.
+## Add child sessions
 
-Retain active work recovery after acknowledgement, and use pending-recipient
-scans to recover missed wake-ups. Implement authorization and any durable
-wait-for-all policy in the host. The [mailbox handoff guide](MAILBOX.md) includes
-failure cases, duplicate handling, and an integration checklist.
+Fork a child session when a separate context buys isolation or an independent
+check. The child gets its own journal and its own config, which may name a
+different model. The parent later sees the child's conclusion as one message.
 
-## Add distributed child workers
+```ts
+// Fragment: assumes sessions, storage, model and actions from the first recipe, a parent session, and a childConfig.
+const child = await sessions.fork(parent.id, childConfig, {
+  purpose: "Check the refund against policy",
+});
+// ...append the child's task as a user message, as in the first recipe...
 
-Persist the child descriptor before scheduling work. Use
-`SessionWorkDispatcher` so repeated dispatch is idempotent by child session ID.
-For an API spanning a database and external queue, use a transactional outbox
-to close the create/enqueue gap.
+const outcome = await runAgentLoop({
+  sessionId: child.id,
+  config: childConfig,
+  journal: storage.journal,
+  model,
+  actions,
+  // Without this the child's model sees none of the parent's messages.
+  project: () => sessions.project(child.id),
+});
 
-Implement `WorkQueue` for capability routing, visibility leases, retries,
-continuations, and dead-lettering. Implement `FencedJournalStore` so a stale
-worker cannot append after ownership transfers. Run `checkOrchestration()`
-against isolated adapter namespaces.
+await sessions.completeChild(parent.id, {
+  childSessionId: child.id,
+  status: outcome.status === "completed" ? "completed" : "failed",
+  conclusion: "The refund follows the policy.",
+  evidenceRefs: [],
+  artifactRefs: [],
+});
+```
 
-The returning worker writes its own journal and sends one `ChildResult` through
-`MailboxStore` when the parent may still be running. Pass `mailbox` to the parent
-loop so its owner incorporates the result. Direct `completeChild()` is suitable
-only when the parent is not actively executing. Retry and continuation counters remain in queue state; the semantic
-journal retains model/action/run history.
+This fragment forks while no loop call is running on the parent. To fork from
+inside a tool executor, pass `linkInParent: false`. See
+[Running a child session](LOOP.md#running-a-child-session), and
+[Returning a child's result](ORCHESTRATION.md#returning-a-childs-result) for
+the three ways to bring the result back.
 
-See [ORCHESTRATION.md](ORCHESTRATION.md) for single-CLI, serverless, and
-multi-machine compositions.
+## Move to workers and a queue
+
+When work has to outlive the process that accepted it, enqueue a small
+reference to the session and let a worker run the loop. The journal and your
+`ModelInvoker` and `ActionExecutor` stay as they are.
+
+```ts
+// Fragment: assumes sessions and session from the first recipe, and agentWorker from ORCHESTRATION.md.
+const queue = new MemoryWorkQueue();
+const dispatcher = new SessionWorkDispatcher(sessions, queue);
+
+// Where a request is accepted:
+await dispatcher.dispatch(session.id);
+
+// In each worker process:
+const worker = agentWorker("worker-1", workerParts);
+while ((await worker.runOne()).status !== "idle") {
+  // One delivery per call.
+}
+```
+
+For more than one worker you need a `WorkQueue` adapter for your queue and a
+`FencedJournalStore` adapter for your database, both checked with
+`checkOrchestration()`. Use a mailbox to bring results to a parent that may
+be running. See [ORCHESTRATION.md](ORCHESTRATION.md) and
+[MAILBOX.md](MAILBOX.md).
+
+## Other additions
+
+| To add                    | Use                                                   | Guide                                |
+| ------------------------- | ----------------------------------------------------- | ------------------------------------ |
+| Retrieval or memory       | The `project` loop option: build the context yourself | [LOOP.md](LOOP.md)                   |
+| Prompt caching            | The `cache` option of the encoders                    | [CACHING.md](CACHING.md)             |
+| Messages between sessions | A `MailboxStore` and the `mailbox` loop option        | [MAILBOX.md](MAILBOX.md)             |
+| A workflow engine         | Steps that call `runAgentLoop()` or dispatch sessions | [ORCHESTRATION.md](ORCHESTRATION.md) |
+
+For retrieval, your `project` function calls `projectContext()`, adds the
+retrieved text as clearly labeled messages, and returns the result. The
+journal is not changed. If the queries and results matter for debugging,
+append them as events of your own type.
+
+A workflow engine decides which session runs next. Let it store its own
+definition and step results, call the loop for the work a model controls,
+record results that cannot be recomputed instead of recomputing them on
+resume, and pass artifact references between steps. Freeze a workflow
+definition before it runs, including one a model wrote.

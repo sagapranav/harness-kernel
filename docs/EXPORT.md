@@ -1,16 +1,16 @@
 # Trajectory export (ATIF)
 
-`toAtifTrajectory()` converts one session into an
+`toAtifTrajectory()` converts one session into a document in the
 [Agent Trajectory Interchange Format](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)
-document: the JSON format that Harbor and other trajectory viewers, dataset
+(ATIF): the JSON format that Harbor and other trajectory viewers, dataset
 tools, and training pipelines read. It writes `schema_version: "ATIF-v1.8"`,
 exported as `ATIF_SCHEMA_VERSION`.
 
 The export is a pure function with no I/O. It is also **lossy by design**.
-ATIF describes a conversation with tool calls; a kernel journal also holds
-receipts, raw provider payloads, lifecycle events, and records that ATIF has
-no fields for. The journal stays the authority. An ATIF file is a view of it
-for other tools, and a journal cannot be rebuilt from one.
+ATIF describes a conversation with tool calls. A kernel journal also holds
+receipts, exact provider responses, lifecycle events, and records that ATIF
+has no fields for. The journal is the source of truth. An ATIF file is a
+view of it for other tools, and a journal cannot be rebuilt from one.
 
 Two rules shape every mapping below:
 
@@ -23,19 +23,31 @@ Two rules shape every mapping below:
 ## Usage
 
 ```ts
-import { toAtifTrajectory } from "@sagapranav/harness-kernel";
+import {
+  toAtifTrajectory,
+  type AtifTrajectory,
+  type HarnessStorage,
+} from "@sagapranav/harness-kernel";
 
-const session = await catalog.getSession(sessionId);
-const config = session && (await catalog.getConfig(session.configId));
-if (!session || !config) throw new Error(`unknown session ${sessionId}`);
-const trajectory = toAtifTrajectory({
-  session,
-  events: await journal.read(sessionId),
-  config,
-  agent: { name: "my-harness", version: "1.2.0" },
-});
-// The host writes it: JSON.stringify(trajectory, null, 2) → trajectory.json
+export async function exportSession(
+  storage: HarnessStorage,
+  sessionId: string,
+): Promise<AtifTrajectory> {
+  const session = await storage.sessions.getSession(sessionId);
+  const config =
+    session && (await storage.sessions.getConfig(session.configId));
+  if (!session || !config) throw new Error(`unknown session ${sessionId}`);
+  return toAtifTrajectory({
+    session,
+    events: await storage.journal.read(sessionId),
+    config,
+    agent: { name: "my-harness", version: "1.2.0" },
+  });
+}
 ```
+
+The function returns a plain object. Your host writes the file, for example
+`JSON.stringify(trajectory, null, 2)` to `trajectory.json`.
 
 | Input          | Required | Meaning                                                                                   |
 | -------------- | -------- | ----------------------------------------------------------------------------------------- |
@@ -43,14 +55,14 @@ const trajectory = toAtifTrajectory({
 | `events`       | yes      | The session's complete journal, from sequence 1 (the chain is validated)                  |
 | `config`       | yes      | The session's `ImmutableRunConfig`; its `id` must equal `session.configId`                |
 | `agent`        | no       | `{ name, version }` of the agent system; see below                                        |
-| `children`     | no       | Where each child session's trajectory can be found; see [Sub-agents](#sub-agents)         |
+| `children`     | no       | Where each child session's trajectory can be found; see [Child sessions](#child-sessions) |
 | `inherited`    | no       | Context a child inherited from its parent; see [Inherited context](#inherited-context)    |
 | `artifactPath` | no       | Maps an image or audio `ArtifactRef` to the path the file will have beside the trajectory |
 | `notes`        | no       | Copied to the ATIF `notes` field                                                          |
 
 ATIF requires an agent name and version, and nothing in a config supplies
 them. Pass `agent`, or record an
-[`environment.recorded`](RECORD.md#environmentrecorded) event with a
+[`environment.recorded`](RECORD.md#environment) event with a
 `harness`; the export uses the first one in the journal. With neither it
 throws rather than make one up.
 
@@ -64,21 +76,26 @@ carry the RFC's `context_management` object.
 
 ### Root and agent
 
-| ATIF field                    | Source                                                                                                                                                                                                     |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version`              | `"ATIF-v1.8"`                                                                                                                                                                                              |
-| `session_id`                  | `session.id`                                                                                                                                                                                               |
-| `trajectory_id`               | `session.id` (unique per kernel session, so it can be embedded as a sub-agent)                                                                                                                             |
-| `agent.name`, `agent.version` | `agent` input, else the first recorded `environment.harness`                                                                                                                                               |
-| `agent.model_name`            | `config.provider.model` (the requested model)                                                                                                                                                              |
-| `agent.tool_definitions`      | `config.tools` in OpenAI function-calling form (`toOpenAIChatTools()`); `[]` for no tools                                                                                                                  |
-| `agent.extra.harness_kernel`  | `config_id`, `config_version`, `provider`, and when set `endpoint`, `max_output_tokens`, `temperature`                                                                                                     |
-| `steps`                       | See the next sections                                                                                                                                                                                      |
-| `notes`                       | `notes` input                                                                                                                                                                                              |
-| `final_metrics`               | See [Metrics](#metrics)                                                                                                                                                                                    |
-| `extra.harness_kernel`        | `session` (ID, config ID, creation time, parent and fork event, purpose), `journal` (event count and head event ID), `run_outcomes`, `omitted_events`, `superseded_compactions`, `unlinked_child_sessions` |
-| `subagent_trajectories`       | Embedded child trajectories from `children`                                                                                                                                                                |
-| `continued_trajectory_ref`    | Never written; one session is one trajectory                                                                                                                                                               |
+| ATIF field                    | Source                                                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `schema_version`              | `"ATIF-v1.8"`                                                                                          |
+| `session_id`                  | `session.id`                                                                                           |
+| `trajectory_id`               | `session.id` (unique per kernel session, so it can be embedded as a child trajectory)                  |
+| `agent.name`, `agent.version` | `agent` input, else the first recorded `environment.harness`                                           |
+| `agent.model_name`            | `config.provider.model` (the requested model)                                                          |
+| `agent.tool_definitions`      | `config.tools` in OpenAI function-calling form (`toOpenAIChatTools()`); `[]` for no tools              |
+| `agent.extra.harness_kernel`  | `config_id`, `config_version`, `provider`, and when set `endpoint`, `max_output_tokens`, `temperature` |
+| `steps`                       | See the next sections                                                                                  |
+| `notes`                       | `notes` input                                                                                          |
+| `final_metrics`               | See [Metrics](#metrics)                                                                                |
+| `extra.harness_kernel`        | Session and journal identity and the export's own counts; listed below the table                       |
+| `subagent_trajectories`       | Embedded child trajectories from `children`                                                            |
+| `continued_trajectory_ref`    | Never written; one session is one trajectory                                                           |
+
+`extra.harness_kernel` at the root holds `session` (ID, config ID, creation
+time, parent and fork event, purpose), `journal` (event count and head event
+ID), `run_outcomes`, `omitted_events`, `superseded_compactions` and
+`unlinked_child_sessions`.
 
 ### Steps
 
@@ -86,24 +103,24 @@ Steps follow journal order and are numbered from 1. ATIF requires at least
 one step, so a session with no system prompt and no context-visible message
 throws instead of exporting `steps: []`.
 
-| Journal content                                    | ATIF step                                                                   |
-| -------------------------------------------------- | --------------------------------------------------------------------------- |
-| `config.systemPrompt`, when non-empty              | First step: `source: "system"`, `message` = the prompt. No timestamp        |
-| Each `inherited` message                           | Steps marked `is_copied_context: true`, before the session's own            |
-| Context-visible event with a `user` message        | `source: "user"`, `message` = the content                                   |
-| Context-visible event with a `system` message      | `source: "system"`, `message` = the content                                 |
-| Context-visible event with an `assistant` message  | `source: "agent"`; see [Agent steps](#agent-steps)                          |
-| `tool_result` block, in a `tool` or `user` message | An entry in the `observation.results` of the step that made the call        |
-| `child.completed`                                  | `source: "system"` with an observation; see [Sub-agents](#sub-agents)       |
-| `context.compacted`                                | `source: "system"` with `context_management`; see [Compaction](#compaction) |
-| `mailbox.message.received`                         | A `user` step like any other context-visible message, with `event_type` set |
-| `model.call.completed`                             | Metrics on the agent step of the same turn                                  |
-| `run.completed`                                    | `extra.harness_kernel.run_outcomes`                                         |
-| Every other event                                  | No step; counted in `extra.harness_kernel.omitted_events`                   |
+| Journal content                                    | ATIF step                                                                     |
+| -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `config.systemPrompt`, when non-empty              | First step: `source: "system"`, `message` = the prompt. No timestamp          |
+| Each `inherited` message                           | Steps marked `is_copied_context: true`, before the session's own              |
+| Context-visible event with a `user` message        | `source: "user"`, `message` = the content                                     |
+| Context-visible event with a `system` message      | `source: "system"`, `message` = the content                                   |
+| Context-visible event with an `assistant` message  | `source: "agent"`; see [Agent steps](#agent-steps)                            |
+| `tool_result` block, in a `tool` or `user` message | An entry in the `observation.results` of the step that made the call          |
+| `child.completed`                                  | `source: "system"` with an observation; see [Child sessions](#child-sessions) |
+| `context.compacted`                                | `source: "system"` with `context_management`; see [Compaction](#compaction)   |
+| `mailbox.message.received`                         | A `user` step like any other context-visible message, with `event_type` set   |
+| `model.call.completed`                             | Metrics on the agent step of the same turn                                    |
+| `run.completed`                                    | `extra.harness_kernel.run_outcomes`                                           |
+| Every other event                                  | No step; counted in `extra.harness_kernel.omitted_events`                     |
 
 "Context-visible" is the rule `projectContext()` uses: `affectsContext` is
-true and `data.message` is a canonical message. Application event types that
-follow it are exported the same way.
+true and `data.message` is a canonical message. Event types your host defines
+that follow the rule are exported the same way.
 
 `timestamp` is the journal event's timestamp. Each step's
 `extra.harness_kernel` carries the `event_id` it came from, the `turn_id`
@@ -128,7 +145,7 @@ Parallel tool calls stay in one step, with one observation result each,
 matched by `source_call_id`. An assistant message with no recorded model
 call, such as one a host appended, has no `metrics` and no `llm_call_count`.
 
-Details that needed a decision:
+#### Edge cases
 
 - **Tool arguments.** ATIF requires an object. Tool input that is not a JSON
   object exports as `arguments: {}` with the real value in
@@ -139,13 +156,13 @@ Details that needed a decision:
   `invocation_id` when the tool-result message recorded them.
 - **Gated tool calls.** A call the authorization gate denied exports the
   denial text as its result, with `status: "denied"` and no `invocation_id`,
-  since nothing ran. A call still held when the export is taken exports its
+  since nothing ran. A call that is held when the export is taken exports its
   placeholder, with `status: "awaiting_authorization"`. See
   [GUARDS.md](GUARDS.md).
 - **Reconciled actions.** When a later receipt supersedes a `pending` one,
   or a real result supersedes an awaiting-authorization placeholder, the
   journal holds two results for one call. The export keeps the latest, as
-  the projected context does.
+  the context does.
 - **Results without a call.** A tool result whose call is not in the
   trajectory cannot use `source_call_id`, which must name a call of the same
   step. It becomes a `system` step with an observation and the ID in
@@ -172,20 +189,24 @@ as an ATIF content-part array.
 Image and file blocks are artifact references in the kernel, and they stay
 references in ATIF, which stores media as separate files:
 
-| Block                                                                                                                                     | ATIF part                                                                       |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `text`                                                                                                                                    | `{ type: "text", text }`                                                        |
-| `image` of type `image/jpeg`, `image/png`, `image/gif`, `image/webp`                                                                      | `{ type: "image", source: { media_type, path } }`                               |
-| `file` of an ATIF audio type (`audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/ogg`, `audio/flac`, `audio/webm`, `audio/aiff`) | `{ type: "audio", source: { media_type, path } }`                               |
-| Any other `image` or `file`                                                                                                               | Text placeholder, e.g. `[unencodable file block: sha256:9f2c…]`                 |
-| `provider` block                                                                                                                          | Text placeholder, e.g. `[unencodable provider block anthropic/server_tool_use]` |
+| Block                                                                | ATIF part                                                                       |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `text`                                                               | `{ type: "text", text }`                                                        |
+| `image` of type `image/jpeg`, `image/png`, `image/gif`, `image/webp` | `{ type: "image", source: { media_type, path } }`                               |
+| `file` of an ATIF audio type (listed below)                          | `{ type: "audio", source: { media_type, path } }`                               |
+| Any other `image` or `file`                                          | Text placeholder, e.g. `[unencodable file block: sha256:9f2c…]`                 |
+| `provider` block                                                     | Text placeholder, e.g. `[unencodable provider block anthropic/server_tool_use]` |
 
-`path` is `artifactPath(artifact)` when the caller supplies it, and otherwise
+The ATIF audio types are `audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/aac`,
+`audio/ogg`, `audio/flac`, `audio/webm` and `audio/aiff`.
+
+`path` is `artifactPath(artifact)` when you supply the function, and otherwise
 the artifact's content-addressed `uri` (`sha256:<digest>`). The export never
 reads or writes bytes. A host that wants a self-contained directory copies
 each artifact out of its `ArtifactStore` and passes the matching resolver:
 
 ```ts
+// Fragment: assumes session, events, config and agent as in the first snippet.
 toAtifTrajectory({
   session,
   events,
@@ -225,8 +246,8 @@ export derives it through the cross-provider helper described in
 [CACHING.md](CACHING.md): Anthropic's `input + cache read + cache creation`,
 OpenAI's `prompt_tokens` as it is. When a call reports cache tokens and its
 accounting is unknown, `prompt_tokens` is omitted. `cached_tokens` is then
-omitted too, since it is defined only as a part of `prompt_tokens`. The raw
-figures are given as `metrics.extra.reported_input_tokens` and
+omitted too, since it is defined only as a part of `prompt_tokens`. The
+reported figures are given as `metrics.extra.reported_input_tokens` and
 `metrics.extra.reported_cache_read_tokens`.
 
 When a turn took several model calls (a failed attempt and its retry), the
@@ -246,8 +267,9 @@ calls they cover, as the RFC specifies for aggregated steps.
 A partial sum presented as a total would be a wrong number, so totals that
 cannot cover every model call are left out. The totals cover exported steps.
 A model call whose response never became a message (a terminal failure or an
-interrupted turn) has no step; it is counted under `omitted_events`, and its
-usage is in the journal and the telemetry projection.
+interrupted turn) has no step. It is counted under `omitted_events`, and its
+usage is in the journal and in the telemetry summary, a derived view (a
+projection, in the code) described in [TELEMETRY.md](TELEMETRY.md).
 
 ### Compaction
 
@@ -282,7 +304,7 @@ through**, not at the compaction's own position. A consumer applying the
 RFC's rule then rebuilds the context of every model call made **after the
 compaction was recorded**, which is what `projectContext()` returns. When
 that placement moves the step ahead of later-journaled steps, its
-`timestamp` is omitted so step timestamps still read forward; the real time
+`timestamp` is omitted so that step timestamps read forward; the real time
 is always in `recorded_at`.
 
 Earlier steps stay in the trajectory, as the RFC requires. A compaction that
@@ -309,18 +331,19 @@ context that changed over time:
   step without a `timestamp` whose `recorded_at` is later than the steps
   after it marks this case.
 - While an overridden compaction was the latest, model calls saw its summary.
-  The export describes the final projection only.
+  The export describes the final context only.
 - With `scope: "local"` in a child session, the kernel keeps the inherited
   parent context in front of the summary, while ATIF's `"replace"` rule
   discards every earlier step, copied ones included. The `scope` is exported
   so a consumer can tell.
 
-### Sub-agents
+### Child sessions
 
 A parent journal never contains a child's transcript, only references, and
 the export keeps that shape. Pass one `AtifChildReference` per child:
 
 ```ts
+// Fragment: assumes journal, agent, the parent and child SessionDescriptors, and their configs.
 const childTrajectory = toAtifTrajectory({
   session: child,
   events: await journal.read(child.id),
@@ -344,7 +367,7 @@ toAtifTrajectory({
 | ---------------- | ----------------------------------------------------------------------------------- |
 | `trajectory`     | Embedded under `subagent_trajectories`; the ref carries its `trajectory_id`         |
 | `trajectoryPath` | The ref carries `trajectory_path`, for a child stored as its own file               |
-| `toolCallId`     | Attaches the ref to that tool call's observation, for a child spawned inside a tool |
+| `toolCallId`     | Attaches the ref to that tool call's observation, for a child started inside a tool |
 
 ATIF resolves a reference by `trajectory_id` or `trajectory_path`, so each
 reference needs a `trajectory` or a `trajectoryPath`; both may be given. The
@@ -357,14 +380,14 @@ Where the reference appears:
   `subagent_trajectory_ref`. Status, `none_found`, and confidence are in the
   ref's and the step's `extra.harness_kernel`.
 - **`child.started`** with no completion yet becomes a `system` step whose
-  result holds only the ref, so a running child is still linked. Once the
+  result holds only the ref, so a running child is linked too. Once the
   child has completed, `child.started` is counted under `omitted_events` and
   the completion step carries the link.
 - **`toolCallId`** attaches the ref to the result of that call, creating a
   content-less result if the call has no result yet.
 
 When no reference is supplied for a child, no ref is written, because one
-that cannot be resolved is invalid ATIF. The step is still written, for a
+that cannot be resolved is invalid ATIF. The step is written all the same, for a
 running child as well as a completed one, and the child's ID stays in its
 `extra.harness_kernel.child_session_id`; a running child's step then has no
 observation. A reference that matches nothing in the journal is listed under
@@ -373,8 +396,8 @@ observation. A reference that matches nothing in the journal is listed under
 ### Inherited context
 
 A child's journal does not contain the parent context it started from; that
-context is a projection of the parent at the fork event. By default the
-child's trajectory therefore begins at its first own event, and
+context is computed from the parent's journal up to the fork event. By
+default the child's trajectory therefore begins at its first own event, and
 `extra.harness_kernel.session` names the `parent_session_id` and
 `fork_event_id`.
 
@@ -384,11 +407,16 @@ steps copied from another trajectory and which training pipelines must
 filter out:
 
 ```ts
+// Fragment: assumes journal, agent, childConfig, and child (the child's SessionDescriptor).
+const { parentSessionId, forkEventId } = child;
+if (parentSessionId === undefined) throw new Error("not a child session");
+
 // For a child of a root session: the parent's context at the fork event.
-const parentEvents = await journal.read(child.parentSessionId);
-const fork = parentEvents.findIndex((event) => event.id === child.forkEventId);
+const parentEvents = await journal.read(parentSessionId);
+const fork = parentEvents.findIndex((event) => event.id === forkEventId);
+if (fork < 0) throw new Error("fork event not found");
 const inherited = projectContext(
-  child.parentSessionId,
+  parentSessionId,
   parentEvents.slice(0, fork + 1),
 ).messages;
 
@@ -426,14 +454,14 @@ row says otherwise.
 | Config-change markers and context fingerprints on `model.call.started`                           | Lost                                                                                |
 | Tool-call input that is not a JSON object                                                        | `arguments: {}`; the value is in the tool call's `extra`                            |
 | Feedback and evaluations (`feedback.recorded`, `evaluation.recorded`)                            | Lost; counted in `omitted_events`. Join on `event_id` and `turn_id` in step `extra` |
-| Environment and workspace records                                                                | Lost, except the harness name and version when used for `agent`                     |
+| Environment and workspace records                                                                | Lost, except the `harness` name and version when used for `agent`                   |
 | `model.call.started`, `model.call.interrupted`, `model.protocol.error`                           | Lost; counted in `omitted_events`                                                   |
 | Model calls with no assistant message (failed or interrupted)                                    | No step, no metrics; counted in `omitted_events`                                    |
 | Per-call metrics within a retried turn                                                           | Aggregated into the step; `llm_call_count` gives the number of calls                |
 | Requested versus served model, per call                                                          | The step has the served model; the root has the requested one                       |
 | `session.started`, descriptor metadata, config metadata                                          | Lost, except the session fields listed under [Root and agent](#root-and-agent)      |
-| Mailbox envelopes and delivery identity                                                          | Lost; the delivered message is a `user` step                                        |
-| Unknown and application event types                                                              | Counted in `omitted_events`, unless context-visible with a message                  |
+| Mailbox messages as sent, and their delivery receipts                                            | Lost; the delivered message is a `user` step                                        |
+| Unknown event types, and event types your host defines                                           | Counted in `omitted_events`, unless context-visible with a message                  |
 | Event category, version, sequence, and parent chain                                              | Lost; steps keep the `event_id`                                                     |
 | A child's inherited context                                                                      | Absent unless passed as `inherited`                                                 |
 | The child transcript                                                                             | A separate trajectory, referenced or embedded                                       |
@@ -464,9 +492,9 @@ value sits under a declared `extra` object.
 - Harbor, [RFC 0001: Agent Trajectory Interchange Format](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md),
   version 1.8: every field name, required and optional status, the token
   accounting rule for `prompt_tokens` and `cached_tokens`, `metrics.extra`
-  for cache-creation and reasoning tokens, sub-agent reference resolution,
-  `is_copied_context`, `llm_call_count`, and the context-management
-  convention.
+  for cache-creation and reasoning tokens, how references to child
+  trajectories resolve, `is_copied_context`, `llm_call_count`, and the
+  context-management convention.
 - Harbor, [ATIF documentation](https://docs.harborframework.com/agents/atif):
   the current version string, the `trajectory.json` convention, the
   validator, and the rule that custom data belongs in `extra`.

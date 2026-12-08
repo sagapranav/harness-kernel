@@ -1,515 +1,471 @@
-# Orchestration and deployment
+# Orchestration
 
-Harness Kernel separates the durable **semantic plane** from the replaceable
-**execution plane**. That separation is what lets the same agent design run:
+The kernel keeps two kinds of state apart. The journal says what the agent did
+and must not be lost. The queue says where and when work runs and can be
+replaced. Because they are separate, the same agent code runs:
 
-- inside one foreground CLI process;
-- as a manager plus local worker pool;
-- across worker processes or machines;
-- behind a stateless API and managed queue;
-- in bounded serverless invocations that checkpoint and continue.
+- inside one CLI process;
+- as a manager and a pool of local workers;
+- across processes or machines;
+- behind a stateless API and a managed queue;
+- in serverless functions that stop before a deadline and continue later.
 
-The model provider, worker topology, browser host, queue, database, and object
-store can all change without changing the canonical message or journal schema.
+You do not need any of this to run an agent in one process: `runAgentLoop()`
+works without a queue ([LOOP.md](LOOP.md)). Add a queue when work has to
+outlive the process that accepted it, or when several workers share it.
 
-## The two planes
+| Kind of state | Examples                                                    | Port           |
+| ------------- | ----------------------------------------------------------- | -------------- |
+| Journal       | Messages, model responses, receipts, outcomes               | `JournalStore` |
+| Queue         | Delivery attempts, queue leases, retries, dead-letter state | `WorkQueue`    |
 
-```text
-                         CONTROL / EXECUTION PLANE
-
- request ──→ API or CLI ──→ WorkQueue ──→ WorkerHost ──→ browser/sandbox/tools
-              │                │              │
-              │          retry, lease,        ├─ queue heartbeat
-              │          continuation,        └─ execution lease + fence
-              │          dead letter
-              │
-              ▼
-                         DURABLE SEMANTIC PLANE
-
-        SessionCatalog ──→ JournalStore ──→ projections / audit / evals
-               │                │
-               └──────────────→ ArtifactStore
-```
-
-The queue answers “where and when should this run?” The journal answers “what
-happened in the agent?” Do not make one impersonate the other:
-
-- queue delivery attempts, visibility timeouts, and dead-letter state are
-  operational scheduling facts;
-- canonical messages, model responses, action receipts, evidence, and run
-  outcomes are semantic history;
-- a queue may be replaced without rewriting session journals;
-- projections may be rebuilt without replaying external effects.
-
-## Mapping a production browser-agent architecture
-
-The Browser Use production design is an API → SQS → Lambda architecture. It
-creates durable task/session records, returns HTTP 202, lets a queue invoke
-stateless workers, checkpoints agent state to object storage, and re-enqueues
-continuations before Lambda's hard deadline.
-
-| Production component     | Harness Kernel contract                                  | Typical adapter                                 |
-| ------------------------ | -------------------------------------------------------- | ----------------------------------------------- |
-| API task acceptance      | application code + `SessionManager`                      | HTTP service, CLI, webhook                      |
-| Durable task queue       | `WorkQueue`                                              | SQS, Redis, Postgres, Kafka, cloud task service |
-| Queue-triggered worker   | `WorkerHost.runOne()`                                    | Lambda handler, container, process, VM          |
-| Task/model settings      | immutable `WorkItem` references + `ImmutableRunConfig`   | queue payload + session catalog                 |
-| Agent checkpoint         | append-only `JournalStore`                               | Postgres, transactional KV, durable service     |
-| Screenshots and files    | `ArtifactStore`                                          | S3, R2, GCS, filesystem                         |
-| Final task row           | queue completion + cold projection                       | SQL table or materialized projection            |
-| Visibility timeout       | `WorkLease`                                              | native queue lease/receipt handle               |
-| Retry and DLQ            | `WorkDeliveryPolicy` + queue transition                  | native queue metadata and DLQ                   |
-| Lambda continuation      | `runAgentLoop.shouldCheckpoint` + `WorkQueue.checkpoint` | new queue message or state transition           |
-| Exclusive session writer | `FencedJournalStore`                                     | database lease row + transactional fence        |
-
-The kernel does not require AWS. An SQS adapter should let SQS own delivery
-attempts and DLQ movement rather than copying those counters into the session
-journal. A Postgres queue adapter may own the same facts in rows.
-
-Some managed queues do not natively provide immutable enqueue, arbitrary
-`get(workId)`, or an atomic “checkpoint old message into new message” operation.
-Such an adapter may pair the managed queue with a durable work-record table.
-Duplicate delivery is still possible; the table, deterministic work ID,
-execution fence, and action idempotency make it harmless. Do not claim the
-managed queue alone supplies semantics it does not have.
+Keep each fact in one of the two. A queue adapter owns its delivery counters
+and its dead-letter queue; do not copy them into the journal. You can replace
+the queue without touching any journal, and rebuild every derived view without
+running a tool again.
 
 ## Work items
 
-`WorkItem` is a durable execution reference:
+A `WorkItem` is a small, immutable reference to work: which session, what kind
+of work, and what a worker needs in order to take it.
+
+| Field                                                 | Meaning                                                |
+| ----------------------------------------------------- | ------------------------------------------------------ |
+| `id`                                                  | The work ID. Enqueuing the same item twice is one item |
+| `sessionId`                                           | The session the work belongs to                        |
+| `kind`                                                | Selects the handler, for example `agent.run`           |
+| `createdAt`                                           | ISO timestamp                                          |
+| `requiredCapabilities`                                | A worker must advertise all of these to claim the item |
+| `policy`                                              | `maxAttempts` and `maxContinuations`                   |
+| `payload`                                             | Optional JSON for the handler                          |
+| `priority`, `notBefore`, `idempotencyKey`, `metadata` | Optional                                               |
+
+`createSessionRunWork(session)` builds the item for running a session. Its
+work ID is `session:<session ID>:run`, its kind is `agent.run`, its required
+capability is `agent`, and its `createdAt` is the session's. Because all of
+these come from the session descriptor, building and enqueuing the item again
+after a crash produces the same item. The default policy,
+`DEFAULT_AGENT_WORK_POLICY`, allows 3 attempts and 12 continuations.
+
+The two counters in the policy mean different things:
+
+- An **attempt** repeats the same segment of work after a worker crashed or
+  the handler failed.
+- A **continuation** starts the next segment after a checkpoint, for example
+  when a serverless function stopped before its deadline. Each continuation
+  starts with a fresh attempt count.
+
+Keeping them apart means a long run that checkpoints many times does not look
+like a failing one, and the retry limit does not cap the length of a run.
+
+Put IDs and references in the payload: a config ID, artifact references,
+routing data. Leave out credentials, prompts, cookies and journal contents. A
+worker loads what it needs from storage after it claims the item.
+
+A work item that reached `completed` stays completed. Enqueuing the same ID
+again returns the existing record, so a follow-up run of the same session
+needs a new work ID (`createSessionRunWork(session, { workId })`).
+
+## The worker host
+
+`WorkerHost` claims one work item, calls your handler for its kind, and
+reports the handler's answer to the queue. This worker runs agent sessions and
+contains everything the following sections explain:
 
 ```ts
-interface WorkItem {
-  id: string;
-  sessionId: string;
-  kind: string;
-  createdAt: string;
-  requiredCapabilities: string[];
-  policy: {
-    maxAttempts: number;
-    maxContinuations: number;
-  };
-  payload?: unknown;
-  priority?: number;
-  notBefore?: string;
-  idempotencyKey?: string;
-  metadata?: Record<string, unknown>;
+import {
+  ExecutionLeaseConflictError,
+  JournalConflictError,
+  WorkerHost,
+  bindExecutionLease,
+  runAgentLoop,
+  type ActionExecutor,
+  type FencedJournalStore,
+  type ModelInvoker,
+  type SessionManager,
+  type WorkQueue,
+  type WorkResolution,
+} from "@sagapranav/harness-kernel";
+
+export interface AgentWorkerParts {
+  queue: WorkQueue;
+  journal: FencedJournalStore;
+  sessions: SessionManager;
+  model: ModelInvoker;
+  actions: ActionExecutor;
+  /** Milliseconds until this process must stop, from a monotonic clock. */
+  msRemaining(): number;
+}
+
+export function agentWorker(
+  workerId: string,
+  parts: AgentWorkerParts,
+): WorkerHost {
+  const { queue, journal, sessions, model, actions } = parts;
+  return new WorkerHost({
+    queue,
+    workerId,
+    capabilities: ["agent"],
+    visibilityTimeoutMs: 60_000,
+    handlers: {
+      "agent.run": {
+        async handle(item, context): Promise<WorkResolution> {
+          const session = await sessions.catalog.getSession(item.sessionId);
+          const config =
+            session === null
+              ? null
+              : await sessions.catalog.getConfig(session.configId);
+          if (config === null) {
+            return {
+              status: "failed",
+              message: "unknown session or config",
+              retryable: false,
+            };
+          }
+          const acquired = await journal.acquireExecutionLease({
+            sessionId: item.sessionId,
+            ownerId: workerId,
+            durationMs: 60_000,
+          });
+          if (acquired === null) {
+            return {
+              status: "failed",
+              message: "another worker is writing this session",
+              retryable: true,
+            };
+          }
+          let lease = acquired;
+          try {
+            const outcome = await runAgentLoop({
+              sessionId: item.sessionId,
+              config,
+              journal: bindExecutionLease(journal, lease),
+              model,
+              actions,
+              project: () => sessions.project(item.sessionId),
+              beforeTurn: async () => {
+                await context.heartbeat();
+                lease = await journal.renewExecutionLease(lease, 60_000);
+              },
+              shouldCheckpoint: () =>
+                parts.msRemaining() < 120_000 ? "deadline approaching" : null,
+            });
+            if (outcome.status === "completed") {
+              return { status: "completed", result: outcome };
+            }
+            if (outcome.status === "checkpointed") {
+              if (outcome.reason === "deadline approaching") {
+                return { status: "checkpointed", reason: outcome.reason };
+              }
+              // Any other checkpoint waits on something: see the table below.
+              return { status: "completed", result: outcome };
+            }
+            if (outcome.status === "cancelled") return { status: "cancelled" };
+            return {
+              status: "failed",
+              message: `loop call ended ${outcome.status}`,
+              retryable: false,
+              details: outcome,
+            };
+          } catch (error) {
+            if (
+              error instanceof JournalConflictError ||
+              error instanceof ExecutionLeaseConflictError
+            ) {
+              return {
+                status: "failed",
+                message: "lost ownership of the session",
+                retryable: true,
+              };
+            }
+            throw error;
+          } finally {
+            // A lease that already expired has nothing left to release.
+            await journal.releaseExecutionLease(lease).catch(() => undefined);
+          }
+        },
+      },
+    },
+  });
 }
 ```
 
-`createSessionRunWork()` builds this shape for an agent session with a
-deterministic `session:<id>:run` work ID; `DEFAULT_AGENT_WORK_POLICY` allows 3
-attempts per segment and 12 continuations.
+`runOne()` handles at most one delivery and resolves to one of three results:
 
-Keep queue payloads small. Put immutable config IDs, session IDs, artifact
-references, and routing metadata in them. Do not put credentials, complete
-prompts, browser cookies, or a whole journal in a queue message. Workers load
-durable state after claiming work and obtain credentials from the deployment's
-secret boundary.
+| `status`     | Meaning                                                                           |
+| ------------ | --------------------------------------------------------------------------------- |
+| `idle`       | Nothing this worker can claim is ready                                            |
+| `processed`  | The handler's answer was recorded. `resolution` and the queue `record` are set    |
+| `lease_lost` | The queue lease expired or moved to another worker before the answer was recorded |
 
-Every new delivery receives a higher fencing token. The delivery attempt
-counter and continuation counter mean different things:
+After `lease_lost` the queue delivers the item again. Everything the handler
+wrote to the journal is kept, and the next delivery resumes from it. Log this
+result and carry on. A handler that throws is recorded as a retryable failure,
+with `resolution: "threw"`.
 
-- an **attempt** repeats the same segment after infrastructure or handler
-  failure;
-- a **continuation** starts a new segment after a successful, durable
-  checkpoint, such as stopping before a serverless deadline.
+Polling and concurrency belong to your host. A CLI calls `runOne()` until it
+returns `idle`; a daemon polls with a fixed number of concurrent calls; a
+serverless function calls it once per queue event. Bound the concurrency by
+what the tools, the model's rate limits and memory can take.
 
-Conflating them makes long valid runs look like flaky retries and makes retry
-limits accidentally cap total task duration.
+Workers advertise capabilities, and an item goes only to a worker that has all
+the capabilities it requires. That is how a browser task reaches a machine
+with a browser and a coding task reaches a sandbox pool.
 
-## Manager sessions on any provider
+## Queue leases and journal leases
 
-A manager is an ordinary session whose action surface includes a spawn action.
-Which model runs it — Claude, an OpenAI model, or anything behind an adapter —
-is configuration, not an orchestration primitive:
+A **queue lease** is the claim a worker holds on a work item until its
+visibility timeout. It stops the queue from handing the item to a second
+worker. `context.heartbeat()` extends it. Each delivery of an item carries a
+higher number than the one before, so the queue rejects an answer that
+arrives from an earlier delivery.
+
+A queue lease alone is not enough. When it expires, the queue gives the item
+to another worker, and nothing proves the first worker has stopped: a network
+partition or a long pause can leave it alive and about to write. Two workers
+would then append to one journal.
+
+A **journal lease** closes that gap. `FencedJournalStore` extends
+`JournalStore` with `acquireExecutionLease`, `renewExecutionLease`,
+`releaseExecutionLease` and `appendFenced`. Each lease carries a
+**fencing token**, a number that grows with every new lease on the session.
+`bindExecutionLease(journal, lease)` returns a `JournalStore` whose every
+append goes through `appendFenced`, and that is the journal you pass to the
+loop. An append from a worker whose lease expired or was replaced throws
+`ExecutionLeaseConflictError`.
+
+An adapter must check the token in the same transaction as the append. Asking
+"is my lease valid?" and then appending in a second step leaves a window in
+which the old worker can write.
+
+The loop adds a second, independent check. Every append it makes is
+conditional on the head it last saw ([STORAGE.md](STORAGE.md#the-journal)). If
+another writer added an event, the loop's next append throws
+`JournalConflictError` and the loop writes nothing more, including its
+outcome. Treat both errors as lost ownership and return a retryable failure,
+as the worker above does. The journal stays linear, and the next delivery
+resumes from it.
+
+Renew both leases in `beforeTurn`, so a turn never starts on a lease about to
+expire. Measure the remaining time with a monotonic clock. The clock in
+`RuntimeServices` produces timestamps for events and is not meant for
+deadlines.
+
+## Continuation and resume
+
+The loop appends every model response and every receipt before the next turn
+can use it, so a session can stop after any turn and be picked up by another
+process. A worker with a deadline does this:
+
+1. `shouldCheckpoint` returns a reason when the safety margin is reached.
+2. Before it starts the next turn, the loop returns a `checkpointed` outcome
+   with that reason.
+3. The handler returns a `checkpointed` resolution.
+4. The queue makes the item ready again as a **continuation**: it adds one to
+   the continuation count and resets the attempt count.
+5. Another worker claims it and calls `runAgentLoop()` with the same session
+   ID. The loop reads the journal and carries on.
+
+Once the continuation count has reached `maxContinuations`, the next
+checkpoint moves the item to the dead-letter state instead. A `checkpointed`
+resolution can carry `notBefore` to delay the continuation, and
+`checkpointEventId` to record the journal event it stopped at.
+
+Continue only the checkpoints that more work can finish. A checkpoint that
+waits for an approval or for an action to be reconciled returns the same
+outcome on every continuation until someone supplies the answer, and each one
+uses up continuation count. What the loop repairs by itself when it starts
+(tool calls that never ran, a lost model response, a lost outcome) is in
+[Resuming](LOOP.md#resuming).
+
+## From loop outcome to queue
+
+Your handler decides how each loop outcome maps to a queue resolution, because
+only your host knows which failures are safe to retry. A reasonable mapping:
+
+| Loop outcome                                               | Handler returns                | The queue then                                      |
+| ---------------------------------------------------------- | ------------------------------ | --------------------------------------------------- |
+| `completed`                                                | `completed`                    | Marks the item `completed`                          |
+| `checkpointed`, with your `shouldCheckpoint` reason        | `checkpointed`                 | Requeues it as a continuation                       |
+| `checkpointed`, `awaiting: "authorization"`                | `completed`, outcome as result | Ends the item; see below                            |
+| `checkpointed`, an action needs reconciliation             | `completed`, outcome as result | Ends the item; see below                            |
+| `checkpointed`, any other reason                           | Your decision                  | See [Outcomes](LOOP.md#outcomes) for each reason    |
+| `limited` by `maxTurns`, used as a slice on purpose        | `checkpointed`                 | Requeues it as a continuation                       |
+| `limited` with a budget `kind`                             | `failed`, `retryable: false`   | Marks the item `failed`                             |
+| `limited`, `kind` `malformed_tool_calls` or `output_limit` | `failed`, `retryable: false`   | Marks the item `failed`                             |
+| `failed`, the model or network failed for now              | `failed`, `retryable: true`    | Requeues it, or dead-letters it after `maxAttempts` |
+| `failed`, a refusal or an invalid task                     | `failed`, `retryable: false`   | Marks the item `failed`                             |
+| `cancelled`                                                | `cancelled`                    | Marks the item `cancelled`                          |
+| The loop throws a conflict error                           | `failed`, `retryable: true`    | Requeues it; the next delivery resumes              |
+
+For the two waiting rows, the session is not finished but this work item has
+nothing more to do. End it, and when the approval is journaled or the action
+is reconciled, dispatch the session again under a new work ID. To reconcile,
+give the loop a `reconcileAction` hook, or append the result with
+`appendActionReconciliation()` before the next loop call
+([Resuming](LOOP.md#resuming)). How a held call gets its answer is in
+[After an authorization checkpoint](GUARDS.md#after-an-authorization-checkpoint).
+
+A model call that fails for a moment can also be retried inside the delivery
+with the `modelRetryDelayMs` loop option, which uses no queue attempt.
+
+## Action idempotency under at-least-once delivery
+
+A queue delivers each item at least once, and a worker can perform an action
+in the outside world and die before the receipt is journaled. The next
+delivery cannot tell from the journal whether the action happened.
+
+For any action with consequences, the executor must pass
+`invocation.idempotencyKey` to the outside system, keep the operation ID that
+system returns, and check the expected result after an ambiguous failure.
+When it cannot tell, it returns a receipt with the status `pending` or
+`unknown`, and the loop checkpoints instead of guessing.
+
+The journal lease protects the journal. Idempotency keys and result checks
+protect everything outside it. A deployment with more than one worker needs
+both.
+
+## Dispatching a child session to a worker
+
+A manager is an ordinary session with a tool that starts child sessions (the
+sub-agent pattern). The tool's executor forks a child and enqueues work for
+it with `SessionWorkDispatcher`:
 
 ```ts
-const managerConfig = {
-  id: "manager-v1",
-  version: 1,
-  createdAt: runtime.nowIso(),
-  provider: { provider: "anthropic", model: "your-manager-model" },
-  tools: [spawnAgentTool],
-};
-```
-
-The spawn action adapter calls `SessionWorkDispatcher.forkAndDispatch()`:
-
-```ts
+// Fragment: assumes sessions, queue and childConfig from your host, and invocation from ActionExecutor.execute.
 const dispatcher = new SessionWorkDispatcher(sessions, queue);
 
-const child = await dispatcher.forkAndDispatch(
+const { session: child } = await dispatcher.forkAndDispatch(
   invocation.sessionId,
-  browserWorkerConfig,
+  childConfig,
   {
-    id: stableChildSessionId,
+    id: `child:${invocation.idempotencyKey}`,
     purpose: "Collect evidence from the account portal",
-    // The manager loop owns the manager journal for this turn; skip the
-    // parent-side child.started write so it does not collide with the loop's
-    // expected-head compare-and-append. The spawn is already recorded as the
-    // tool's action receipt.
     linkInParent: false,
   },
   { requiredCapabilities: ["agent", "browser"] },
 );
 ```
 
-This creates a first-class child journal and submits one capability-routed work
-item. The child may use OpenAI, Anthropic, or another provider independently of
-the manager. When it finishes, application code calls
-`SessionManager.completeChild()` with the small conclusion and evidence
-references. The parent sees that result as one model-visible observation; it
-does not inherit the child's full search trace.
+- **`linkInParent: false`** is required here, because the executor runs
+  during the parent's own loop call and that loop is the only writer of the
+  parent's journal. Forking from outside a loop call (an API handler, a
+  workflow step) keeps the default, which records `child.started` in the
+  parent's journal.
+- **A stable child ID** makes the call repeatable. When a session with that
+  ID already exists, `forkAndDispatch()` reuses it, writes any start event
+  a crash left missing, and enqueues the same work item. A fresh ID on every
+  retry would start a second child.
+- **The child's config** names its own provider and model, independent of the
+  parent's.
 
-`linkInParent: false` is required only when forking from **inside** a tool
-executor running on the parent's own loop, because that loop is the sole
-writer of its journal for the turn. Dispatching a child from outside a running
-parent turn (an API handler, a workflow step) keeps the default and records the
-`child.started` trace. [`examples/manager-workers.ts`](../examples/manager-workers.ts)
-shows the full spawn-as-a-tool composition end to end.
+The worker that runs the child must pass
+`project: () => sessions.project(child.id)` to the loop, or the child's model
+sees none of the parent's messages: see
+[Running a child session](LOOP.md#running-a-child-session).
 
-For a consequential spawn action, derive `stableChildSessionId` from its
-idempotency key. `forkAndDispatch()` can then recover a descriptor written
-before a crash, repair missing child/parent start events, and finish dispatch.
-The default work ID is derived from the session ID and the work creation time is
-the immutable session creation time. Repeating the operation is therefore
-idempotent.
+Creating a session and enqueuing its work are two writes to two systems, and
+a crash can fall between them. `dispatcher.dispatch(sessionId)` is safe to
+repeat because the work ID comes from the session ID. A local CLI simply
+calls it again. A database-backed API writes an outbox row in the same
+transaction as the session and lets a relay enqueue from it. A workflow
+engine retries only the enqueue step.
 
-### The creation/enqueue gap
+## Returning a child's result
 
-Session creation and queue submission usually live in different systems. There
-is no universal transaction across Postgres and SQS.
+There are three ways to bring a child's result to its parent. Which one is
+right depends on whether a loop call is running on the parent.
 
-Use one of these patterns:
+| Way                              | Use it when                                           | What the parent's journal gets         |
+| -------------------------------- | ----------------------------------------------------- | -------------------------------------- |
+| The tool result                  | The parent should wait for the child within the turn  | The receipt of the spawn tool call     |
+| `sessions.completeChild()`       | No loop call is running on the parent                 | A `child.completed` event              |
+| A `child_result` mailbox message | The parent may be running, or the sender is elsewhere | A `child.completed` event, on delivery |
 
-1. For a local CLI, perform both calls in one process and retry `dispatch()`
-   using the deterministic work ID.
-2. For a database-backed API, write a transactional outbox row beside the
-   session record, then let an outbox relay enqueue it idempotently.
-3. For a workflow engine, let the engine record the completed session-creation
-   step and retry only the queue step.
+**The tool result.** The executor runs the child to its outcome and returns
+the conclusion as the receipt's content. This needs no queue.
 
-Never generate a fresh work ID on every retry. That converts a recovery retry
-into duplicate agent execution.
+**`completeChild()`** appends `child.completed` to the parent's journal
+directly, with a conditional append. Use it only when the parent is idle. If a
+loop call is running on the parent, this append makes that loop's next append
+throw `JournalConflictError`.
 
-## Parent/child messages while agents run
+**The mailbox.** The child's worker sends the result as a mailbox message, and
+the parent's own loop appends it between turns, so there is one writer. This
+is the way to use when children finish while the parent works. See
+[MAILBOX.md](MAILBOX.md).
 
-Use `MailboxStore` for notes, progress, questions, and child conclusions that may
-arrive while the recipient is active. Pass `mailbox` to the recipient loop; its
-tracked writer delivers bounded batches between turns. A sender must not call
-`completeChild()` directly against an actively running parent.
-
-`waitForMailbox()` is a bounded local wait for pending mail. `pendingRecipients()`
-lets a scheduler recover missed notifications after restart. The host still owns
-wait-for-any/all policies, permission checks, wake coalescing, and an active work
-record that survives the interval between delivery and model consumption.
-
-Do not create competing recipient loops per message or repeatedly checkpoint
-empty waits. A completed work item cannot be reopened by re-enqueuing the same
-ID; follow-up runs require a distinct stable work identity or an active
-continuation. Read [MAILBOX.md](MAILBOX.md) before integrating the handoff.
-
-## Workers on one or many machines
-
-`WorkerHost` handles one bounded delivery. A service, CLI, Lambda handler, or
-container supervisor owns polling and concurrency:
-
-```ts
-const host = new WorkerHost({
-  queue,
-  workerId: machineAndProcessId,
-  capabilities: ["agent", "browser"],
-  visibilityTimeoutMs: 60_000,
-  handlers: {
-    "agent.run": agentRunHandler,
-  },
-});
-
-const result = await host.runOne();
-```
-
-Workers advertise capabilities. A browser worker can run on a browser-equipped
-machine, a coding worker in a sandbox pool, and a research worker in another
-region. They consume the same work format.
-
-`runOne()` resolves to `idle`, `processed`, or `lease_lost`. `lease_lost`
-means the visibility lease expired or was superseded before the handler's
-resolution could be acknowledged: the queue will redeliver, the handler's
-journal writes are preserved, and the next delivery reconciles from durable
-history. Hosts should log it, not crash on it.
-
-The reference host deliberately runs at most one delivery. This keeps process
-lifecycle and backpressure out of the portable core:
-
-- a foreground CLI may call it until the queue is empty;
-- a daemon may poll with bounded concurrency;
-- Lambda invokes it once per queue event;
-- Kubernetes scales replicas from queue depth;
-- a workflow activity may call it for one recorded step.
-
-Do not implement polling with an unbounded in-memory `Promise.all`. Concurrency
-must respect browser capacity, model rate limits, memory, and downstream
-authority limits.
-
-## Queue leases are necessary but not sufficient
-
-A visibility lease prevents normal duplicate delivery. It does not prove that
-an expired worker has stopped. Network partitions, event-loop stalls, and
-process pauses can leave the old worker alive while a replacement begins.
-
-That is why the kernel also exposes `FencedJournalStore`:
-
-```ts
-const executionLease = await journal.acquireExecutionLease({
-  sessionId: item.sessionId,
-  ownerId: context.workerId,
-  durationMs: 60_000,
-});
-
-if (executionLease === null) {
-  return {
-    status: "failed",
-    message: "session already has an active writer",
-    retryable: true,
-  };
-}
-
-const fencedJournal = bindExecutionLease(journal, executionLease);
-```
-
-Pass `fencedJournal` to `runAgentLoop()`. A distributed implementation must
-check the fencing token in the same transaction as the append. A separate
-“is my lease valid?” request followed by an ordinary append has a race and is
-not a valid implementation.
-
-The loop adds a second, independent defense: every append it makes is an
-expected-head compare-and-append against the head it last observed. If another
-writer interleaves an event, the loop's next append throws
-`JournalConflictError` and the loop stops writing — including the run outcome.
-Handlers should treat that exception (and `ExecutionLeaseConflictError` from a
-lost session lease) as lost ownership and return a retryable failure; the
-journal stays linear and the next delivery recovers from durable history.
-
-Before every turn, renew both layers:
-
-```ts
-let sessionLease = executionLease;
-
-const outcome = await runAgentLoop({
-  sessionId: item.sessionId,
-  config,
-  journal: fencedJournal,
-  model,
-  actions,
-  project: () => sessions.project(item.sessionId),
-  beforeTurn: async () => {
-    await context.heartbeat();
-    sessionLease = await journal.renewExecutionLease(sessionLease, 60_000);
-  },
-  shouldCheckpoint: () =>
-    timeRemainingMs() < 120_000 ? "host deadline approaching" : null,
-});
-```
-
-Use a monotonic host clock to compute `timeRemainingMs()`. Wall-clock ISO time
-in `RuntimeServices` is for durable timestamps, not precision deadline
-measurement.
-
-## Continuation and resume
-
-The journal is already a step-level recovery boundary because the loop appends
-each model observation and action receipt before it can influence the next
-turn. A serverless worker can:
-
-1. detect that its safety margin has been reached;
-2. let `runAgentLoop()` append a `checkpointed` run outcome;
-3. get the current journal head ID;
-4. return a `checkpointed` `WorkResolution` with that event ID;
-5. let the queue increment the continuation count and make the item available;
-6. let another worker restore config/context from durable storage and resume.
-
-Do not auto-continue every checkpoint reason. A host deadline or bounded turn
-slice is normally resumable. An unknown action postcondition requires
-reconciliation: give `runAgentLoop()` a `reconcileAction` hook that checks the
-external postcondition and returns a terminal receipt, or record one out of
-band with `appendActionReconciliation()`. Blindly requeueing an unreconciled
-checkpoint burns the continuation budget without resolving the effect. The
-same holds for an authorization checkpoint, whose outcome carries
-`awaiting: "authorization"` and the `heldCallIds` (the `authorizeAction`
-guard, [GUARDS.md](GUARDS.md)): every resume consults the gate and journals
-another decision, so continue it when the answer has arrived, not on a
-timer.
-
-The loop repairs the other crash boundaries on startup by itself: it executes
-tool calls that were journaled but never started, marks and re-invokes model
-calls whose response was lost, and replays a finished turn's lost outcome.
-Transient provider failures can be retried inside a delivery with the
-`modelRetryDelayMs` loop option instead of consuming a queue attempt.
-
-The application owns this mapping because it knows which failures are safe to
-retry:
-
-| Loop outcome                    | Usual queue resolution                             |
-| ------------------------------- | -------------------------------------------------- |
-| `completed`                     | `completed`                                        |
-| `limited`                       | `checkpointed`, if a bounded slice was intentional |
-| deadline checkpoint             | `checkpointed`                                     |
-| unresolved action checkpoint    | pause for reconciliation                           |
-| `awaiting: "authorization"`     | pause until the approval is recorded, then resume  |
-| `limited` with a budget `kind`  | stop; raising the budget is a host decision        |
-| `limited` by a cut-off bound    | stop; the model could not finish its output        |
-| transient model/network failure | retryable `failed`                                 |
-| policy refusal or invalid task  | non-retryable `failed`                             |
-| cancelled                       | `cancelled`                                        |
-
-## Action idempotency under at-least-once delivery
-
-Exactly-once external effects are not available merely because queue
-acknowledgement is atomic. A worker can perform an external operation and die
-before recording the receipt.
-
-Consequential action adapters must use the existing
-`ActionInvocation.idempotencyKey`, retain an external operation ID, and query
-the expected postcondition after ambiguous failure. The loop records
-`pending`/`unknown` and checkpoints rather than guessing.
-
-Fencing protects journal ownership. Idempotency and postcondition checks protect
-the world outside the journal. Both are required.
-
-## Browser and sandbox lifecycles
-
-Browser Use, Browserbase, a local Playwright process, or a custom remote browser
-service belongs behind the action executor or a worker-scoped resource
-factory. The canonical loop should not know which one is used.
-
-For every delivery:
-
-1. create a session-specific workspace;
-2. provision or reconnect the external browser/sandbox;
-3. expose only the credentials and authority that work item needs;
-4. record external session IDs in action receipts or trace metadata;
-5. offload screenshots/downloads through `ArtifactStore`;
-6. close resources in `finally`;
-7. wipe ephemeral workspace state before it can be reused.
-
-Warm workers are not clean workers. A reused `/tmp`, browser profile, cookie
-jar, or download directory can leak data between sessions.
-
-## Storage can vary by state class
-
-A deployment does not need one database:
-
-| State                       | Correctness requirement                    | Common backing                            |
-| --------------------------- | ------------------------------------------ | ----------------------------------------- |
-| Session descriptors/configs | immutable, durable                         | Postgres, transactional KV                |
-| Raw journal                 | durable, linear, conditional/fenced append | Postgres, durable actor, transactional KV |
-| Artifact outputs/downloads  | durable, integrity checked                 | S3, R2, GCS                               |
-| Screenshots/debug frames    | often best effort                          | object store with lifecycle policy        |
-| Cold projections/search     | rebuildable                                | SQL tables, Redis, search index           |
-| Queue state                 | atomic leases, retry/DLQ semantics         | SQS, Redis, Postgres, cloud task queue    |
-| Ephemeral workspace         | isolated, disposable                       | container disk, VM disk, temp directory   |
-| Secrets                     | scoped and revocable                       | secret manager, workload identity         |
-
-The current `HarnessStorage` profile is per port for this reason. If screenshots
-and durable outputs need different retention or reliability, route artifact
-puts by application policy to two `ArtifactStore` adapters while retaining the
-same content-addressed references.
-
-Never make journal progress depend on a best-effort screenshot upload. Never
-label the journal best effort.
+In the second and third ways the parent's model sees one message with the
+child's conclusion and its evidence references. It does not see the child's
+messages. [`examples/manager-workers.ts`](../examples/manager-workers.ts) runs
+a manager and two workers end to end.
 
 ## Deployment compositions
 
-### One CLI, one process
+The same handler runs in each of these. Only the adapters and the code that
+calls `runOne()` change.
 
-- `MemoryWorkQueue`
-- `createMemoryStorage()` for disposable runs, or a durable local storage
-  adapter
-- one manager loop and one or more `WorkerHost` instances
-- in-process model/action adapters
+| Composition           | Queue                           | Journal and storage                              | Who calls `runOne()`              |
+| --------------------- | ------------------------------- | ------------------------------------------------ | --------------------------------- |
+| One CLI, one process  | `MemoryWorkQueue`               | `createMemoryStorage()` or a file bundle         | The CLI, until the queue is empty |
+| Durable local CLI     | Your SQLite queue adapter       | Your SQLite adapters; file artifacts             | Local worker processes            |
+| Multi-machine service | A managed or database queue     | Transactional `FencedJournalStore`; object store | Worker pools, one per capability  |
+| Serverless workers    | A queue that triggers functions | The same as multi-machine                        | One call per function invocation  |
+| Workflow engine       | Any                             | Any                                              | A workflow step                   |
 
-This is the smallest packaging. The CLI is an assembly layer; it does not need a
-different protocol.
+The library ships the memory queue and the memory journal lease. Every other
+queue or lease adapter is yours to write and qualify. In the multi-machine and
+serverless rows a worker can be killed after any append, so nothing needed for
+recovery may live only in process memory, and a serverless handler should
+checkpoint with a safety margin before its deadline. A workflow engine owns
+the order of steps and their dependencies; a step enqueues child sessions and
+waits for the queue state or for `child.completed` events.
 
-### Durable local CLI
+## Qualifying an adapter
 
-- a SQLite or transactional local queue adapter
-- SQLite journal/catalog/projections
-- filesystem artifact store
-- process-scoped workers
-
-The package does not currently ship a SQLite queue. Implement the ports, run
-the conformance suites, and keep the CLI composition unchanged.
-
-### Multi-machine service
-
-- stateless API
-- transactional session catalog and fenced journal
-- object artifact store
-- managed work queue
-- capability-specific worker pools
-- external browser/sandbox infrastructure
-
-Every worker may be killed after any append. Nothing required for recovery
-lives only in process memory.
-
-### Serverless workers
-
-- queue-triggered invocation
-- one bounded segment per invocation
-- deadline checkpoint with a safety margin
-- continuation cap separate from delivery retry cap
-- durable state restored from journal/artifacts
-- cleanup of reused ephemeral storage
-
-The same handler can move from Lambda to containers by changing its host
-deadline and queue adapter.
-
-### Deterministic or model-authored workflow
-
-A workflow step can enqueue child sessions and wait for their terminal queue
-state or `child.completed` events. Design-time workflows and model-authored
-workflows use the same `SessionWorkDispatcher`. The workflow engine owns DAG
-dependencies and replay; Harness Kernel owns session semantics and worker
-delivery contracts.
-
-## Adapter qualification
-
-Memory implementations are executable references, not production claims.
-Qualify real adapters in an isolated namespace:
+The memory adapters are references for the contract, not production
+components. Run the same checks against your own adapters:
 
 ```ts
-const report = await checkOrchestration({
-  adapter: "postgres-and-sqs",
-  queue,
-  journal, // the FencedJournalStore itself, not a bindExecutionLease() view
-  runtime,
-});
+import {
+  MemoryFencedJournalStore,
+  MemoryWorkQueue,
+  assertOrchestrationConformance,
+  checkOrchestration,
+} from "@sagapranav/harness-kernel";
 
+const report = await checkOrchestration({
+  adapter: "memory",
+  queue: new MemoryWorkQueue(),
+  // The FencedJournalStore itself, not a bindExecutionLease() view.
+  journal: new MemoryFencedJournalStore(),
+});
 assertOrchestrationConformance(report);
 ```
 
-The checks cover immutable/idempotent enqueue, capability routing, exclusive
-leases, stale acknowledgements, retries, dead-lettering, continuations,
-stale-writer journal fencing, fenced conditional appends, and expired-lease
-rejection. The expiry check needs an advancing clock; a frozen deterministic
-runtime cannot verify it and fails with an explicit message.
+The checks cover idempotent enqueue, routing by capability, exclusive claims,
+retries and dead-lettering, bounded continuations, exclusive journal leases,
+rejection of an old owner's append, conditional fenced appends, and rejection
+after a lease expires. The expiry check needs a clock that advances, so it
+fails with a clear message under a frozen test clock. Pass `mailbox` to check
+a `MailboxStore` in the same report. The checks write records: run them in an
+isolated namespace. Run `checkHarnessStorage()` for the storage bundle as well
+([STORAGE.md](STORAGE.md#conformance-checks)).
 
-Also run `checkHarnessStorage()` for the semantic storage bundle. Passing an
-interface type is not evidence that a remote adapter implements its atomicity
-contract.
+A managed queue may lack one of the operations the port needs, such as a
+lookup by work ID or an atomic checkpoint. Such an adapter can pair the queue
+with a table of work records. Delivery can happen twice with such a pair; the
+stable work ID, the journal lease and action idempotency are what make that
+harmless.
 
-## Deliberate non-goals
+## What stays with the host
 
-The execution contracts do not prescribe:
+- The choice of queue, database, cloud and model provider.
+- Polling, concurrency and scaling of workers.
+- Workflow order and dependencies between steps.
+- Credentials and how workers obtain them.
+- Browsers, sandboxes and other tool resources, including their cleanup
+  between sessions. They sit behind your `ActionExecutor`.
+- Deciding which failures are retried.
 
-- a particular queue, database, cloud, model, or browser provider;
-- a DAG language or workflow scheduler;
-- worker autoscaling policy;
-- credential distribution;
-- approval UX;
-- an HTTP API or CLI argument grammar;
-- exactly-once external side effects.
-
-Those are assembly and policy decisions. The library provides the stable
-boundaries that let them vary.
+The full list of what the kernel leaves out is in [SCOPE.md](SCOPE.md).

@@ -1,208 +1,472 @@
-# Event contracts
+# Events
 
-Every event uses the same envelope:
+A [journal](CONCEPTS.md#glossary) is the append-only list of events for one
+session. This document is the reference for what a journal contains: the
+envelope every event shares, the twenty event types the kernel defines, and
+the data each one carries. Every event field table lives here, and the other
+guides link to it. To print a journal, see [INSPECTING.md](INSPECTING.md).
+
+## The envelope
+
+You append an event by giving its category, type, and data. The store fills
+in the rest:
 
 ```ts
-interface JournalEvent<TData> {
-  id: string;
-  sessionId: string;
-  sequence: number;
-  parentId: string | null;
-  timestamp: string;
-  category: "context" | "trace" | "control";
-  type: string;
-  version: number;
-  turnId: string | null;
-  affectsContext: boolean;
-  data: TData;
-}
+import { MemoryJournalStore } from "@sagapranav/harness-kernel";
+
+const journal = new MemoryJournalStore();
+const event = await journal.append("session-1", {
+  category: "trace",
+  type: "myapp.review.note",
+  data: { text: "Flagged for a second look." },
+});
+console.log(event.sequence, event.parentId, event.version); // 1 null 1
 ```
 
-`sequence` is local to one session. `parentId` is the previous event in that
-same session. Cross-session relationships live in event data.
+Every event is a `JournalEvent`:
 
-## Core event types
+| Field            | Type                                | Meaning                                                                   |
+| ---------------- | ----------------------------------- | ------------------------------------------------------------------------- |
+| `id`             | `string`                            | Unique ID of this event                                                   |
+| `sessionId`      | `string`                            | The session whose journal holds the event                                 |
+| `sequence`       | `number`                            | Position in that journal: 1 for the first event, then 2, 3, with no gaps  |
+| `parentId`       | `string \| null`                    | `id` of the event before it in the same journal; `null` on the first      |
+| `timestamp`      | `string`                            | When the store wrote it, as an ISO 8601 time                              |
+| `category`       | `"context" \| "trace" \| "control"` | What kind of fact it is (below)                                           |
+| `type`           | `string`                            | The event type, for example `message.appended`                            |
+| `version`        | `number`                            | Version of this type's data. Default 1; every kernel event is version 1   |
+| `turnId`         | `string \| null`                    | The turn the event belongs to; `null` when it belongs to none             |
+| `affectsContext` | `boolean`                           | Whether the event can add a message to the model's context. Default false |
+| `data`           | `object`                            | The fields of this event type, as plain JSON                              |
 
-| Event                      | Category | Context | Purpose                                                               |
-| -------------------------- | -------- | ------: | --------------------------------------------------------------------- |
-| `session.started`          | control  |      no | Records the session descriptor (its config is referenced by ID)       |
-| `message.appended`         | context  |     yes | Adds a canonical observation                                          |
-| `context.compacted`        | context  |     yes | Replaces covered messages in the working view                         |
-| `model.call.started`       | trace    |      no | Records config reference, provider, and context boundary              |
-| `model.call.completed`     | trace    |      no | Records usage, termination, latency and errors                        |
-| `model.call.interrupted`   | trace    |      no | Marks a crash window in which the model response was lost             |
-| `model.protocol.error`     | trace    |      no | Records a normalized response that violated the protocol              |
-| `action.started`           | trace    |      no | Records invocation, authority and idempotency                         |
-| `action.completed`         | trace    |      no | Records the side-effect receipt                                       |
-| `authorization.decided`    | trace    |      no | Records one decision of the host's authorization gate for a tool call |
-| `authorization.requested`  | control  |      no | Marks a tool call held until an out-of-band answer arrives            |
-| `budget.exceeded`          | control  |      no | Records the bound and the measurement that stopped a run              |
-| `child.started`            | trace    |      no | Relates parent, child and immutable fork event                        |
-| `child.completed`          | context  |     yes | Returns conclusion and evidence to the parent                         |
-| `mailbox.message.received` | context  |     yes | Attributed inter-session observation and immutable delivery envelope  |
-| `run.completed`            | control  |      no | Records the loop outcome                                              |
-| `environment.recorded`     | trace    |      no | Records the conditions a run started from                             |
-| `workspace.changed`        | trace    |      no | Records one file change and the action that made it                   |
-| `feedback.recorded`        | trace    |      no | Records a rating, label, comment, or correction                       |
-| `evaluation.recorded`      | trace    |      no | Records one verdict from a check or judge, or that it reached none    |
+`JournalEvent` is generic over `data` and defaults to
+`Record<string, unknown>`, so a reader narrows `event.data` after checking
+`event.type`.
 
-The canonical names are exported as `EVENT_TYPES`. Applications may append
-namespaced types. Unknown types must survive storage round trips and be
-ignored by projections that do not understand them.
+### How events chain
 
-The loop writes the three guard events (`authorization.decided`,
-`authorization.requested`, `budget.exceeded`) only when the matching
-`runAgentLoop()` option is set; see [Loop guards](#loop-guards). Two more
-guards add fields to `model.call.started` instead of events, and
-`completeOnReceipt` adds a field to the `run.completed` outcome.
-`recoverMalformedToolCalls` and `continueAfterOutputLimit` add no event type
-either: they append ordinary `message.appended` events and end a run with a
-`limited` outcome ([Cut-off output](#cut-off-output)). The loop
-never writes the four run-record events; a host appends them with the
-builders in [Run record](#run-record). None of the seven is context-visible,
-so `projectContext()` and readers that predate them are unaffected.
+A journal is one chain. `sequence` counts from 1 and `parentId` names the
+previous event, so the order is never ambiguous. The newest event is the
+head: `journal.head(sessionId)` returns it. An append may pass
+`expectedHeadId`, and the store then rejects it with `JournalConflictError`
+unless that event is still the head. The loop appends this way every time.
+`validateChain(sessionId, events)` checks a list of events for gaps, a broken
+`parentId`, a duplicate `id`, or an event from another session.
 
-## Mailbox delivery
+An event belongs to exactly one journal. A link between two sessions, such as
+a parent and its child, is stored in event data (`childSessionId`,
+`forkEventId`), not in the chain.
 
-`mailbox.message.received` contains `data.mailboxMessage` (the immutable envelope)
-and `data.message` (the canonical user observation). The recipient loop appends
-it between turns and only then acknowledges the mailbox. Its message ID remains
-in raw history so retries cannot duplicate context after a lost acknowledgement
-or compaction. Delivery does not prove model consumption.
+### Category and what the model sees
 
-A `child_result` envelope instead appends `child.completed` with the same mailbox
-envelope plus the existing `result` and `message` fields. Identical already-recorded
-child conclusions are reused; conflicting final results fail. See [MAILBOX.md](MAILBOX.md).
+`category` sorts events for a reader:
 
-## Compaction
+- `context`: the event changes what the model is sent.
+- `trace`: a record of something that happened (a model call, an action, a
+  decision, a record a host appended).
+- `control`: the session started, or the loop stopped or is waiting.
 
-A valid `context.compacted` event points to an earlier event in the same
-journal. Its summary replaces context-visible messages through that boundary.
-Later messages remain verbatim.
+The kernel's own readers never branch on `category`. What decides whether the
+model sees an event is this rule: `affectsContext` is `true` and `data.message`
+is a message. `projectContext()` collects those messages in journal order to
+build the [context](CONCEPTS.md#glossary). `context.compacted` is the one
+event read by its type: its summary replaces the messages it covers.
 
-The boundary must not separate a tool call from its recorded result; the
-projected transcript would carry unpaired blocks that provider APIs reject.
-Check candidate boundaries with `compactionBoundaryError()` before appending.
-`projectContext()` ignores compactions with unsafe boundaries the same way it
-ignores malformed ones.
+### Event types you define
 
-For a root session use `scope: "local"`. A child may use
-`scope: "including_inherited"` when the summary was generated from the complete
-inherited-plus-local working context.
+`type` is an open string. A host may append its own types; give them a
+namespace (`myapp.review.note`) so they cannot collide with a kernel type. A
+store must return an event it does not understand exactly as it was written,
+and a reader that does not know a type skips it. An older version of the
+kernel can therefore read a journal written by a newer one without losing
+anything. A host event follows the visibility rule above: set
+`affectsContext: true` and put a message at `data.message` to show it to the
+model.
 
-Evidence references travel with the summary. A load-bearing claim without its
-receipt should be treated as unverified after compaction.
+## Event types
+
+The names are exported as `EVENT_TYPES` (`EVENT_TYPES.runCompleted` is
+`"run.completed"`).
+
+| Event                      | Written by                                     | Category | Model sees it | Meaning                                                      |
+| -------------------------- | ---------------------------------------------- | -------- | ------------- | ------------------------------------------------------------ |
+| `session.started`          | Session manager                                | control  | no            | First event of a journal: the session's descriptor           |
+| `message.appended`         | Loop; host with `messageEvent()`               | context  | yes           | One message added to the conversation                        |
+| `context.compacted`        | Host with `compactionEvent()`                  | context  | yes           | A summary that replaces earlier messages in the context      |
+| `model.call.started`       | Loop                                           | trace    | no            | A model call is about to be made                             |
+| `model.call.completed`     | Loop                                           | trace    | no            | The model call returned, threw, or was rejected              |
+| `model.call.interrupted`   | Loop                                           | trace    | no            | A crash lost the response of a model call                    |
+| `model.protocol.error`     | Loop                                           | trace    | no            | A model response broke the protocol and was rejected         |
+| `action.started`           | Loop                                           | trace    | no            | A tool call is about to execute                              |
+| `action.completed`         | Loop; host with `appendActionReconciliation()` | trace    | no            | The receipt of an executed tool call                         |
+| `authorization.decided`    | Loop                                           | trace    | no            | One decision of the authorization gate for one tool call     |
+| `authorization.requested`  | Loop                                           | control  | no            | A tool call is held until the host has an answer             |
+| `budget.exceeded`          | Loop                                           | control  | no            | The budget bound that stopped a loop call, and its measure   |
+| `child.started`            | Session manager                                | trace    | no            | A child session was forked from this session                 |
+| `child.completed`          | Session manager; mailbox delivery              | context  | yes           | A child session's result, returned to its parent             |
+| `mailbox.message.received` | Mailbox delivery                               | context  | yes           | A message from another session, delivered to this one        |
+| `run.completed`            | Loop                                           | control  | no            | The outcome of one loop call, whatever that outcome was      |
+| `environment.recorded`     | Host with `environmentEvent()`                 | trace    | no            | The conditions a run started from                            |
+| `workspace.changed`        | Host with `workspaceChangeEvent()`             | trace    | no            | One file change and the action that made it                  |
+| `feedback.recorded`        | Host with `feedbackEvent()`                    | trace    | no            | A rating, label, comment, or correction                      |
+| `evaluation.recorded`      | Host with `evaluationEvent()`                  | trace    | no            | One verdict from a check or a judge, or that it reached none |
+
+The loop writes the two authorization events and `budget.exceeded` only when
+the matching [guard](GUARDS.md) is set. "Mailbox delivery" is
+`receiveMailbox()`, which the loop calls between turns when it has a
+`mailbox` ([MAILBOX.md](MAILBOX.md)). The four record events are explained in
+[RECORD.md](RECORD.md).
+
+In the tables below, a field is required unless its type is marked optional.
+
+## Session and messages
+
+### `session.started`
+
+Always the first event of a journal (`sequence` 1). `SessionManager.create()`
+and `SessionManager.fork()` write it.
+
+| Field     | Type                | Meaning                    |
+| --------- | ------------------- | -------------------------- |
+| `session` | `SessionDescriptor` | The session, as cataloged. |
+
+`SessionDescriptor`:
+
+| Field             | Type               | Meaning                                                             |
+| ----------------- | ------------------ | ------------------------------------------------------------------- |
+| `id`              | `string`           | The session ID                                                      |
+| `configId`        | `string`           | ID of the config the session was created with; read it from catalog |
+| `createdAt`       | `string`           | ISO 8601 time                                                       |
+| `parentSessionId` | `string`, optional | Set on a child session, together with `forkEventId`                 |
+| `forkEventId`     | `string`, optional | The parent event the child was forked at                            |
+| `purpose`         | `string`, optional | Free text given at creation                                         |
+| `metadata`        | `object`, optional | Host data given at creation                                         |
+
+The config itself is not in the journal. `SessionCatalog.getConfig(configId)`
+returns it.
+
+### `message.appended`
+
+| Field     | Type               | Meaning     |
+| --------- | ------------------ | ----------- |
+| `message` | `CanonicalMessage` | The message |
+
+`CanonicalMessage`:
+
+| Field       | Type                                          | Meaning                                                   |
+| ----------- | --------------------------------------------- | --------------------------------------------------------- |
+| `id`        | `string`                                      | Message ID                                                |
+| `role`      | `"system" \| "user" \| "assistant" \| "tool"` | Who the message is from                                   |
+| `content`   | `ContentBlock[]`                              | Blocks of type `text`, `image`, `file`, `tool_call`, ...  |
+| `createdAt` | `string`                                      | ISO 8601 time                                             |
+| `provider`  | `string`, optional                            | The provider adapter that produced an assistant message   |
+| `metadata`  | `object`, optional                            | Bookkeeping that is never sent to a provider (next table) |
+
+The block types are `text`, `image`, `file`, `tool_call`, `tool_result`,
+`reasoning`, and `provider`; [PROVIDERS.md](PROVIDERS.md) describes each. Two
+of them tie a journal together:
+
+| Block         | Fields                                                           |
+| ------------- | ---------------------------------------------------------------- |
+| `tool_call`   | `id`, `name`, `input`, and `inputParseError` (optional `string`) |
+| `tool_result` | `toolCallId`, `name` (optional), `isError`, `content`            |
+
+The OpenAI normalizers set `inputParseError` when the model's arguments were
+not valid JSON; `input` then holds `{ raw }` with the text as it arrived.
+
+The loop appends three kinds of message, each with the `turnId` of its turn:
+the assistant message exactly as the host's `ModelInvoker` returned it, one
+`tool` message per tool call (in the order the model issued the calls, each
+holding one `tool_result`), and the continue message. A host appends user
+messages with `messageEvent(message)`. The system prompt is part of the
+config and is not journaled as a message.
+
+#### Message metadata the loop writes
+
+`data.message.metadata.status` tells the loop's own messages apart:
+
+| `metadata.status`                              | Message        | Also in `metadata`             | Meaning                                                          |
+| ---------------------------------------------- | -------------- | ------------------------------ | ---------------------------------------------------------------- |
+| `succeeded`, `failed`, `pending`, or `unknown` | `tool` result  | `invocationId`, `evidenceRefs` | The result of an executed action; the status is the receipt's    |
+| `denied`                                       | `tool` result  | `authorizationEventId`         | The gate denied the call; it did not run                         |
+| `awaiting_authorization`                       | `tool` result  | `authorizationRequestEventId`  | Placeholder for a held call; the real result replaces it later   |
+| `malformed_call`                               | `tool` result  | `parseError`, `stopReason`     | The call's arguments did not parse; it did not run               |
+| `output_limit_continuation`                    | `user` message | `continuesMessageId`           | The continue message after an answer cut off at the output limit |
+
+Every `tool` result in the table except `succeeded` has `isError: true`.
+`stopReason` is omitted when the journal does not record one. The last two
+rows are written only under the loop options `recoverMalformedToolCalls` and
+`continueAfterOutputLimit` ([LOOP.md](LOOP.md)); `denied` and
+`awaiting_authorization` only under the gate ([GUARDS.md](GUARDS.md)). The
+string `awaiting_authorization` is exported as
+`AWAITING_AUTHORIZATION_STATUS`.
+
+A placeholder is not the call's result. When the answer arrives, the journal
+keeps both messages and `projectContext()` shows the answer in the
+placeholder's position.
+
+### `context.compacted`
+
+The host writes the summary and appends it with `compactionEvent()`; the
+kernel records it and uses it when computing context
+([CONCEPTS.md](CONCEPTS.md)). The fields sit directly in `data`:
+
+| Field                      | Type                               | Meaning                                                                 |
+| -------------------------- | ---------------------------------- | ----------------------------------------------------------------------- |
+| `summarizesThroughEventId` | `string`                           | The last event the summary covers; an earlier event of the same journal |
+| `summary`                  | `CanonicalMessage`                 | The message shown in place of the covered messages                      |
+| `evidenceRefs`             | `ArtifactRef[]`                    | Artifacts that back the summary; `[]` for none                          |
+| `scope`                    | `"local" \| "including_inherited"` | Whether the summary also replaces messages inherited from a parent      |
+| `projectorVersion`         | `number`                           | Version of the host logic that wrote the summary; 1 or higher           |
+| `model`                    | `ProviderRef`, optional            | The model that wrote the summary                                        |
+
+`projectContext()` uses the most recent valid compaction: its summary
+replaces every context-visible message through the boundary event, and later
+messages stay as they are. A compaction is ignored, not an error, when its
+data is malformed, its boundary is not an earlier event of the journal, or
+its boundary would separate a tool call from its result (providers reject a
+transcript with an unpaired call). Check a boundary before appending with
+`compactionBoundaryError(sessionId, events, eventId)`, which returns `null`
+when it is safe. A call that is still held by the gate has only a
+placeholder result, so a boundary may not pass it.
+
+Use `scope: "local"` in a root session. A child session may use
+`"including_inherited"` when the summary was written from its whole context,
+inherited messages included. `evidenceRefs` travel with the summary into the
+context's `evidenceRefs`; treat a claim in a summary that has no evidence
+reference as unverified.
+
+## Model calls
+
+### `model.call.started`
+
+Written before every attempt, so a call the host's retry hook repeats has one
+`model.call.started` and one `model.call.completed` per attempt.
+
+| Field                      | Type                       | Meaning                                                                   |
+| -------------------------- | -------------------------- | ------------------------------------------------------------------------- |
+| `configId`                 | `string`                   | ID of the config passed to this loop call                                 |
+| `configVersion`            | `number`                   | Its version                                                               |
+| `provider`                 | `ProviderRef`              | `{ provider, model, endpoint? }` from that config                         |
+| `contextThroughEventId`    | `string \| null`           | Head of the journal when the context for this call was computed           |
+| `configChange`             | `object`, optional         | With `markConfigChanges`: the config differs from the previous call       |
+| `fingerprint`              | `object`, optional         | With `fingerprintContext`: `{ tools, system, messages: { count, hash } }` |
+| `contextCompactionEventId` | `string \| null`, optional | With `fingerprintContext`: the compaction the context relied on           |
+| `fingerprintChange`        | `object`, optional         | With `fingerprintContext`: how this request differs from the previous one |
+| `fingerprintError`         | `string`, optional         | With `fingerprintContext`: why a fingerprint or comparison is missing     |
+
+`contextThroughEventId` is the `rawThroughEventId` of the context the loop
+sent, so with a custom `project` option it is whatever that function
+returned.
+
+`configChange`, present on the first model call made under a different config
+ID or version:
+
+| Field                      | Type     | Meaning                                          |
+| -------------------------- | -------- | ------------------------------------------------ |
+| `previousConfigId`         | `string` | Config ID of the most recent earlier model call  |
+| `previousConfigVersion`    | `number` | Its version                                      |
+| `previousModelCallEventId` | `string` | The `model.call.started` event that was compared |
+
+`fingerprintChange`, absent on the first fingerprinted call of a session:
+
+| Field             | Type                                         | Meaning                                                         |
+| ----------------- | -------------------------------------------- | --------------------------------------------------------------- |
+| `layer`           | `"none" \| "tools" \| "system" \| "history"` | The first part of the request, in cache order, that differs     |
+| `history`         | `"unchanged" \| "extended" \| "rewritten"`   | What happened to the earlier messages                           |
+| `previousEventId` | `string`                                     | The `model.call.started` event compared against                 |
+| `expectedRebuild` | `object`, optional                           | `{ cause: "compaction", compactionEventId }`: a planned rewrite |
+
+[TELEMETRY.md](TELEMETRY.md) explains how to read both.
+
+### `model.call.completed`
+
+| Field               | Type                               | Meaning                                                                |
+| ------------------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| `telemetry`         | `ModelTelemetry`                   | Usage and timing of the call; a zero placeholder when `error` is set   |
+| `error`             | `string`, optional                 | Set when the call threw or its response was rejected                   |
+| `providerSnapshot`  | `object`, optional                 | `{ provider, raw?, rawArtifact? }`: the provider's exact response      |
+| `responseTelemetry` | `ModelTelemetry \| null`, optional | With a `budget`, on a rejected response: its real telemetry, or `null` |
+
+The event has three forms:
+
+| Form              | `error` | `telemetry`             | Followed by                                  |
+| ----------------- | ------- | ----------------------- | -------------------------------------------- |
+| Accepted response | absent  | As the invoker returned | The assistant `message.appended`             |
+| Call that threw   | set     | Zero placeholder        | A retry, or `run.completed` with `failed`    |
+| Rejected response | set     | Zero placeholder        | `model.protocol.error`, then `run.completed` |
+
+The zero placeholder is the config's provider and model, `latencyMs: 0`,
+`usage: { inputTokens: 0, outputTokens: 0 }`, and `stopReason: "error"`. A
+rejected response is told from a call that threw by `responseTelemetry` or by
+the `model.protocol.error` event after it. `responseTelemetry` is `null` when
+the response's telemetry was unusable too. Under `recoverMalformedToolCalls`
+a response whose tool call has unparsed arguments is an accepted response.
+
+`ModelTelemetry`:
+
+| Field              | Type               | Meaning                                                                               |
+| ------------------ | ------------------ | ------------------------------------------------------------------------------------- |
+| `provider`         | `string`           | The adapter that normalized the response (`openai`, `anthropic`, ...)                 |
+| `model`            | `string`           | The model that was requested                                                          |
+| `latencyMs`        | `number`           | How long the call took, as the invoker measured it                                    |
+| `usage`            | `TokenUsage`       | Token counts; see [CACHING.md](CACHING.md#usage-fields)                               |
+| `stopReason`       | `ModelStopReason`  | `end`, `tool_use`, `length`, `content_filter`, `pause`, `error`, `aborted`, `unknown` |
+| `requestId`        | `string`, optional | The provider's ID for the request                                                     |
+| `retries`          | `number`, optional | Retries the invoker made inside one call; the kernel never sets or sums it            |
+| `costUsd`          | `number`, optional | The provider's own cost figure; absent means not reported                             |
+| `servedModel`      | `string`, optional | The model the provider says answered                                                  |
+| `upstreamProvider` | `string`, optional | The upstream an aggregator says served the call                                       |
+| `providerMetadata` | `object`, optional | Anything else the adapter kept, such as `costDetails`                                 |
+
+`fromOpenAIChatCompletion()` is the only built-in normalizer that sets
+`costUsd`, `upstreamProvider`, and `providerMetadata.costDetails`, and only
+when the response reports them ([PROVIDERS.md](PROVIDERS.md)). The loop
+journals telemetry as given, so read `upstreamProvider` as "not reported"
+unless it is a string.
+
+### `model.call.interrupted`
+
+Written by crash recovery at the start of a loop call. The model is then
+called again.
+
+| Field                | Type                   | Meaning                                                                        |
+| -------------------- | ---------------------- | ------------------------------------------------------------------------------ |
+| `phase`              | `"invoke" \| "record"` | What was lost (below)                                                          |
+| `interruptedEventId` | `string`               | The `model.call.started` (`invoke`) or `model.call.completed` (`record`) event |
+| `reason`             | `string`               | The same fact in words                                                         |
+
+`invoke` means a call started and no completion was journaled: the provider
+may have answered and billed, and the response is gone. `record` means the
+completion was journaled and the assistant message was not: the call is
+counted, and only the message was lost.
+
+### `model.protocol.error`
+
+Written straight after the `model.call.completed` of a rejected response. The
+loop call ends `failed` and the assistant message is not journaled.
+
+| Field   | Type     | Meaning                                                      |
+| ------- | -------- | ------------------------------------------------------------ |
+| `error` | `string` | What was wrong, for example `duplicate tool call id: call_1` |
 
 ## Actions
 
-An action has two records:
+An action is the kernel's record of executing one tool call. It has two
+parts: the `ActionInvocation` the loop built, and the `ActionReceipt` the
+host's `ActionExecutor` returned.
 
-- `ActionInvocation`: intent, correlation, authority, idempotency, expected
-  postcondition.
-- `ActionReceipt`: observed status, output, external operation identifier,
-  postcondition and evidence.
+### `action.started`
 
-`unknown` is intentionally distinct from `failed`. It normally triggers a
-reconciliation step rather than a blind retry.
+Written before the executor is called.
 
-A tool call id identifies a call only within the assistant message that
-issued it. Some providers reuse ids from turn to turn (`call_0` every
-turn), so the kernel never treats an id as unique across a journal:
+| Field        | Type               | Meaning                      |
+| ------------ | ------------------ | ---------------------------- |
+| `invocation` | `ActionInvocation` | What is about to be executed |
 
-- A fact journaled by call id (a tool result, an authorization decision or
-  request) belongs to the latest issuance of that id before it. A fact that
-  names an `invocationId` belongs to the call that invocation ran.
-- `inspectActionState()` and crash recovery therefore see the second
-  `call_0` as a call that has not started, whatever happened to the first.
-- `projectContext()` keeps the latest tool result per issuance, so a later
-  turn's result does not replace an earlier turn's.
-- `ActionInvocation.idempotencyKey` is `<sessionId>:<callId>` for the first
-  issuance of an id in a session and `<sessionId>:<callId>#<n>` for the
-  n-th, so an executor that deduplicates on it does not answer the second
-  call with the first call's result. `invocationId` is always unique.
+`ActionInvocation`:
 
-A reader that joins results to calls by id alone must apply the same rule.
-For a session whose ids are unique, which is every session where the
-provider issues fresh ids, nothing above changes any event or outcome.
+| Field                   | Type               | Meaning                                                                      |
+| ----------------------- | ------------------ | ---------------------------------------------------------------------------- |
+| `invocationId`          | `string`           | Unique ID of this execution; receipts and results refer to it                |
+| `sessionId`             | `string`           | The session                                                                  |
+| `turnId`                | `string`           | The turn whose model call issued the tool call                               |
+| `call`                  | `ToolCallBlock`    | The tool call: `id`, `name`, `input`                                         |
+| `idempotencyKey`        | `string`           | Stable key for this tool call; see [Tool call identity](#tool-call-identity) |
+| `authorityGrant`        | `string`, optional | The `grant` the gate returned with `allow`                                   |
+| `expectedPostcondition` | `string`, optional | Never set by the loop                                                        |
 
-At loop startup, the kernel inspects raw events before calling the model
-(`inspectActionState()`) and repairs each crash boundary:
+`idempotencyKey` is optional in the type, and the loop always sets it.
 
-- A terminal receipt missing its model-visible tool-result message is
-  repaired from the receipt.
-- A started action without a terminal receipt is passed to the host's
-  `reconcileAction` hook, which checks the external postcondition and returns
-  a terminal receipt; without a hook (or when the postcondition is still
-  unknown) the run checkpoints. `appendActionReconciliation()` records the
-  same repair outside the loop.
-- A tool call journaled before its `action.started` event never began its
-  side effect, so the loop executes it and continues.
-- A `model.call.started` with no completion, or a completion whose assistant
-  message was never journaled, is marked with `model.call.interrupted` and the
-  turn is re-invoked — the response was lost before it became durable.
-- A finished no-tool-call turn whose `run.completed` append was lost is
-  replayed from the recorded stop reason without re-invoking the model.
-- With `completeOnReceipt`, a tool turn that settled with a receipt marked
-  `completesRun`, and whose `run.completed` append was lost, is completed
-  from the journaled receipts without re-invoking the model
-  ([GUARDS.md](GUARDS.md#crash-cases-for-run-completion)).
-- With `recoverMalformedToolCalls`, a journaled tool call whose arguments
-  did not parse is never executed: it is given its error result, and a turn
-  that reached the option's bound is closed from the journal without
-  re-invoking the model
-  ([GUARDS.md](GUARDS.md#crash-cases-for-a-cut-off-tool-call)).
-- With `continueAfterOutputLimit`, a context that still ends with an answer
-  cut off at the output limit gets its continuation message before the next
-  model call, or the `limited` outcome if the bound was reached
-  ([GUARDS.md](GUARDS.md#crash-cases-for-a-continued-answer)).
+### `action.completed`
 
-When a reconciled receipt supersedes an earlier `pending` result, the raw
-journal keeps both receipts, but `projectContext()` keeps only the latest
-tool result per call so the model never sees contradictory duplicates.
+Written when the executor returns, when crash recovery reconciles an action
+through the `reconcileAction` option, or when a host calls
+`appendActionReconciliation()`. One action can therefore have more than one
+`action.completed`: a `pending` receipt and, later, the terminal one.
 
-## Children
+| Field        | Type               | Meaning                                 |
+| ------------ | ------------------ | --------------------------------------- |
+| `invocation` | `ActionInvocation` | The same invocation as `action.started` |
+| `receipt`    | `ActionReceipt`    | What the executor reported              |
 
-The parent records lifecycle events but never embeds the child transcript.
-`ChildResult` supports:
+`ActionReceipt`:
 
-- a concise conclusion;
-- `noneFound`;
-- confidence;
-- evidence references;
-- artifact references;
-- explicit completed, failed or cancelled status.
+| Field                   | Type                      | Meaning                                                                  |
+| ----------------------- | ------------------------- | ------------------------------------------------------------------------ |
+| `invocationId`          | `string`                  | Must equal the invocation's                                              |
+| `status`                | `ActionStatus`            | `succeeded`, `failed`, `pending`, or `unknown` (below)                   |
+| `content`               | `ContentBlock[]`          | The tool output the model is shown                                       |
+| `externalOperationId`   | `string`, optional        | The executor's ID for the operation in the system it called              |
+| `observedPostcondition` | `string`, optional        | The executor's note on the state it observed afterward                   |
+| `evidenceRefs`          | `ArtifactRef[]`, optional | Artifacts that back the result; copied to the tool message metadata      |
+| `completesRun`          | `boolean`, optional       | This result ends the run; acted on only under `completeOnReceipt`        |
+| `metadata`              | `object`, optional        | Host data. The loop sets `{ thrown: true }` on a receipt it wrote itself |
 
-The child’s raw journal remains available for audit.
+The kernel stores `externalOperationId` and `observedPostcondition` and never
+reads them. They are for the host's own reconciliation.
 
-## Loop guards
+| `status`    | Meaning                                              | What the loop does                        |
+| ----------- | ---------------------------------------------------- | ----------------------------------------- |
+| `succeeded` | The action ran and worked                            | Appends the result and continues          |
+| `failed`    | The action ran and failed                            | Appends an error result and continues     |
+| `pending`   | The effect was started and has not finished          | Appends an error result, then checkpoints |
+| `unknown`   | The executor cannot tell whether the effect happened | Appends an error result, then checkpoints |
 
-Each guard is an opt-in `runAgentLoop()` option. [GUARDS.md](GUARDS.md) has
-the full contract and the crash cases; this section lists the data.
+`unknown` is distinct from `failed` on purpose: after a timeout the effect may
+have happened, so the host checks before anything is retried. `succeeded` and
+`failed` are terminal. When the executor throws, or returns a receipt that
+fails validation, the loop writes a `failed` receipt itself with the error
+text as content and `metadata: { thrown: true }`. What a host does with
+`pending` and `unknown` is in [LOOP.md](LOOP.md#resuming).
+
+### Tool call identity
+
+A tool call ID identifies a call only within the assistant message that
+issued it. Providers may reuse IDs from turn to turn (`call_0` on every
+turn), so the kernel never treats a call ID as unique across a journal.
+Readers follow the same two rules:
+
+- A fact recorded by call ID (a `tool_result`, an `authorization.decided`, an
+  `authorization.requested`) belongs to the most recent issuance of that ID
+  before it in the journal.
+- A fact that names an `invocationId` belongs to the call that action
+  executed. `invocationId` is always unique.
+
+`idempotencyKey` is `<sessionId>:<callId>` for the first issuance of a call ID
+in a session and `<sessionId>:<callId>#<n>` for the n-th (n is 2 or more). An
+executor that deduplicates on it never answers a later call with an earlier
+call's result. `inspectActionState()`, crash recovery, and `projectContext()`
+apply these rules: the context keeps the latest result per issuance, so one
+turn's result never replaces another turn's.
+
+## Authorization and budget
+
+[GUARDS.md](GUARDS.md) explains the authorization gate and the budget. Their
+events:
 
 ### `authorization.decided`
 
-One per consultation of the `authorizeAction` hook. It carries the tool
-call's `turnId`. Nothing is written for a hook that throws or returns an
-invalid decision; that run ends `failed` instead.
+One per call of the `authorizeAction` hook, with the tool call's `turnId`.
+Nothing is written for a hook that throws or returns an invalid decision;
+that loop call ends `failed`.
 
-| Field          | Type                         | Meaning                                                                      |
-| -------------- | ---------------------------- | ---------------------------------------------------------------------------- |
-| `callId`       | `string`                     | The tool call's ID                                                           |
-| `toolName`     | `string`                     | The tool call's name                                                         |
-| `invocationId` | `string`                     | The invocation shown to the hook; reused by `action.started` only on allow   |
-| `decision`     | `"allow" \| "deny" \| "ask"` | What the hook returned                                                       |
-| `reason`       | `string`, optional           | As returned; always present for `deny`                                       |
-| `grant`        | `string`, optional           | `allow` only; also copied to `invocation.authorityGrant` in `action.started` |
-| `request`      | `object`, optional           | `ask` only; the host-defined approval payload                                |
+| Field          | Type                         | Meaning                                                                    |
+| -------------- | ---------------------------- | -------------------------------------------------------------------------- |
+| `callId`       | `string`                     | The tool call's ID                                                         |
+| `toolName`     | `string`                     | The tool call's name                                                       |
+| `invocationId` | `string`                     | The invocation shown to the hook; `action.started` reuses it only on allow |
+| `decision`     | `"allow" \| "deny" \| "ask"` | What the hook returned                                                     |
+| `reason`       | `string`, optional           | As returned; always present for `deny`                                     |
+| `grant`        | `string`, optional           | `allow` only; copied to `invocation.authorityGrant`                        |
+| `request`      | `object`, optional           | `ask` only; the host's approval payload                                    |
 
 ### `authorization.requested`
 
-Written once per hold. A repeated `ask` adds another
-`authorization.decided` but no second request. The call is held from its
-`ask` decision, not from this event: the two are separate appends, and if a
-crash falls between them the next run writes the request from the journaled
-decision. The hold ends when a later `authorization.decided` for the same
-`callId` says `allow` or `deny`.
+Written once per held call, straight after the `ask` decision. A repeated
+`ask` adds another `authorization.decided` and no second request. The hold
+ends when a later `authorization.decided` for the same call says `allow` or
+`deny`.
 
 | Field             | Type               | Meaning                                      |
 | ----------------- | ------------------ | -------------------------------------------- |
@@ -212,211 +476,234 @@ decision. The hold ends when a later `authorization.decided` for the same
 | `reason`          | `string`, optional | As returned by the hook                      |
 | `request`         | `object`, optional | As returned by the hook                      |
 
-The gate also appends two kinds of tool-result message. They are ordinary
-`message.appended` events, `isError: true`, told apart by
-`data.message.metadata`:
-
-| `metadata.status`        | Also carries                  | Meaning                                                  |
-| ------------------------ | ----------------------------- | -------------------------------------------------------- |
-| `denied`                 | `authorizationEventId`        | The model-visible denial; the call never runs            |
-| `awaiting_authorization` | `authorizationRequestEventId` | Placeholder for a held call; replaced by the real result |
-
-The placeholder keeps the transcript paired while the run is checkpointed.
-It is not the call's result: `inspectActionState()` does not count it, and a
-compaction boundary may not pass it. When the answer is appended, the raw
-journal keeps both messages in append order, and `projectContext()` shows
-the answer where the placeholder stood, so a message that arrived during the
-hold does not separate the result from its call.
-
 ### `budget.exceeded`
 
-Written immediately before the `run.completed` event of a run the `budget`
-option stopped. The outcome is `{ status: "limited", turns, limit, kind }`.
-A crash between the two events makes the next invocation write a second
-`budget.exceeded` before the outcome, so treat the event as "a stop was
-decided here", not as a counter.
+Written immediately before the `run.completed` of a loop call the `budget`
+option stopped. If a crash falls between the two, the next loop call writes a
+second `budget.exceeded`, so read the event as "a stop was decided here" and
+do not count occurrences.
 
-| Field      | Type                                               | Meaning                                                            |
-| ---------- | -------------------------------------------------- | ------------------------------------------------------------------ |
-| `kind`     | `"cost" \| "tokens" \| "actions" \| "model_calls"` | The bound that was reached                                         |
-| `limit`    | `number`                                           | The configured bound                                               |
-| `measured` | `number`                                           | The measured value for that bound; the stop is `measured >= limit` |
-| `scope`    | `"session" \| "run"`                               | What was counted                                                   |
-| `usage`    | `object`                                           | `{ costUsd, tokens, actions, modelCalls }` at the time of the stop |
+| Field      | Type                                               | Meaning                                                     |
+| ---------- | -------------------------------------------------- | ----------------------------------------------------------- |
+| `kind`     | `"cost" \| "tokens" \| "actions" \| "model_calls"` | The bound that was reached                                  |
+| `limit`    | `number`                                           | The configured bound                                        |
+| `measured` | `number`                                           | The measured value; the loop stops when `measured >= limit` |
+| `scope`    | `"session" \| "run"`                               | What was counted                                            |
+| `usage`    | `object`                                           | Usage at the time of the stop (next table)                  |
 
-From 0.3.2, when the budget sets `maxModelCalls`, `usage` also carries
-`modelCallsStarted`: the number of `model.call.started` events in scope,
-which is what that bound measures. `usage.modelCalls` remains the number of
-`model.call.completed` events, so the two differ by the calls a crash took
-before they completed. A budget without `maxModelCalls` writes the four
-fields above and no other
-([GUARDS.md](GUARDS.md#maxturns-and-maxmodelcalls)).
+| `usage` field       | Type               | Meaning                                                            |
+| ------------------- | ------------------ | ------------------------------------------------------------------ |
+| `costUsd`           | `number`           | Cost in scope                                                      |
+| `tokens`            | `number`           | Sum of `inputTokens + outputTokens` as each provider reported them |
+| `actions`           | `number`           | `action.started` events in scope                                   |
+| `modelCalls`        | `number`           | `model.call.completed` events in scope                             |
+| `modelCallsStarted` | `number`, optional | `model.call.started` events in scope; only with `maxModelCalls`    |
 
-`usage.tokens` is the sum of `usage.inputTokens + usage.outputTokens` as each
-provider reported them. Whether that includes cached tokens depends on the
-provider; see [GUARDS.md](GUARDS.md#tokens-and-prompt-caching).
+Whether `tokens` includes cached tokens depends on the provider; see
+[CACHING.md](CACHING.md#what-inputtokens-means-per-provider).
 
-### Fields added to existing events
+## Child sessions and mailbox
 
-The remaining guard facts are optional fields on events that already
-existed. Each is absent unless its option is set, so the events are unchanged
-for a session that does not use the guard.
+### `child.started`
 
-`model.call.started`, with `markConfigChanges`: the first call of an
-invocation whose config `id` or `version` differs from the journal's most
-recent model call gains `configChange`. The event's own `configId` and
-`configVersion` are the new config. There is no separate `config.changed`
-event: the marker and the call are one append, so neither can exist without
-the other.
+Written to the parent's journal by `SessionManager.fork()`, unless the fork
+passed `linkInParent: false`.
 
-| `configChange` field       | Type     | Meaning                                          |
-| -------------------------- | -------- | ------------------------------------------------ |
-| `previousConfigId`         | `string` | Config ID of the most recent earlier model call  |
-| `previousConfigVersion`    | `number` | Its version                                      |
-| `previousModelCallEventId` | `string` | The `model.call.started` event that was compared |
+| Field            | Type               | Meaning                                  |
+| ---------------- | ------------------ | ---------------------------------------- |
+| `childSessionId` | `string`           | The child session                        |
+| `forkEventId`    | `string`           | The parent event the child was forked at |
+| `configId`       | `string`           | The child's config                       |
+| `purpose`        | `string`, optional | The child's `purpose`                    |
 
-`model.call.started`, with `fingerprintContext`:
+### `child.completed`
 
-| Field                      | Type             | Meaning                                                                                         |
-| -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------- |
-| `fingerprint`              | `object`         | `{ tools, system, messages: { count, hash } }` for this request                                 |
-| `contextCompactionEventId` | `string \| null` | The compaction the projected context relied on                                                  |
-| `fingerprintChange`        | `object`         | `{ layer, history, previousEventId, expectedRebuild? }`; absent on the first fingerprinted call |
-| `fingerprintError`         | `string`         | Why the fingerprint or the comparison could not be computed; the model call still proceeds      |
+Written to the parent's journal. The parent records that the child finished
+and what it concluded; the child's messages stay in the child's own journal.
 
-`model.call.completed`, with a `budget` configured: the completion of a
-response the loop rejected as a protocol error gains `responseTelemetry`,
-the response's real telemetry when that part is sound and `null` when it is
-not. `telemetry` keeps the zero placeholder older readers expect.
+| Field            | Type                       | Meaning                                                           |
+| ---------------- | -------------------------- | ----------------------------------------------------------------- |
+| `result`         | `ChildResult`              | The child's result                                                |
+| `message`        | `CanonicalMessage`         | A `user` message with the conclusion; this is what the model sees |
+| `mailboxMessage` | `MailboxMessage`, optional | The envelope, when the result arrived through a mailbox           |
 
-`model.call.completed`, from 0.3.1: `telemetry` may carry
-`upstreamProvider`, the upstream an aggregator says served the call, and
-`telemetry.providerMetadata.costDetails`, OpenRouter's cost breakdown. Both
-are optional and are written by `fromOpenAIChatCompletion()` only when the
-response reports them ([PROVIDERS.md](PROVIDERS.md#normalization)). The loop
-does not inspect either: telemetry from another adapter that carries some
-other value under `upstreamProvider` is journaled as it is, so a reader
-treats anything but a string as "not reported".
+`ChildResult`:
 
-`model.call.completed`, with `recoverMalformedToolCalls`: a response that
-carries a tool call whose arguments did not parse is journaled as an
-ordinary completion, with the response's telemetry and no `error`, instead
-of as a rejected response followed by `model.protocol.error`.
+| Field            | Type                                     | Meaning                                                    |
+| ---------------- | ---------------------------------------- | ---------------------------------------------------------- |
+| `childSessionId` | `string`                                 | The child session                                          |
+| `status`         | `"completed" \| "failed" \| "cancelled"` | How the child ended                                        |
+| `conclusion`     | `string`, optional                       | A short answer for the parent                              |
+| `noneFound`      | `boolean`, optional                      | The child looked and found nothing; a result, not an error |
+| `confidence`     | `number`, optional                       | Between 0 and 1                                            |
+| `evidenceRefs`   | `ArtifactRef[]`                          | Artifacts that back the conclusion; `[]` for none          |
+| `artifactRefs`   | `ArtifactRef[]`                          | Artifacts the child produced; `[]` for none                |
+| `metadata`       | `object`, optional                       | Host data                                                  |
 
-`action.completed`, from 0.3.1: `receipt` may carry `completesRun: true`, an
-executor's statement that this result ends the run. It is journaled with the
-receipt whatever the loop's options are, and acted on only under
-`completeOnReceipt` ([GUARDS.md](GUARDS.md#5-run-completion-by-a-tool)).
+`message.metadata` repeats `childSessionId`, `status`, `noneFound`,
+`evidenceRefs`, `artifactRefs`, and `confidence` when given. A second
+`child.completed` for the same child is not written: an identical result is
+accepted as already recorded, and a different one throws.
 
-`run.completed`:
+### `mailbox.message.received`
 
-- A `completed` outcome gains `completedByCallIds` (the tool call IDs whose
-  receipts were marked `completesRun`, in source order) when a tool result
-  ended the run under `completeOnReceipt`. A `completed` outcome without it
-  was ended by a model turn with no tool calls.
-- A `checkpointed` outcome gains `awaiting: "authorization"` and
-  `heldCallIds` (the held tool call IDs) when the gate is holding calls.
-- A `limited` outcome gains `kind` (`"cost"`, `"tokens"`, `"actions"`,
-  `"model_calls"`, or `"turns"`) when a `budget` is configured. A `limited`
-  outcome with no `kind` is a turn limit.
-- A `limited` outcome with `kind: "malformed_tool_calls"` or
-  `kind: "output_limit"` was ended by the `maxConsecutive` bound of
-  `recoverMalformedToolCalls` or `continueAfterOutputLimit`; `limit` is that
-  bound. No other event records the stop.
+Written to the recipient's journal by `receiveMailbox()`, before the mailbox
+is acknowledged. `turnId` is `null`.
 
-### Cut-off output
+| Field            | Type               | Meaning                                                        |
+| ---------------- | ------------------ | -------------------------------------------------------------- |
+| `mailboxMessage` | `MailboxMessage`   | The envelope exactly as sent                                   |
+| `message`        | `CanonicalMessage` | A `user` message with the content; this is what the model sees |
 
-`recoverMalformedToolCalls` and `continueAfterOutputLimit` add no event
-type. What they journal is in `message.appended`, told apart by
-`data.message`:
+`message.id` is `mail:<mailbox message ID>`, and its metadata carries
+`mailboxMessageId` and `senderSessionId`. The envelope stays in the journal,
+so a delivery retried after a lost acknowledgement is recognized and not
+appended twice. A `child_result` envelope is journaled as `child.completed`
+instead. [MAILBOX.md](MAILBOX.md) has the envelope's fields and the delivery
+guarantees.
 
-| Message                                           | `metadata.status`           | Also carries               | Written when                                                              |
-| ------------------------------------------------- | --------------------------- | -------------------------- | ------------------------------------------------------------------------- |
-| `assistant`, a `tool_call` with `inputParseError` | none                        | none                       | The response is accepted under `recoverMalformedToolCalls`, as it arrived |
-| `tool`, one `tool_result` with `isError: true`    | `malformed_call`            | `parseError`, `stopReason` | Once for each such call; the call has no `action.started`                 |
-| `user`, one text block                            | `output_limit_continuation` | `continuesMessageId`       | After an answer cut off at the output limit, under the second option      |
+## Loop outcome
 
-`stopReason` is the `telemetry.stopReason` of the response that issued the
-call and is omitted when the journal does not record one. An assistant
-message with a malformed tool call exists in a journal only if the option
-was set when it was written, or a host appended it. All three messages are
-context-visible. [GUARDS.md](GUARDS.md#6-cut-off-tool-calls) has the rules
-and the crash cases.
+### `run.completed`
 
-## Run record
+The loop writes `run.completed` as the last event of every loop call that
+returns, whatever the outcome. The name does not mean a run finished: a loop
+call that checkpointed, failed, or hit a limit writes it too. Check
+`data.outcome.status`. A loop call that throws (an invalid option, a
+`JournalConflictError`) writes none.
 
-Four events a host appends to say what a run started from, what it changed,
-and what was thought of it. Build them with `environmentEvent()`,
-`workspaceChangeEvent()`, `feedbackEvent()`, and `evaluationEvent()`, which
-validate the record and throw a `TypeError` naming the bad field.
-[RECORD.md](RECORD.md) has every rule; this section lists the data.
+| Field     | Type          | Meaning                                            |
+| --------- | ------------- | -------------------------------------------------- |
+| `outcome` | `LoopOutcome` | Exactly what `runAgentLoop()` returned to its host |
 
-Each record sits under its own data key, so its evidence references never
-reach the context projection. Append between runs, not while
-`runAgentLoop()` is running the session.
+`LoopOutcome`:
+
+| Field                | Type              | Present on                                    | Meaning                                                          |
+| -------------------- | ----------------- | --------------------------------------------- | ---------------------------------------------------------------- |
+| `status`             | `string`          | Always                                        | `completed`, `checkpointed`, `failed`, `cancelled`, or `limited` |
+| `turns`              | `number`          | Always                                        | Turns this loop call took; 0 when it ended in crash recovery     |
+| `completedByCallIds` | `string[]`        | `completed`, when a tool result ended the run | IDs of the tool calls whose receipts had `completesRun`          |
+| `reason`             | `string`          | `checkpointed`                                | Why the loop stopped, in words                                   |
+| `awaiting`           | `"authorization"` | `checkpointed`, when the gate holds calls     | What the session is waiting for                                  |
+| `heldCallIds`        | `string[]`        | With `awaiting`                               | The held tool call IDs                                           |
+| `error`              | `string`          | `failed`                                      | What went wrong                                                  |
+| `limit`              | `number`          | `limited`                                     | The bound that was reached                                       |
+| `kind`               | `LoopLimitKind`   | `limited`, see below                          | Which bound                                                      |
+
+`kind` is `cost`, `tokens`, `actions`, or `model_calls` for a budget bound
+(a `budget.exceeded` event precedes the outcome), `malformed_tool_calls` or
+`output_limit` for the `maxConsecutive` bound of a cut-off option, and
+`turns` for `maxTurns` when a `budget` is configured. A `limited` outcome
+with no `kind` is a turn limit. A `completed` outcome without
+`completedByCallIds` ended with a model turn that issued no tool call.
+
+```ts
+import {
+  EVENT_TYPES,
+  type JournalEvent,
+  type LoopOutcome,
+} from "@sagapranav/harness-kernel";
+
+/** The outcome of the most recent loop call, or null if none has returned. */
+export function lastOutcome(events: JournalEvent[]): LoopOutcome | null {
+  const last = events
+    .filter((event) => event.type === EVENT_TYPES.runCompleted)
+    .at(-1);
+  return last === undefined
+    ? null
+    : (last.data as { outcome: LoopOutcome }).outcome;
+}
+```
+
+What each outcome means and what the host does next is in
+[LOOP.md](LOOP.md). What the loop repairs when it starts after a crash is in
+[LOOP.md](LOOP.md#resuming).
+
+## Record events
+
+A host appends these four with the builders in [RECORD.md](RECORD.md), which
+has the rules for each. Each record sits under its own data key.
+
+`RecordTarget`, used by feedback and evaluations:
+
+| Field       | Type               | Meaning                             |
+| ----------- | ------------------ | ----------------------------------- |
+| `sessionId` | `string`           | The session the record is about     |
+| `eventId`   | `string`, optional | One event in that session's journal |
+| `turnId`    | `string`, optional | One turn in that session            |
 
 ### `environment.recorded`
 
-`data.environment`. Every field is optional; an omitted field means "not
-captured", never a default.
+`data.environment`, an `EnvironmentRecord`. Every field is optional; an
+omitted field means "not captured".
 
-| Field               | Type                                                                 | Meaning                                   |
-| ------------------- | -------------------------------------------------------------------- | ----------------------------------------- |
-| `imageDigest`       | `string`                                                             | Container or VM image digest              |
-| `repository`        | `{ commit: string; url?: string; ref?: string }`                     | The checked-out commit                    |
-| `uncommittedDiff`   | `ArtifactRef`                                                        | Uncommitted changes on top of that commit |
-| `workspaceSnapshot` | `ArtifactRef`                                                        | An archive of the starting workspace      |
-| `resourceLimits`    | `Record<string, number>`                                             | Named non-negative limits                 |
-| `networkPolicy`     | `{ mode: "none" \| "allowlist" \| "open"; allowedHosts?: string[] }` | What the run could reach                  |
-| `harness`           | `{ name: string; version: string }`                                  | The agent system that ran the session     |
-| `metadata`          | `object`                                                             | Anything else, as plain JSON              |
+| Field               | Type                                             | Meaning                                   |
+| ------------------- | ------------------------------------------------ | ----------------------------------------- |
+| `imageDigest`       | `string`                                         | Container or VM image digest              |
+| `repository`        | `{ commit: string; url?: string; ref?: string }` | The checked-out commit                    |
+| `uncommittedDiff`   | `ArtifactRef`                                    | Uncommitted changes on top of that commit |
+| `workspaceSnapshot` | `ArtifactRef`                                    | An archive of the starting workspace      |
+| `resourceLimits`    | `Record<string, number>`                         | Named limits, each a non-negative number  |
+| `networkPolicy`     | `{ mode; allowedHosts? }`                        | What the run could reach                  |
+| `harness`           | `{ name: string; version: string }`              | The host program that ran the session     |
+| `metadata`          | `object`                                         | Anything else                             |
+
+`resourceLimits` has the conventional keys `cpuCores`, `memoryBytes`,
+`diskBytes`, and `wallClockMs`, and accepts any other name.
+`networkPolicy.mode` is `"none"`, `"allowlist"`, or `"open"`;
+`allowedHosts` is a `string[]` and is required for `allowlist`.
 
 ### `workspace.changed`
 
-`data.change`. One event per file.
+`data.change`, a `WorkspaceChange`. One event per file.
 
-| Field          | Type                       | Meaning                                                    |
-| -------------- | -------------------------- | ---------------------------------------------------------- |
-| `path`         | `string`, required         | The file                                                   |
-| `invocationId` | `string`, required         | The `ActionInvocation.invocationId` that made the change   |
-| `beforeSha256` | `string \| null`, optional | Content digest before; `null` means the file did not exist |
-| `afterSha256`  | `string \| null`, optional | Content digest after; `null` means the file was deleted    |
-| `diff`         | `ArtifactRef`, optional    | The change itself                                          |
-| `metadata`     | `object`, optional         | Anything else, as plain JSON                               |
+| Field          | Type                       | Meaning                                               |
+| -------------- | -------------------------- | ----------------------------------------------------- |
+| `path`         | `string`                   | The file, in the host's own path convention           |
+| `invocationId` | `string`                   | The `invocationId` of the action that made the change |
+| `beforeSha256` | `string \| null`, optional | SHA-256 before; `null` means the file did not exist   |
+| `afterSha256`  | `string \| null`, optional | SHA-256 after; `null` means the file was deleted      |
+| `diff`         | `ArtifactRef`, optional    | The change itself                                     |
+| `metadata`     | `object`, optional         | Anything else                                         |
 
 An omitted digest means it was not captured, which is different from `null`.
 
 ### `feedback.recorded`
 
-`data.feedback`.
+`data.feedback`, a `FeedbackRecord`.
 
-| Field             | Type                                                       | Meaning                                              |
-| ----------------- | ---------------------------------------------------------- | ---------------------------------------------------- |
-| `target`          | `{ sessionId: string; eventId?: string; turnId?: string }` | What the feedback is about                           |
-| `author`          | `{ kind: "human" \| "model" \| "code"; id?: string }`      | Who gave it                                          |
-| `kind`            | `"rating" \| "label" \| "comment" \| "correction"`         | What sort of feedback                                |
-| `value`           | `number \| string \| boolean \| null`                      | Always present; `null` states that there is no value |
-| `comment`         | `string`, optional                                         | Free text; required for `comment`                    |
-| `correctedOutput` | `ContentBlock[]`, optional                                 | What the output should have been                     |
-| `correctedAction` | `{ name: string; input: unknown }`, optional               | What the tool call should have been                  |
-| `metadata`        | `object`, optional                                         | Anything else, as plain JSON                         |
+| Field             | Type                                                  | Meaning                                              |
+| ----------------- | ----------------------------------------------------- | ---------------------------------------------------- |
+| `target`          | `RecordTarget`                                        | What the feedback is about                           |
+| `author`          | `{ kind: "human" \| "model" \| "code"; id?: string }` | Who gave it                                          |
+| `kind`            | `"rating" \| "label" \| "comment" \| "correction"`    | What sort of feedback                                |
+| `value`           | `number \| string \| boolean \| null`                 | Always present; `null` states that there is no value |
+| `comment`         | `string`, optional                                    | Free text; required for `comment`                    |
+| `correctedOutput` | `ContentBlock[]`, optional                            | What the output should have been                     |
+| `correctedAction` | `{ name: string; input: unknown }`, optional          | What the tool call should have been                  |
+| `metadata`        | `object`, optional                                    | Anything else                                        |
 
 ### `evaluation.recorded`
 
-`data.evaluation`.
+`data.evaluation`, an `EvaluationRecord`.
 
-| Field          | Type                                                                       | Meaning                                                  |
-| -------------- | -------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `evaluator`    | `{ kind: "code" \| "model" \| "human"; id; version; model?; promptHash? }` | Who or what judged                                       |
-| `target`       | `{ sessionId: string; eventId?: string; turnId?: string }`                 | What was judged                                          |
-| `outcome`      | `"evaluated" \| "not_evaluated"`                                           | Whether a verdict was reached                            |
-| `scores`       | `Record<string, number \| boolean \| string \| null>`                      | Named scores; `{}` for none; `null` for one not computed |
-| `passed`       | `boolean`, optional                                                        | The pass/fail verdict; never present on `not_evaluated`  |
-| `explanation`  | `string`, optional                                                         | The reasoning; required for `not_evaluated`              |
-| `evidenceRefs` | `ArtifactRef[]`                                                            | Checkable evidence; an explicit `[]` when there is none  |
-| `metadata`     | `object`, optional                                                         | Anything else, as plain JSON                             |
+| Field          | Type                                                  | Meaning                                                    |
+| -------------- | ----------------------------------------------------- | ---------------------------------------------------------- |
+| `evaluator`    | `EvaluatorRef`                                        | Who or what judged (next table)                            |
+| `target`       | `RecordTarget`                                        | What was judged                                            |
+| `outcome`      | `"evaluated" \| "not_evaluated"`                      | Whether a verdict was reached                              |
+| `scores`       | `Record<string, number \| boolean \| string \| null>` | Named scores; `{}` for none; `null` for one not computed   |
+| `passed`       | `boolean`, optional                                   | The pass or fail verdict; never present on `not_evaluated` |
+| `explanation`  | `string`, optional                                    | The reasoning; required for `not_evaluated`                |
+| `evidenceRefs` | `ArtifactRef[]`                                       | Evidence that can be checked; an explicit `[]` for none    |
+| `metadata`     | `object`, optional                                    | Anything else                                              |
 
-`not_evaluated` is not a failing score. `evaluationProjection` folds these
-events and `feedback.recorded` into counts, the latest verdict per evaluator,
-and an overall `passed` that stays `null` until some evaluator reaches a
-pass/fail verdict.
+`EvaluatorRef`:
+
+| Field        | Type                           | Meaning                                              |
+| ------------ | ------------------------------ | ---------------------------------------------------- |
+| `kind`       | `"code" \| "model" \| "human"` | The sort of evaluator                                |
+| `id`         | `string`                       | Stable identity; `evaluationProjection` keys on it   |
+| `version`    | `string`                       | Version of the check, rubric, or guideline           |
+| `model`      | `ProviderRef`, optional        | The judging model                                    |
+| `promptHash` | `string`, optional             | Digest of the judge prompt that produced the verdict |
