@@ -6,69 +6,199 @@ earlier version read the same.
 
 ## 0.3.2 — 2026-12-06
 
-Two additions found by running fleets of agents on 0.3.1. Both are opt-in:
-with no new option set, the loop appends the events it did in 0.3.1, a
-budget journals the `budget.exceeded` data it did, and every encoder's
-output is the same.
+This release makes two failure modes of long-running models recoverable
+inside the loop, and then closes gaps found by reading and probing the
+library before release.
+
+The two failure modes are both an output limit reached at a bad moment. A
+reply cut off inside a tool call ended the run `failed` and discarded the
+assistant message, so the model could not be told to send the call again. A
+reply cut off in the middle of an answer ended the run `checkpointed`, and
+asking for the rest was left to the host. Each now has an opt-in loop option.
+
+Everything added is opt-in. With no new option set and no new type used, the
+loop appends the events it did in 0.3.1, a budget journals the
+`budget.exceeded` data it did, and every encoder's output is the same. Eight pinned digests of whole journals check this: the one that guards the loop's default path since the guards were added, whose value is unchanged, and seven added here, which give the same values when the same test file is run against 0.2.0 and 0.3.1. The entries under "Fixed" are the exceptions,
+and each says what now differs.
 
 ### Added
 
-- **Recovery from a cut-off tool call**
-  ([docs/GUARDS.md](docs/GUARDS.md#6-cut-off-tool-calls)). When a model's
-  output is cut off inside a tool call, the normalized message carries a
-  `tool_call` with `inputParseError`. The loop rejects that response as a
-  protocol error: the run ends `failed` and the assistant message is lost,
-  so the model cannot be told to send the call again. That stays the
-  default. With the new loop option `recoverMalformedToolCalls`, the
-  message is journaled as it arrived; the malformed call is not shown to
-  the gate and not executed, and gets an error tool result
-  (`metadata.status: "malformed_call"`) that states the parse error and the
-  stop reason and advises smaller steps; the other calls of the turn run as
-  usual; and the run continues. `maxConsecutive` (default 3) bounds the
-  cut-off turns in a row that are answered this way; one more ends the run
-  `limited` with `kind: "malformed_tool_calls"`. The streak is read from
-  the journal, so a checkpoint, a turn limit, a failed model call, or a
-  crash does not reset it, and crash recovery gives a malformed call its
+- **`recoverMalformedToolCalls`** (loop option). When a model's output is cut
+  off inside a tool call, the normalized message carries a `tool_call` with
+  `inputParseError`. By default the loop still rejects that response as a
+  protocol error. With the option, the message is journaled as it arrived.
+  The malformed call is not shown to the gate and not executed. It gets an
+  error tool result (`metadata.status: "malformed_call"`) that states the
+  parse error and the stop reason and advises smaller steps. The other calls
+  of the turn run as usual, and the run continues. `maxConsecutive` (default 3) bounds the cut-off turns in a row that are answered this way; one more
+  ends the run `limited` with `kind: "malformed_tool_calls"`. The streak is
+  read from the journal, so a checkpoint, a turn limit, a failed model call
+  or a crash does not reset it, and crash recovery gives a malformed call its
   result instead of executing it.
-- **Continuation after the output limit**
-  ([docs/GUARDS.md](docs/GUARDS.md#7-continuation-after-the-output-limit)).
-  A turn with no tool call that stops with reason `length` still ends the
-  run `checkpointed` by default. With `continueAfterOutputLimit` the loop
-  appends a user message asking the model to continue
-  (`metadata.status: "output_limit_continuation"`, text from the option's
-  `message` or a default) and takes another turn, under the same streak
-  and its own `maxConsecutive` (default 3); one more cut-off turn ends the
-  run `limited` with `kind: "output_limit"`. A session that checkpointed at
-  the output limit is continued when it is resumed with the option.
-- **`malformedToolCalls: "encode"` on the encoders**
-  ([docs/PROVIDERS.md](docs/PROVIDERS.md#tool-calls-whose-arguments-did-not-parse)).
-  `toOpenAIInput()`, `toOpenAIChatInput()` and `toAnthropicInput()` reject
-  a tool call that has `inputParseError`, as before. With the new
-  `ProviderEncodeOptions.malformedToolCalls: "encode"` they send it with
-  the `input` it was journaled with (`{ raw: "<the unparsed text>" }` from
-  the kernel's normalizers), so a transcript the loop recovered can be sent
-  back to the provider.
-- **`budget.maxModelCalls`**
-  ([docs/GUARDS.md](docs/GUARDS.md#maxturns-and-maxmodelcalls)). `maxTurns`
-  counts the turns of one `runAgentLoop()` invocation in memory, so a host
-  that resumes after checkpoints gets a fresh allowance each time. The new
-  budget bound counts `model.call.started` events in the journal, with the
-  budget's `scope`, across invocations and crashes: every attempt, including
-  one that threw, one that was rejected, and one lost to a crash. Reaching
-  it appends `budget.exceeded` and ends the run `limited` with
-  `kind: "model_calls"`. `measureBudgetUsage()` reports the figure as the
-  new `BudgetUsage.modelCallsStarted`, and `budget.exceeded.usage` carries
-  it when the bound is configured. `maxTurns` is unchanged.
+- **`recoverMalformedToolCalls.message`**. A function that words the error
+  result of one malformed call. It receives a copy of the call, the parse
+  error and the stop reason, and returns the text. If it throws or returns
+  anything but a non-empty string, the run ends `failed` and no call of the
+  turn has run.
+- **`continueAfterOutputLimit`** (loop option). A turn with no tool call that
+  stops with reason `length` still ends the run `checkpointed` by default.
+  With the option the loop appends a user message asking the model to
+  continue (`metadata.status: "output_limit_continuation"`, text from the
+  option's `message` or a default) and takes another turn, under the same
+  streak and its own `maxConsecutive` (default 3). One more cut-off turn ends
+  the run `limited` with `kind: "output_limit"`. A session that checkpointed
+  at the output limit is continued when it is resumed with the option.
+- **`malformedToolCalls: "encode"`** (encoder option). `toOpenAIInput()`,
+  `toOpenAIChatInput()` and `toAnthropicInput()` reject a tool call that has
+  `inputParseError`, as before. With the option they send it with the `input`
+  it was journaled with, so a transcript the loop recovered can be sent back
+  to the provider.
+- **`budget.maxModelCalls`**. `maxTurns` counts the turns of one
+  `runAgentLoop()` invocation in memory, so a host that resumes after
+  checkpoints gets a fresh allowance each time. The new bound counts
+  `model.call.started` events in the journal, with the budget's `scope`,
+  across invocations and crashes: every attempt, including one that threw,
+  one that was rejected and one lost to a crash. Reaching it appends
+  `budget.exceeded` and ends the run `limited` with `kind: "model_calls"`.
+  `measureBudgetUsage()` reports the figure as `BudgetUsage.modelCallsStarted`,
+  and `budget.exceeded.usage` carries it when the bound is configured.
+- **The approval key in the outcome and the journal.** A `checkpointed`
+  outcome that holds calls for authorization now has `heldCalls` next to
+  `heldCallIds`: for each held call its `callId`, its `idempotencyKey` and
+  its `requestEventId`. `authorization.decided` and `authorization.requested`
+  events carry the same `idempotencyKey`. The key names one call of one
+  session, is the same every time the gate is asked about that call, and is
+  not reused when a provider reuses a call id, so it is the key to file an
+  approval under. Journals written before 0.3.2 have neither field.
+- **`ModelCallError`**. A model invoker can throw it to say what a failed
+  call cost and what the provider reported: `detail`, `latencyMs` and
+  `telemetry` (request id, usage, `costUsd` and the rest). The loop journals
+  them as `failure` on the `model.call.completed` event of the failed call.
+  The budget and the telemetry projection count the cost and tokens it
+  reports. Any other thrown value is journaled exactly as before.
+- **`projectToolCalls(events)`**. A pure function that pairs every tool call
+  in a journal with what the journal records about it: the message that
+  issued it, the gate's decisions and requests, its `action.started`, its
+  receipts, its tool results and a status. A call is identified by its
+  issuing message and its id, so a reused call id gives each use its own
+  entry. The loop does not use it.
+- **`eventData(event, type)` and the event data types.** Every event type the
+  kernel writes has a named type for its `data` (`ModelCallCompletedData`,
+  `AuthorizationDecidedData` and the rest, collected in
+  `KernelEventDataMap`). `eventData()` returns an event's data under that
+  type after a shape check, or null. New subpath `./events`.
+- **Status constants.** `DENIED_STATUS`, `MALFORMED_CALL_STATUS` and
+  `OUTPUT_LIMIT_CONTINUATION_STATUS` name the `metadata.status` strings the
+  loop writes, next to the existing `AWAITING_AUTHORIZATION_STATUS`, and
+  `LoopMessageStatus` is their union with the action statuses.
+- **`KERNEL_VERSION`**. The package version as a constant. New subpath
+  `./version`.
+- **A testing subpath.** `./testing` exports `fixedRuntime()` (counter ids
+  and a fixed clock), `scriptedModel()` (a model invoker that replays a list
+  of replies and records what it was shown) and `userMessage()` (the append
+  input for a user text message). They are the helpers the kernel's own tests
+  use.
+- **`omitUnansweredToolCalls(messages)`**. See the fork fix below.
+- **`immutableConfigConflict(existing, incoming)`**. See the config conflict
+  fix below.
+- **New example** `examples/cut-off-recovery.ts`: a cut-off answer and a
+  cut-off tool call with each option off and on, and the consecutive bound
+  ending a run. **`npm run examples`** runs every example that needs no
+  network or key; `npm run check` and CI run them too, and CI now runs on
+  macOS as well as Linux.
 
-### Changed
+Three type changes come with these additions. `LoopLimitKind` gains
+`model_calls`, `malformed_tool_calls` and `output_limit`, so a `switch` over
+the kinds that is checked for exhaustiveness needs the three new cases.
+`BudgetUsage` has a new required field, `modelCallsStarted`; code that builds
+a `BudgetUsage` itself must supply it. `telemetryProjection` is at version 4,
+so a stored version-3 view is rebuilt from the journal.
 
-- `LoopLimitKind` gains `model_calls`, `malformed_tool_calls` and
-  `output_limit`. A `switch` over the kinds that is checked for
-  exhaustiveness needs the three new cases.
-- `BudgetUsage` has a new required field, `modelCallsStarted`. Code that
-  only reads the value `measureBudgetUsage()` returns is unaffected; code
-  that builds a `BudgetUsage` itself must supply it. `modelCalls` still
-  counts `model.call.completed` events.
+### Fixed
+
+- **A child forked from inside a tool call inherited a transcript that
+  providers refuse.** `SessionManager.fork()` defaults to the parent's last
+  event. Called from a tool executor, that event is in the middle of the
+  turn, and the child's inherited context ended in an assistant message whose
+  tool call had no result. `SessionManager.project()` now leaves that
+  assistant message out of what the child inherits, together with any results
+  its other calls already had, so the child starts from the context the
+  parent's model was last called with. Only the projection changes: no
+  journal, descriptor or fork event is written differently, and the parent's
+  own projection is the same. A child whose inherited range has no unanswered
+  call projects as before.
+- **The file journal could lose two events after a crash.** If a crash
+  persisted every byte of the last line except its newline, reads returned
+  the event but the next append was written onto the same line, and both
+  events were then read as a torn tail and dropped. The next append now ends
+  the earlier line first. A last line that does not parse is still cut, as
+  before.
+- **`telemetryProjection.actionCalls` counted a reconciled action twice.**
+  It counted `action.completed` events, and an action whose `pending` or
+  `unknown` receipt was later reconciled has two. It now counts
+  `action.started` events, which is also what the budget counts. Only a
+  journal with a reconciled action, or one with an action that has no
+  receipt, folds to a different number.
+- **A leftover temporary file blocked the next write.** The file catalog,
+  artifact store, projection store and mailbox named temporary files from the
+  runtime id alone. Two processes on a deterministic runtime, or a restart
+  after a crash, could collide and fail with `EEXIST`. The name now also
+  carries the process id and random bytes.
+- **A config conflict did not say what differed.** A config is stored once
+  under its `id` and compared whole, so a fixed id with a `createdAt` read
+  from the clock threw `immutable config conflict` on the second start
+  against file storage. The error now names the top-level fields that differ
+  and states the rule. The comparison is unchanged. The examples that had
+  this shape use a literal `createdAt`.
+- **`examples/provider-normalization.ts` said the OpenAI encoder throws on an
+  Anthropic thinking block.** It does not: reasoning the target provider
+  cannot replay is left out. The comment is corrected; the encoders are
+  unchanged.
+
+### Clarified
+
+- **What the file adapters allow when several processes share a root.**
+  Different sessions can be written at once on every port of
+  `createFileStorage()`. Any process can read while another writes and sees a
+  whole earlier state. One session's journal can be written by processes
+  that take turns. Two processes appending to the same session at the same
+  moment are not prevented: both appends succeed, both lines land with one
+  sequence number, and every later read and append of that session throws
+  until one line is removed. `FileMailboxStore` allows one writing process
+  per root; a second writer loses updates without an error. The profile
+  `notes` and the adapter documentation say this. No `coordination` value
+  changed.
+- **Fork points.** `ForkSessionOptions` and `CreateSessionOptions` are
+  documented field by field: the default of `atEventId`, that any event of
+  the parent is a legal fork point, and that an id the parent does not have
+  throws `fork event not found in <parent id>` before anything is written.
+- **`actionCalls` and `actionFailures`** on the telemetry summary are
+  documented.
+- **References from source comments to the guides** follow the reorganized
+  guides.
+- The unused internal file `src/ids.ts` is removed. It was not exported.
+
+### Tests
+
+- Seven more pinned journal digests, for the default paths the first one did
+  not reach: a retried model call, a rejected response, an answer stopped at
+  the output limit, a failed receipt and a throwing executor, a host
+  checkpoint and its continuation, mail delivered at a turn boundary, and
+  the file journal writing what the memory journal writes.
+- The file adapters under real separate processes: several writers of
+  different sessions, a reader during writes, writers taking turns, and
+  overlapping writers of one session.
+- Paths that were implemented and untested: cancellation by the abort signal
+  (a run that starts aborted, with and without the cut-off options; an abort
+  during a tool turn, a model call and a retry wait), the `content_filter`
+  and `aborted` stop reasons, the normalizer options `rawArtifact` and
+  `preserveProviderMetadata`, and the viewer's `maxImageBytes`.
+- Four crash windows: a failed model call journaled and then a crash, a
+  crash between `budget.exceeded` and `run.completed`, a call left unstarted
+  when the budget is already spent, and a gate that throws on a turn that
+  also has a malformed call.
+- `projectToolCalls()` is checked against `inspectActionState()` on every
+  prefix of a journal that uses every loop option.
 
 ## 0.3.1 — 2026-12-05
 
