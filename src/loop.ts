@@ -903,6 +903,403 @@ function scanActionState(events: JournalEvent[]): {
   return { neverStarted, unresolved, missingResults };
 }
 
+/**
+ * How one tool call stands, read from the facts the journal holds for it.
+ *
+ * - `unstarted`: issued, and nothing else recorded. The next run executes
+ *   it, after the gate if there is one (or, for a `malformed` call under
+ *   `recoverMalformedToolCalls`, answers it with an error result).
+ * - `awaiting_authorization`: the gate's latest answer is `ask`, or a
+ *   request is unanswered. The call has not run.
+ * - `denied`: the gate denied it. It never runs. `result` is null only in
+ *   the crash window before its error result was journaled.
+ * - `malformed`: its arguments did not parse and the loop answered it with
+ *   the `malformed_call` error result. It was never run.
+ * - `started`: `action.started` is journaled and no receipt is. The side
+ *   effect may have happened; it must be reconciled, never run again.
+ * - `succeeded`, `failed`, `pending`, `unknown`: the status of its latest
+ *   receipt. `pending` and `unknown` still await reconciliation.
+ * - `answered`: a tool result exists with no action trace and no denial:
+ *   a result the host or an importer wrote.
+ */
+export type ToolCallStatus =
+  | "unstarted"
+  | "awaiting_authorization"
+  | "denied"
+  | "malformed"
+  | "started"
+  | ActionReceipt["status"]
+  | "answered";
+
+/** One `authorization.decided` event, as `ToolCallFacts.decisions` lists it. */
+export interface ToolCallDecision {
+  eventId: string;
+  decision: "allow" | "deny" | "ask";
+  reason?: string;
+  grant?: string;
+  request?: Metadata;
+  invocationId?: string;
+  idempotencyKey?: string;
+}
+
+/** One `authorization.requested` event, as `ToolCallFacts.requests` lists it. */
+export interface ToolCallAuthorizationRequest {
+  eventId: string;
+  decisionEventId?: string;
+  reason?: string;
+  request?: Metadata;
+}
+
+/** One journaled tool result for a call, as `ToolCallFacts.results` lists it. */
+export interface ToolCallResult {
+  /** The `message.appended` event of the tool message. */
+  eventId: string;
+  /** The tool message's id. */
+  messageId: string;
+  /** The `tool_result` block itself. */
+  block: ToolCallBlockResult;
+  /** The message's `metadata.status` when it is a string, else null. */
+  status: string | null;
+  /** The message's `metadata.invocationId` when it is a string, else null. */
+  invocationId: string | null;
+  /**
+   * True for the awaiting-authorization placeholder, which keeps the
+   * transcript paired and is not the call's result.
+   */
+  placeholder: boolean;
+}
+
+type ToolCallBlockResult = Extract<
+  CanonicalMessage["content"][number],
+  { type: "tool_result" }
+>;
+
+/**
+ * Everything a journal records about one tool call: the message that issued
+ * it, what the gate said, its `action.started`, its receipts, and its tool
+ * result messages.
+ *
+ * A call is identified by the pair (`messageEventId`, `callId`), never by
+ * `callId` alone: providers reuse call ids from turn to turn, and each use
+ * is a different call with its own entry here. The pair is unique in any
+ * journal the loop wrote, because the loop rejects a response that repeats
+ * a call id within one message.
+ */
+export interface ToolCallFacts {
+  /** The `tool_call` block's id. Not unique within a journal. */
+  callId: string;
+  /** The `message.appended` event whose assistant message issued the call. */
+  messageEventId: string;
+  /** That message's id. */
+  messageId: string;
+  /** The turn the call was issued in. */
+  turnId: string | null;
+  /** Which use of `callId` in this journal this is: 1 for the first. */
+  ordinal: number;
+  /** The block as journaled. */
+  call: ToolCallBlock;
+  /** True when the block has `inputParseError`: the arguments did not parse. */
+  malformed: boolean;
+  /**
+   * Stop reason of the model response that issued the call, when the
+   * journal says (the `model.call.completed` just before the message, in
+   * the same turn); otherwise null.
+   */
+  stopReason: string | null;
+  /**
+   * The `ActionInvocation.idempotencyKey` the loop gives this call:
+   * `<sessionId>:<callId>`, with `#<ordinal>` appended from the second use
+   * of an id on. It is the key the gate is shown and the one to file an
+   * approval under.
+   */
+  idempotencyKey: string;
+  /** Every `authorization.decided` for the call, oldest first. */
+  decisions: ToolCallDecision[];
+  /** Every `authorization.requested` for the call, oldest first. */
+  requests: ToolCallAuthorizationRequest[];
+  /**
+   * The unanswered `authorization.requested` event, when the call is held
+   * and its request was journaled; otherwise null.
+   */
+  openRequestEventId: string | null;
+  /**
+   * The call's `action.started`, or null when the journal has none for it.
+   * `invocation.idempotencyKey` is the key the executor was given.
+   */
+  started: { eventId: string; invocation: ActionInvocation } | null;
+  /**
+   * Every `action.completed` for the call, oldest first. A reconciled
+   * action has more than one.
+   */
+  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  /** The receipt that stands: the latest in `completions`, or null. */
+  receipt: ActionReceipt | null;
+  /**
+   * True when the gate denied the call. A denial is terminal: a later
+   * `allow` does not undo it.
+   */
+  denied: boolean;
+  /** Every tool result journaled for the call, oldest first. */
+  results: ToolCallResult[];
+  /**
+   * The result that stands: the latest in `results` that is not a
+   * placeholder, or null. It is the one the projected context shows.
+   */
+  result: ToolCallResult | null;
+  /** Where the call stands; see `ToolCallStatus`. */
+  status: ToolCallStatus;
+}
+
+/**
+ * Pairs every tool call in a journal with the facts recorded about it. A
+ * read-only projection: it writes nothing, and the loop does not use it, so
+ * it cannot change what the loop does.
+ *
+ * Returns one entry per issued call, in the order the calls were issued:
+ * by the journal position of the assistant message, then by the position of
+ * the `tool_call` block in it. A `tool_call` block needs a string `id` and
+ * `name` to count, as it does for the loop.
+ *
+ * Facts are attributed the way the loop's own crash repair attributes them
+ * (`inspectActionState()`), which is what makes a reused call id safe:
+ *
+ * - a decision or a request names a call id, and belongs to the latest call
+ *   issued with that id before it was journaled;
+ * - `action.started` and `action.completed` belong to the call their
+ *   invocation started under: the latest call with that id when the
+ *   invocation first appears;
+ * - a tool result that names its invocation (`metadata.invocationId`)
+ *   belongs to that invocation's call, even if the id has been issued again
+ *   since; a result that names none belongs to the latest call with its
+ *   `toolCallId`.
+ *
+ * An action whose call id was never issued by a message in `events` has no
+ * entry. Pass a whole journal, not a slice, or early facts are missed. The
+ * objects in the result are the events' own, not copies.
+ *
+ * ```ts
+ * for (const call of projectToolCalls(events)) {
+ *   if (call.status === "awaiting_authorization") ask(call.idempotencyKey);
+ * }
+ * ```
+ */
+export function projectToolCalls(events: JournalEvent[]): ToolCallFacts[] {
+  interface Draft extends Omit<ToolCallFacts, "receipt" | "result" | "status"> {
+    issued: boolean;
+    startedAny: boolean;
+    asked: boolean;
+  }
+  // Mirrors scanActionState(): the latest issuance per call id, with a
+  // placeholder for facts journaled before their call's message.
+  const latest = new Map<string, Draft>();
+  const issued: Draft[] = [];
+  const counts = new Map<string, number>();
+  const draftOf = (callId: string): Draft => {
+    let draft = latest.get(callId);
+    if (draft === undefined) {
+      draft = {
+        callId,
+        messageEventId: "",
+        messageId: "",
+        turnId: null,
+        ordinal: 1,
+        call: null as unknown as ToolCallBlock,
+        malformed: false,
+        stopReason: null,
+        idempotencyKey: "",
+        decisions: [],
+        requests: [],
+        openRequestEventId: null,
+        started: null,
+        completions: [],
+        results: [],
+        issued: false,
+        startedAny: false,
+        denied: false,
+        asked: false,
+      };
+      latest.set(callId, draft);
+    }
+    return draft;
+  };
+  let completedCall: {
+    turnId: string | null;
+    stopReason: string | null;
+  } | null = null;
+  const invocationDraft = new Map<string, Draft>();
+  const draftOfInvocation = (invocation: unknown): Draft | null => {
+    const candidate = record(invocation);
+    const invocationId = candidate?.invocationId;
+    if (typeof invocationId !== "string") return null;
+    const known = invocationDraft.get(invocationId);
+    if (known !== undefined) return known;
+    const callId = record(candidate!.call)?.id;
+    if (typeof callId !== "string") return null;
+    const draft = draftOf(callId);
+    draft.startedAny = true;
+    invocationDraft.set(invocationId, draft);
+    return draft;
+  };
+
+  for (const event of events) {
+    const data = eventRecord(event);
+    if (event.type === EVENT_TYPES.authorizationDecided) {
+      if (typeof data.callId !== "string") continue;
+      const draft = draftOf(data.callId);
+      const request = record(data.request);
+      if (
+        data.decision !== "allow" &&
+        data.decision !== "deny" &&
+        data.decision !== "ask"
+      ) {
+        continue;
+      }
+      draft.decisions.push({
+        eventId: event.id,
+        decision: data.decision,
+        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+        ...(typeof data.grant === "string" ? { grant: data.grant } : {}),
+        ...(request === null ? {} : { request }),
+        ...(typeof data.invocationId === "string"
+          ? { invocationId: data.invocationId }
+          : {}),
+        ...(typeof data.idempotencyKey === "string"
+          ? { idempotencyKey: data.idempotencyKey }
+          : {}),
+      });
+      if (data.decision === "ask") {
+        draft.asked = true;
+      } else {
+        draft.asked = false;
+        draft.openRequestEventId = null;
+        if (data.decision === "deny") draft.denied = true;
+      }
+    } else if (event.type === EVENT_TYPES.authorizationRequested) {
+      if (typeof data.callId !== "string") continue;
+      const draft = draftOf(data.callId);
+      const request = record(data.request);
+      draft.requests.push({
+        eventId: event.id,
+        ...(typeof data.decisionEventId === "string"
+          ? { decisionEventId: data.decisionEventId }
+          : {}),
+        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+        ...(request === null ? {} : { request }),
+      });
+      draft.openRequestEventId = event.id;
+    } else if (event.type === EVENT_TYPES.messageAppended) {
+      const message = record(data.message) as CanonicalMessage | null;
+      if (message === null || !Array.isArray(message.content)) continue;
+      const metadata = record(message.metadata);
+      const status =
+        typeof metadata?.status === "string" ? metadata.status : null;
+      const invocationId =
+        typeof metadata?.invocationId === "string"
+          ? metadata.invocationId
+          : null;
+      const issuedStopReason =
+        completedCall !== null && completedCall.turnId === event.turnId
+          ? completedCall.stopReason
+          : null;
+      if (message.role === "assistant") completedCall = null;
+      for (const candidate of message.content) {
+        const block = record(candidate);
+        if (
+          block?.type === "tool_call" &&
+          typeof block.id === "string" &&
+          typeof block.name === "string"
+        ) {
+          const ordinal = (counts.get(block.id) ?? 0) + 1;
+          counts.set(block.id, ordinal);
+          let draft = draftOf(block.id);
+          if (draft.issued) {
+            latest.delete(block.id);
+            draft = draftOf(block.id);
+          }
+          draft.issued = true;
+          draft.call = block as unknown as ToolCallBlock;
+          draft.messageEventId = event.id;
+          draft.messageId = typeof message.id === "string" ? message.id : "";
+          draft.turnId = event.turnId;
+          draft.ordinal = ordinal;
+          draft.malformed = typeof block.inputParseError === "string";
+          draft.stopReason = issuedStopReason;
+          draft.idempotencyKey = callIdempotencyKey(
+            event.sessionId,
+            block.id,
+            ordinal,
+          );
+          issued.push(draft);
+        }
+        if (
+          block?.type === "tool_result" &&
+          typeof block.toolCallId === "string"
+        ) {
+          const draft =
+            (invocationId === null
+              ? undefined
+              : invocationDraft.get(invocationId)) ?? draftOf(block.toolCallId);
+          draft.results.push({
+            eventId: event.id,
+            messageId: typeof message.id === "string" ? message.id : "",
+            block: block as unknown as ToolCallBlockResult,
+            status,
+            invocationId,
+            placeholder: status === AWAITING_AUTHORIZATION_STATUS,
+          });
+        }
+      }
+    } else if (event.type === EVENT_TYPES.modelCallCompleted) {
+      const stopReason = record(data.telemetry)?.stopReason;
+      completedCall =
+        typeof data.error === "string"
+          ? null
+          : {
+              turnId: event.turnId,
+              stopReason: typeof stopReason === "string" ? stopReason : null,
+            };
+    } else if (event.type === EVENT_TYPES.actionStarted) {
+      const draft = draftOfInvocation(data.invocation);
+      if (draft !== null && draft.started === null) {
+        draft.started = {
+          eventId: event.id,
+          invocation: data.invocation as ActionInvocation,
+        };
+      }
+    } else if (event.type === EVENT_TYPES.actionCompleted) {
+      const draft = draftOfInvocation(data.invocation);
+      const receipt = record(data.receipt);
+      if (draft !== null && typeof receipt?.invocationId === "string") {
+        draft.completions.push({
+          eventId: event.id,
+          receipt: receipt as unknown as ActionReceipt,
+        });
+      }
+    }
+  }
+
+  return issued.map((draft) => {
+    const { issued: _issued, startedAny, asked, ...facts } = draft;
+    const denied = facts.denied;
+    const receipt = facts.completions.at(-1)?.receipt ?? null;
+    const result =
+      [...facts.results].reverse().find((entry) => !entry.placeholder) ?? null;
+    const held = asked || facts.openRequestEventId !== null;
+    const status: ToolCallStatus = startedAny
+      ? (receipt?.status ?? "started")
+      : denied
+        ? "denied"
+        : result?.status === MALFORMED_CALL_STATUS
+          ? "malformed"
+          : result !== null
+            ? "answered"
+            : held
+              ? "awaiting_authorization"
+              : "unstarted";
+    return { ...facts, receipt, result, status };
+  });
+}
+
 const MODEL_STOP_REASONS: readonly string[] = [
   "end",
   "tool_use",
