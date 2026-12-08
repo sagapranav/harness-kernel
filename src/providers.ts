@@ -24,6 +24,24 @@ export interface NormalizeProviderOptions {
   latencyMs?: number;
   requestId?: string;
   preserveUnknownBlocks?: boolean;
+  /**
+   * Keep, on each content block, the provider's own block it was made from
+   * (`providerMetadata.raw`). Default true. The encoders use that copy to
+   * send a block back to its own provider as it came.
+   *
+   * With `false`, reasoning from `fromAnthropicMessage()` and
+   * `fromOpenAIResponse()` can no longer be sent back to its provider.
+   * `toAnthropicInput()` and `toOpenAIInput()` rebuild a thinking block or
+   * a reasoning item from this copy, or from the block's `details`, which
+   * only `fromOpenAIChatCompletion()` fills; they do not rebuild one from
+   * the canonical `text` and `signature`. Without the copy they leave the
+   * reasoning block out, with no error and no placeholder. Anthropic
+   * expects the thinking blocks of a tool-use turn back with the tool
+   * results when extended thinking is on, so such a request may be refused.
+   * Reasoning from Chat Completions is carried in `details` and is not
+   * affected. Set `false` only for transcripts that are not sent back to a
+   * model that reasons.
+   */
   preserveProviderMetadata?: boolean;
   /** Prefer this over inline raw responses when an ArtifactStore is available. */
   rawArtifact?: ArtifactRef;
@@ -60,6 +78,13 @@ export interface ProviderEncodeOptions {
    * sees a well-formed call and the tool result that answers it. Use it
    * with the loop's `recoverMalformedToolCalls`, which journals such calls
    * and gives each an error result.
+   *
+   * `"encode"` sends the whole unparsed text, as `{ raw }`, with every
+   * later request for as long as the message is in the context: a call cut
+   * off after thousands of tokens of arguments costs those tokens again on
+   * each turn. The encoders do not shorten it. A host that wants it smaller
+   * rewrites the call's `input` in the messages it passes to the encoder
+   * (a truncated `raw`, or `{}`), leaving the journal as it is.
    */
   malformedToolCalls?: "throw" | "encode";
 }
@@ -1209,6 +1234,13 @@ function assertCanonicalForEncoding(
  * Encodes canonical messages for OpenAI Responses API `input`. Unsupported
  * blocks fail loudly so provider input is never silently weakened, unless the
  * caller opts into explicit `unencodable: "describe"` downgrades.
+ *
+ * An assistant message that encodes to nothing is left out: one with no
+ * content blocks (a model call that was aborted before any output, or that
+ * ended with none), or with nothing but reasoning that cannot be sent back
+ * to this provider. Such a message has no tool call, so no tool result
+ * depends on it. The journal and the projection keep the message; only the
+ * provider input omits it.
  */
 export function toOpenAIInput(
   messages: CanonicalMessage[],
@@ -1503,6 +1535,14 @@ function assertBreakpointPlan(provider: string, lifetimes: CacheTtl[]): void {
  * Encodes canonical messages for Anthropic Messages API. With `cache` hints
  * the system prompt and the tail of the message list carry `cache_control`
  * breakpoints; without them the output is unchanged.
+ *
+ * An assistant message that encodes to nothing is left out: one with no
+ * content blocks (a model call that was aborted before any output, or that
+ * ended with none), or with nothing but reasoning that cannot be sent back
+ * to this provider. Such a message has no tool call, so no tool result
+ * depends on it. The journal and the projection keep the message; only the
+ * provider input omits it. A message of any other role that encodes to
+ * nothing is still rejected (`Anthropic messages cannot be empty`).
  */
 export function toAnthropicInput(
   messages: CanonicalMessage[],
@@ -1683,6 +1723,8 @@ export function toAnthropicInput(
       }
     }
     if (content.length === 0) {
+      // A reply with nothing to send back is left out; see the JSDoc.
+      if (source.role === "assistant") continue;
       throw new ProviderEncodingError(
         "anthropic",
         "message",
@@ -1763,6 +1805,14 @@ export function toAnthropicTools(
  * shape, which OpenRouter and most OpenAI-compatible endpoints accept.
  * Unsupported blocks fail loudly unless the caller opts into explicit
  * `unencodable: "describe"` downgrades.
+ *
+ * An assistant message with no content blocks is left out: a model call
+ * that was aborted before any output, or that ended with none. Such a
+ * message has no tool call, so no tool result depends on it. The journal
+ * and the projection keep the message; only the provider input omits it.
+ * An assistant message that has blocks and no text is still sent with
+ * `content: null`, as before, including one whose only block is reasoning
+ * that is not echoed.
  */
 export function toOpenAIChatInput(
   messages: CanonicalMessage[],
@@ -1892,6 +1942,8 @@ export function toOpenAIChatInput(
             );
         }
       }
+      // A reply with no content at all is left out; see the JSDoc.
+      if (source.content.length === 0) continue;
       wire.push({
         role: "assistant",
         content: text.length === 0 ? null : text.join("\n"),

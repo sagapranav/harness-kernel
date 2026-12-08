@@ -9,14 +9,14 @@ import { fileURLToPath } from "node:url";
 import {
   JournalConflictError,
   MemoryArtifactStore,
-  fixedRuntime,
-  userMessage,
   validateChain,
+  userMessage,
   type ArtifactRef,
   type ImmutableRunConfig,
   type JournalEvent,
   type LoopOutcome,
 } from "../src/index.js";
+import { fixedRuntime } from "../src/testing.js";
 import {
   FileArtifactStore,
   FileMailboxStore,

@@ -4,16 +4,14 @@ import {
   AWAITING_AUTHORIZATION_STATUS,
   DENIED_STATUS,
   EVENT_TYPES,
-  FIXED_RUNTIME_NOW,
   MALFORMED_CALL_STATUS,
   MemoryJournalStore,
   ModelCallError,
   OUTPUT_LIMIT_CONTINUATION_STATUS,
-  fixedRuntime,
   foldProjection,
+  isModelCallError,
   measureBudgetUsage,
   runAgentLoop,
-  scriptedModel,
   telemetryProjection,
   userMessage,
   type ActionExecutor,
@@ -26,14 +24,20 @@ import {
   type LoopMessageStatus,
   type LoopOutcome,
   type MalformedToolCallDescription,
+  type OutputLimitContinuationDescription,
   type RuntimeServices,
+} from "../src/index.js";
+import {
+  FIXED_RUNTIME_NOW,
+  fixedRuntime,
+  scriptedModel,
   type ScriptedModel,
   type ScriptedReplyInput,
-} from "../src/index.js";
+} from "../src/testing.js";
 
 // Contract tests for the small additions of 0.3.2 that are not guards of
-// their own: the exported status strings, the wording hook of
-// recoverMalformedToolCalls, the detail a thrown model call can carry, and
+// their own: the exported status strings, the `message` option of
+// recoverMalformedToolCalls and continueAfterOutputLimit, the detail a thrown model call can carry, and
 // the approval key on authorization events and outcomes.
 
 const config: ImmutableRunConfig = {
@@ -91,7 +95,7 @@ async function harness(
       };
     },
   };
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   const events = () => journal.read(sessionId);
   return {
     runtime,
@@ -289,7 +293,7 @@ test("a host can word the result of a malformed call; the default text is unchan
   assert.equal(worded.ran.length, 0);
 });
 
-test("a wording hook that fails ends the run failed before any call of the turn runs", async () => {
+test("a wording function that fails ends the run failed with the malformed call answered in the default text", async () => {
   const turn = {
     toolCalls: [{ id: "call-ok", name: "beta" }, ...CUT_CALL.toolCalls],
     stopReason: "length" as const,
@@ -313,96 +317,103 @@ test("a wording hook that fails ends the run failed before any call of the turn 
       "recoverMalformedToolCalls.message returned an invalid text for tool call call-cut (alpha): it must be a non-empty string",
     ],
   ] as const) {
-    const h = await harness(`malformed-hook-${label}`, [turn, "done"]);
-    const gated: string[] = [];
-    const authorizeAction: AgentLoopOptions["authorizeAction"] = async (
-      invocation,
-    ) => {
-      gated.push(invocation.call.id);
-      return { decision: "allow" };
-    };
-    assert.deepEqual(
-      await h.run({ recoverMalformedToolCalls: { message }, authorizeAction }),
-      { status: "failed", turns: 1, error: problem },
-    );
-    // Nothing of the turn ran or was even shown to the gate.
-    assert.deepEqual(gated, []);
-    assert.equal(h.ran.length, 0);
-    const types = (await h.events()).map((event) => event.type);
-    assert.deepEqual(types.slice(-3), [
-      "model.call.completed",
-      "message.appended",
-      "run.completed",
-    ]);
+    for (const resume of ["with the option", "without the option"] as const) {
+      const h = await harness(`malformed-hook-${label}`, [turn, "done"]);
+      const gated: string[] = [];
+      const authorizeAction: AgentLoopOptions["authorizeAction"] = async (
+        invocation,
+      ) => {
+        gated.push(invocation.call.id);
+        return { decision: "allow" };
+      };
+      assert.deepEqual(
+        await h.run({
+          recoverMalformedToolCalls: { message },
+          authorizeAction,
+        }),
+        { status: "failed", turns: 1, error: problem },
+      );
+      // No call of the turn ran or was shown to the gate. The malformed
+      // call has its result all the same, in the default text: left
+      // unanswered, a later run without the option would execute it.
+      assert.deepEqual(gated, []);
+      assert.equal(h.ran.length, 0);
+      const types = (await h.events()).map((event) => event.type);
+      assert.deepEqual(types.slice(-4), [
+        "model.call.completed",
+        "message.appended",
+        "message.appended",
+        "run.completed",
+      ]);
+      const answered = (await h.messages()).at(-1)!;
+      assert.equal(answered.metadata?.status, MALFORMED_CALL_STATUS);
+      assert.equal(textOf(answered), DEFAULT_MALFORMED_TEXT);
 
-    // The failure is the crash table's "journal ends after the assistant
-    // message" row. A later run repairs it, and a hook that still fails
-    // fails again without running the sibling call.
-    assert.deepEqual(
-      await h.run({ recoverMalformedToolCalls: { message }, authorizeAction }),
-      { status: "failed", turns: 0, error: problem },
-    );
-    assert.equal(h.ran.length, 0);
-    const repaired: MalformedToolCallDescription[] = [];
-    assert.deepEqual(
-      await h.run({
-        authorizeAction,
-        recoverMalformedToolCalls: {
-          message: (description) => {
-            repaired.push(description);
-            return "send it again";
-          },
-        },
-      }),
-      { status: "completed", turns: 1 },
-    );
-    // Crash repair reads the stop reason from the journal.
-    assert.equal(repaired.length, 1);
-    assert.equal(repaired[0]!.stopReason, "length");
-    assert.deepEqual(gated, ["call-ok"]);
-    assert.deepEqual(
-      h.ran.map((invocation) => invocation.call.id),
-      ["call-ok"],
-    );
-    const results = (await h.messages()).filter(
-      (candidate) => candidate.role === "tool",
-    );
-    assert.deepEqual(
-      results.map((result) => [result.metadata?.status, textOf(result)]),
-      [
-        ["succeeded", "ran beta"],
-        ["malformed_call", "send it again"],
-      ],
-    );
+      // The next run finds one call left: the well-formed one. It is
+      // authorized and executed whether or not the option is still set, the
+      // function is not asked again, and the malformed call never runs.
+      let asked = 0;
+      assert.deepEqual(
+        await h.run({
+          authorizeAction,
+          ...(resume === "with the option"
+            ? {
+                recoverMalformedToolCalls: {
+                  message: () => {
+                    asked += 1;
+                    return "send it again";
+                  },
+                },
+              }
+            : {}),
+        }),
+        { status: "completed", turns: 1 },
+      );
+      assert.equal(asked, 0);
+      assert.deepEqual(gated, ["call-ok"]);
+      assert.deepEqual(
+        h.ran.map((invocation) => invocation.call.id),
+        ["call-ok"],
+      );
+      // The malformed call's result was written first, so here the two
+      // results are not in source order; each still names its own call.
+      const results = (await h.messages()).filter(
+        (candidate) => candidate.role === "tool",
+      );
+      assert.deepEqual(
+        results.map((result) => [result.metadata?.status, textOf(result)]),
+        [
+          ["malformed_call", DEFAULT_MALFORMED_TEXT],
+          ["succeeded", "ran beta"],
+        ],
+      );
+      assert.deepEqual(
+        results.map(
+          (result) => (result.content[0] as { toolCallId: string }).toolCallId,
+        ),
+        ["call-cut", "call-ok"],
+      );
+    }
   }
 });
 
 test("a message option of the wrong kind is rejected before anything is journaled", async () => {
   const h = await harness("malformed-option", [CUT_CALL]);
   const before = await h.events();
-  await assert.rejects(
-    h.run({
-      recoverMalformedToolCalls: {
-        message: "fixed text",
-      } as unknown as AgentLoopOptions["recoverMalformedToolCalls"],
-    }),
-    {
-      name: "TypeError",
-      message: "recoverMalformedToolCalls.message must be a function",
-    },
-  );
-  // The continuation's message is a fixed text, as before.
-  await assert.rejects(
-    h.run({
-      continueAfterOutputLimit: {
-        message: () => "go on",
-      } as unknown as AgentLoopOptions["continueAfterOutputLimit"],
-    }),
-    {
-      name: "TypeError",
-      message: "continueAfterOutputLimit.message must be a non-empty string",
-    },
-  );
+  for (const option of [
+    "recoverMalformedToolCalls",
+    "continueAfterOutputLimit",
+  ] as const) {
+    for (const message of ["", 7, null, { text: "x" }]) {
+      await assert.rejects(
+        h.run({ [option]: { message } } as unknown as AgentLoopOptions),
+        {
+          name: "TypeError",
+          message: `${option}.message must be a non-empty string or a function`,
+        },
+      );
+    }
+  }
   await assert.rejects(
     h.run({
       recoverMalformedToolCalls: {
@@ -416,6 +427,178 @@ test("a message option of the wrong kind is rejected before anything is journale
   );
   assert.deepEqual(await h.events(), before);
   assert.equal(h.model.seen.length, 0);
+});
+
+test("a fixed text words the result of every malformed call", async () => {
+  const turn = {
+    toolCalls: [
+      ...CUT_CALL.toolCalls,
+      { ...CUT_CALL.toolCalls[0]!, id: "call-cut-2", name: "beta" },
+    ],
+    stopReason: "length" as const,
+  };
+  const fixed = "That call was cut off. Send it again in smaller parts.";
+  const h = await harness("malformed-fixed", [turn, "done"]);
+  assert.deepEqual(
+    await h.run({ recoverMalformedToolCalls: { message: fixed } }),
+    { status: "completed", turns: 2 },
+  );
+  const results = (await h.messages()).filter(
+    (message) => message.role === "tool",
+  );
+  assert.deepEqual(results.map(textOf), [fixed, fixed]);
+  // Only the text is the host's: the result is the same error result.
+  assert.deepEqual(results[1]!.metadata, {
+    status: "malformed_call",
+    parseError: PARSE_ERROR,
+    stopReason: "length",
+  });
+  assert.equal(h.ran.length, 0);
+});
+
+const CUT_ANSWER = { text: "a long answer", stopReason: "length" as const };
+
+test("a function words the continuation request from the cut-off answer and the count", async () => {
+  const asked: OutputLimitContinuationDescription[] = [];
+  const message = (cutOff: OutputLimitContinuationDescription): string => {
+    asked.push(structuredClone(cutOff));
+    // The function gets a copy: editing it changes nothing journaled.
+    cutOff.message.content = [];
+    return `Continue (request ${cutOff.consecutive}).`;
+  };
+  const h = await harness("continuation-function", [
+    CUT_CALL,
+    CUT_ANSWER,
+    { text: "and more", stopReason: "length" },
+    "the end",
+  ]);
+  assert.deepEqual(
+    await h.run({
+      recoverMalformedToolCalls: true,
+      continueAfterOutputLimit: { message },
+    }),
+    { status: "completed", turns: 4 },
+  );
+  const messages = await h.messages();
+  const requests = messages.filter(
+    (candidate) =>
+      candidate.metadata?.status === OUTPUT_LIMIT_CONTINUATION_STATUS,
+  );
+  // The count is the one `maxConsecutive` bounds: the malformed turn before
+  // the first cut-off answer is part of the same streak.
+  assert.deepEqual(requests.map(textOf), [
+    "Continue (request 2).",
+    "Continue (request 3).",
+  ]);
+  assert.deepEqual(
+    asked.map((description) => [
+      description.consecutive,
+      description.message.role,
+      textOf(description.message),
+    ]),
+    [
+      [2, "assistant", "a long answer"],
+      [3, "assistant", "and more"],
+    ],
+  );
+  const cutOff = messages.find(
+    (candidate) => candidate.id === asked[0]!.message.id,
+  );
+  assert.deepEqual(asked[0]!.message, cutOff);
+  assert.equal(requests[0]!.metadata?.continuesMessageId, cutOff!.id);
+
+  // An answer an earlier run left cut off is worded the same way, by the
+  // run that continues it.
+  const later = await harness("continuation-function-later", [
+    CUT_ANSWER,
+    "the end",
+  ]);
+  assert.equal((await later.run()).status, "checkpointed");
+  asked.length = 0;
+  assert.deepEqual(await later.run({ continueAfterOutputLimit: { message } }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.deepEqual(
+    asked.map((description) => [
+      description.consecutive,
+      textOf(description.message),
+    ]),
+    [[1, "a long answer"]],
+  );
+  assert.equal(
+    textOf(
+      (await later.messages()).find(
+        (candidate) =>
+          candidate.metadata?.status === OUTPUT_LIMIT_CONTINUATION_STATUS,
+      ),
+    ),
+    "Continue (request 1).",
+  );
+});
+
+test("a continuation function that fails ends the run failed with no request appended, and the next run asks again", async () => {
+  for (const [label, message, problem] of [
+    [
+      "throws",
+      () => {
+        throw new Error("template missing");
+      },
+      "continueAfterOutputLimit.message failed: template missing",
+    ],
+    [
+      "empty",
+      () => "",
+      "continueAfterOutputLimit.message returned an invalid text: it must be a non-empty string",
+    ],
+    [
+      "not-a-string",
+      () => 7 as unknown as string,
+      "continueAfterOutputLimit.message returned an invalid text: it must be a non-empty string",
+    ],
+  ] as const) {
+    const h = await harness(`continuation-fails-${label}`, [
+      CUT_ANSWER,
+      "the end",
+    ]);
+    assert.deepEqual(await h.run({ continueAfterOutputLimit: { message } }), {
+      status: "failed",
+      turns: 1,
+      error: problem,
+    });
+    const types = async () => (await h.events()).map((event) => event.type);
+    assert.deepEqual((await types()).slice(-3), [
+      "model.call.completed",
+      "message.appended",
+      "run.completed",
+    ]);
+    // A function that still fails does so again, before any model call.
+    assert.deepEqual(await h.run({ continueAfterOutputLimit: { message } }), {
+      status: "failed",
+      turns: 0,
+      error: problem,
+    });
+    assert.equal(h.model.seen.length, 1);
+    assert.deepEqual((await types()).slice(-2), [
+      "run.completed",
+      "run.completed",
+    ]);
+    // One that works is asked about the same answer, as the first request.
+    const asked: number[] = [];
+    assert.deepEqual(
+      await h.run({
+        continueAfterOutputLimit: {
+          message: ({ consecutive }) => {
+            asked.push(consecutive);
+            return "Go on.";
+          },
+        },
+      }),
+      { status: "completed", turns: 1 },
+    );
+    assert.deepEqual(asked, [1]);
+    assert.equal(textOf(h.model.seen[1]!.at(-1)), "Go on.");
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -767,6 +950,165 @@ test("a ModelCallError journals its detail, latency and telemetry under failure"
   });
 });
 
+test("a detail property left undefined is journaled as absent, and what is not JSON is still refused", async () => {
+  class Status {
+    code = 503;
+  }
+  const circular: Record<string, unknown> = { kind: undefined };
+  circular.self = circular;
+  const details: unknown[] = [
+    // The natural way to write an optional field.
+    { kind: "http", httpStatus: undefined },
+    {
+      kind: "stream_cut",
+      response: { status: 200, retryAfter: undefined },
+      chunks: [{ bytes: 10, note: undefined }],
+    },
+    // Still not JSON, whatever else the object holds.
+    { kind: "http", parse: () => 1, httpStatus: undefined },
+    { kind: "http", at: 10n },
+    { kind: "http", headers: [undefined] },
+    { kind: "http", status: new Status() },
+    circular,
+    Object.defineProperty({ kind: "http" }, "status", {
+      get: () => 503,
+      enumerable: true,
+    }),
+  ];
+  const h = await harness("thrown-undefined", [
+    ...details.map((detail) => ({
+      throws: new ModelCallError("failed", {
+        detail,
+        // The same rule for a telemetry field the kernel does not know.
+        telemetry: { region: { name: "eu", zone: undefined } } as never,
+      }),
+    })),
+    "done",
+  ]);
+  assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
+    status: "completed",
+    turns: 1,
+  });
+  const failures = completions(await h.events())
+    .slice(0, details.length)
+    .map((data) => data.failure as { detail?: unknown; invalid?: string[] });
+  for (const failure of failures) {
+    assert.deepEqual((failure as { telemetry?: unknown }).telemetry, {
+      region: { name: "eu" },
+    });
+  }
+  assert.deepEqual(
+    failures.map((failure) => [failure.detail, failure.invalid]),
+    [
+      [{ kind: "http" }, undefined],
+      [
+        {
+          kind: "stream_cut",
+          response: { status: 200 },
+          chunks: [{ bytes: 10 }],
+        },
+        undefined,
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.parse is not JSON-serializable"],
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.at is not JSON-serializable"],
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.headers[0] is not JSON-serializable"],
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.status must be a plain object"],
+      ],
+      [undefined, ["detail is not durable JSON: $.self contains a cycle"]],
+      [
+        undefined,
+        [
+          "detail is not durable JSON: $.status must be an enumerable data property",
+        ],
+      ],
+    ],
+  );
+  // The detail on the error object itself is the host's, untouched.
+  assert.deepEqual(details[0], { kind: "http", httpStatus: undefined });
+});
+
+test("a ModelCallError from another copy of the kernel is recognised by its mark, not by instanceof", async () => {
+  // A second copy of the kernel in one process: the same module loaded
+  // under another URL, as a duplicate in node_modules would be.
+  const specifier = "../src/loop.js?second-copy";
+  const second = (await import(specifier)) as typeof import("../src/loop.js");
+  assert.notEqual(second.ModelCallError, ModelCallError);
+  const foreign = new second.ModelCallError("rate limited", {
+    detail: { httpStatus: 429 },
+    telemetry: { requestId: "req_other_copy" },
+  });
+  assert.equal(foreign instanceof ModelCallError, false);
+  assert.equal(isModelCallError(foreign), true);
+  assert.equal(second.isModelCallError(new ModelCallError("x")), true);
+  assert.equal(isModelCallError(new ModelCallError("x")), true);
+  // A subclass, and any error that carries the mark.
+  class Throttled extends ModelCallError {}
+  assert.equal(isModelCallError(new Throttled("x")), true);
+  const lookAlike = Object.assign(new Error("from elsewhere"), {
+    [Symbol.for("@sagapranav/harness-kernel/ModelCallError")]: true,
+    detail: { httpStatus: 500 },
+  });
+  assert.equal(isModelCallError(lookAlike), true);
+  // Everything else is not one, and nothing makes the check throw.
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  for (const other of [
+    new Error("plain"),
+    { name: "ModelCallError", message: "named like one" },
+    null,
+    undefined,
+    "ModelCallError",
+    proxy,
+  ]) {
+    assert.equal(isModelCallError(other), false);
+  }
+
+  // The loop journals the foreign error's failure, and the retry hook can
+  // tell what it is the same way.
+  const seen: boolean[] = [];
+  const h = await harness("thrown-foreign", [
+    { throws: foreign },
+    { throws: lookAlike },
+    "done",
+  ]);
+  assert.deepEqual(
+    await h.run({
+      modelRetryDelayMs: (error) => {
+        seen.push(isModelCallError(error));
+        return 0;
+      },
+    }),
+    { status: "completed", turns: 1 },
+  );
+  assert.deepEqual(seen, [true, true]);
+  assert.deepEqual(
+    completions(await h.events())
+      .slice(0, 2)
+      .map((data) => [data.error, data.failure]),
+    [
+      [
+        "rate limited",
+        {
+          detail: { httpStatus: 429 },
+          telemetry: { requestId: "req_other_copy" },
+        },
+      ],
+      ["from elsewhere", { detail: { httpStatus: 500 } }],
+    ],
+  );
+});
+
 test("a ModelCallError field that cannot be journaled is left out and named, and the run goes on", async () => {
   const circular: Record<string, unknown> = {};
   circular.self = circular;
@@ -798,7 +1140,7 @@ test("a ModelCallError field that cannot be journaled is left out and named, and
         telemetry: "fast" as unknown as { costUsd: number },
       }),
     },
-    "done",
+    { text: "done", costUsd: 0 },
   ]);
   assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
     status: "completed",
@@ -819,20 +1161,138 @@ test("a ModelCallError field that cannot be journaled is left out and named, and
         "latencyMs must be a non-negative finite number",
         "telemetry costUsd must be a non-negative finite number",
       ],
+      unpriced: "telemetry costUsd must be a non-negative finite number",
     },
     {
       invalid: [
         "detail is not durable JSON: $.self contains a cycle",
         "telemetry outputTokens must be a non-negative safe integer",
       ],
+      unpriced:
+        "telemetry outputTokens must be a non-negative safe integer, and no costUsd was given",
     },
-    { invalid: ["telemetry must be an object"] },
+    {
+      invalid: ["telemetry must be an object"],
+      unpriced: "telemetry must be an object",
+    },
   ]);
-  // Only the valid cost was counted.
-  assert.equal(measureBudgetUsage(await h.events()).costUsd, 0.5);
+  // The valid cost was counted. The three calls whose cost cannot be read
+  // are unpriced, not free, for the budget and the projection alike.
+  const usage = measureBudgetUsage(await h.events());
+  assert.equal(usage.costUsd, 0.5);
+  const ids = (await h.events())
+    .filter((event) => event.type === EVENT_TYPES.modelCallCompleted)
+    .map((event) => event.id);
+  assert.deepEqual(usage.unpriced, [
+    {
+      eventId: ids[1],
+      reason:
+        "it threw a ModelCallError whose cost cannot be read (telemetry costUsd must be a non-negative finite number)",
+    },
+    {
+      eventId: ids[2],
+      reason:
+        "it threw a ModelCallError whose cost cannot be read (telemetry outputTokens must be a non-negative safe integer, and no costUsd was given)",
+    },
+    {
+      eventId: ids[3],
+      reason:
+        "it threw a ModelCallError whose cost cannot be read (telemetry must be an object)",
+    },
+  ]);
+  const { state } = foldProjection(
+    "thrown-invalid",
+    await h.events(),
+    telemetryProjection,
+  );
+  assert.equal(state.costUsd, 0.5);
+  assert.equal(state.unpricedModelCalls, 3);
+  assert.equal(state.thrownModelCalls, 4);
 });
 
-test("a thrown call is free unless its ModelCallError reports a cost, and the projection agrees", async () => {
+test("one bad figure in a ModelCallError's telemetry does not cost the rest", async () => {
+  const throwing = {
+    get costUsd(): number {
+      throw new Error("no price table");
+    },
+    usage: { inputTokens: 5 },
+  };
+  const h = await harness("thrown-fields", [
+    {
+      // A fractional count beside a valid cost: the cost stands.
+      throws: new ModelCallError("one bad figure", {
+        telemetry: {
+          costUsd: 5,
+          requestId: "req_1",
+          servedModel: 7 as unknown as string,
+          usage: { inputTokens: 1000, outputTokens: 12.5 },
+        },
+      }),
+    },
+    {
+      // latencyMs is not a telemetry field of a failure; it is never kept.
+      throws: new ModelCallError("latency in the wrong place", {
+        telemetry: {
+          latencyMs: 900,
+          providerMetadata: { region: "eu" },
+          usage: { cacheWrites: 4n, cacheReadTokens: 3 },
+        } as never,
+      }),
+    },
+    {
+      // A field that throws when read is that field's problem only.
+      throws: new ModelCallError("a getter throws", { telemetry: throwing }),
+    },
+    { text: "done", costUsd: 0 },
+  ]);
+  assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
+    status: "completed",
+    turns: 1,
+  });
+  const failures = completions(await h.events())
+    .slice(0, 3)
+    .map((data) => data.failure);
+  assert.deepEqual(failures, [
+    {
+      telemetry: {
+        costUsd: 5,
+        requestId: "req_1",
+        usage: { inputTokens: 1000 },
+      },
+      invalid: [
+        "telemetry servedModel must be a string",
+        "telemetry outputTokens must be a non-negative safe integer",
+      ],
+    },
+    {
+      telemetry: {
+        providerMetadata: { region: "eu" },
+        usage: { cacheReadTokens: 3 },
+      },
+      invalid: [
+        "telemetry latencyMs is not read; give latencyMs on the error itself",
+        "telemetry usage.cacheWrites is not durable JSON: $ is not JSON-serializable",
+      ],
+    },
+    {
+      telemetry: { usage: { inputTokens: 5 } },
+      invalid: ["telemetry costUsd could not be read: no price table"],
+      unpriced: "telemetry costUsd could not be read: no price table",
+    },
+  ]);
+  const usage = measureBudgetUsage(await h.events());
+  assert.equal(usage.costUsd, 5);
+  // The second reported tokens and no cost; the third a cost nobody can read.
+  assert.deepEqual(
+    usage.unpriced.map((entry) => entry.reason),
+    [
+      "it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied",
+      "it threw a ModelCallError whose cost cannot be read (telemetry costUsd could not be read: no price table)",
+    ],
+  );
+});
+
+test("a thrown call is free unless its ModelCallError says what it consumed, and the projection agrees", async () => {
   const billed = (costUsd: number | undefined, outputTokens = 100) =>
     new ModelCallError("stream cut", {
       latencyMs: 2_000,
@@ -867,6 +1327,7 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   };
 
   // A reported cost is counted by both, and the call is still a thrown one.
+  // Tokens reported with no cost are a call that may have been billed.
   const priced = await harness("thrown-cost", [
     { throws: billed(0.25) },
     { throws: billed(undefined, 40) },
@@ -876,8 +1337,10 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   const summary = agree("thrown-cost", await priced.events());
   assert.equal(summary.version, 4);
   assert.equal(summary.state.costUsd, 0.75);
-  assert.equal(summary.state.unpricedModelCalls, 0);
+  // The unpriced thrown call is in both counts.
+  assert.equal(summary.state.unpricedModelCalls, 1);
   assert.equal(summary.state.thrownModelCalls, 2);
+  assert.equal(summary.state.lastModelCallThrown, false);
   assert.equal(summary.state.modelCalls, 3);
   assert.equal(summary.state.stopReasons.error, 2);
   // What the two failures reported is in the sums.
@@ -885,14 +1348,43 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   assert.equal(summary.state.outputTokens, 100 + 40 + 2);
   assert.equal(summary.state.reasoningTokens, 14);
   assert.equal(summary.state.latencyMs, 4_000);
+  const unpricedEvent = (await priced.events()).filter(
+    (event) => event.type === EVENT_TYPES.modelCallCompleted,
+  )[1]!;
   assert.deepEqual(measureBudgetUsage(await priced.events()), {
     costUsd: 0.75,
     tokens: 1000 + 100 + 1000 + 40 + 10 + 2,
     actions: 0,
     modelCalls: 3,
     modelCallsStarted: 3,
-    unpriced: [],
+    unpriced: [
+      {
+        eventId: unpricedEvent.id,
+        reason:
+          "it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied",
+      },
+    ],
   });
+  // With a pricing hook the same call is priced: the hook is given the
+  // placeholder telemetry overlaid with what the error reported.
+  const asked: unknown[] = [];
+  const hooked = measureBudgetUsage(await priced.events(), {
+    priceModelCall: (telemetry) => {
+      asked.push(telemetry);
+      return (telemetry.usage.inputTokens + telemetry.usage.outputTokens) / 1e4;
+    },
+  });
+  assert.deepEqual(asked, [
+    {
+      provider: "test",
+      model: "test-model",
+      latencyMs: 2_000,
+      stopReason: "error",
+      usage: { inputTokens: 1000, outputTokens: 40, reasoningTokens: 7 },
+    },
+  ]);
+  assert.equal(hooked.costUsd, 0.75 + 0.104);
+  assert.deepEqual(hooked.unpriced, []);
 
   // A cost budget is stopped by what failed calls reported...
   const capped = await harness("thrown-cost-capped", [
@@ -912,32 +1404,231 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   assert.equal(capped.model.seen.length, 2);
   agree("thrown-cost-capped", await capped.events());
 
-  // ...and is not failed by one that reports none: it stays free.
+  // ...by tokens a failed call reported with no cost, once priced...
+  const pricedByHook = await harness("thrown-usage-priced", [
+    { throws: billed(undefined, 4096) },
+    "never reached",
+  ]);
+  const withHook = {
+    maxCostUsd: 1,
+    priceModelCall: () => 5.04,
+  };
+  assert.equal((await pricedByHook.run({ budget: withHook })).status, "failed");
+  assert.deepEqual(await pricedByHook.run({ budget: withHook }), {
+    status: "limited",
+    turns: 0,
+    limit: 1,
+    kind: "cost",
+  });
+  assert.equal(pricedByHook.model.seen.length, 1);
+
+  // ...and cannot be enforced when nobody can say what those tokens cost:
+  // unknown is never counted as zero.
+  for (const [name, error] of [
+    ["thrown-usage-unpriced", billed(undefined)],
+    ["thrown-cost-unreadable", billed(Number.NaN)],
+  ] as const) {
+    const unknown = await harness(name, [{ throws: error }, "never reached"]);
+    // The unreadable cost is unpriced even with a hook; usage alone is
+    // unpriced only without one.
+    const bound =
+      name === "thrown-cost-unreadable" ? withHook : { maxCostUsd: 1 };
+    assert.equal((await unknown.run({ budget: bound })).status, "failed");
+    const again = await unknown.run({ budget: bound });
+    assert.equal(again.status, "failed");
+    assert.match(
+      (again as { error: string }).error,
+      name === "thrown-cost-unreadable"
+        ? /^budget\.maxCostUsd cannot be enforced: the cost of model call \S+ is unknown \(it threw a ModelCallError whose cost cannot be read \(telemetry costUsd must be a non-negative finite number\)\)$/
+        : /^budget\.maxCostUsd cannot be enforced: the cost of model call \S+ is unknown \(it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied\)$/,
+    );
+    assert.equal(unknown.model.seen.length, 1);
+    agree(name, await unknown.events());
+  }
+
+  // A ModelCallError that reports no cost and no tokens is free, as a
+  // plain throw is: nothing says the call consumed anything.
   const free = await harness("thrown-free", [
-    { throws: billed(undefined) },
+    { throws: new ModelCallError("no telemetry") },
+    {
+      throws: new ModelCallError("an id only", {
+        telemetry: { requestId: "r" },
+      }),
+    },
+    {
+      throws: new ModelCallError("zeros", {
+        telemetry: { usage: { inputTokens: 0, outputTokens: 0 } },
+      }),
+    },
+    { throws: new Error("plain") },
     { text: "done", costUsd: 0.1 },
   ]);
   assert.deepEqual(await free.run({ ...retry, budget: { maxCostUsd: 1 } }), {
     status: "completed",
     turns: 1,
   });
-  assert.equal(agree("thrown-free", await free.events()).state.costUsd, 0.1);
+  const freeSummary = agree("thrown-free", await free.events());
+  assert.equal(freeSummary.state.costUsd, 0.1);
+  assert.equal(freeSummary.state.unpricedModelCalls, 0);
+  assert.equal(freeSummary.state.thrownModelCalls, 4);
 
-  // Reported tokens count toward a token budget.
+  // Reported tokens count toward a token budget, and the retry that would
+  // follow is not made once the bound is reached.
   const tokens = await harness("thrown-tokens", [
     { throws: billed(undefined, 500) },
-    { text: "done", costUsd: 0 },
     "never reached",
   ]);
   assert.deepEqual(
     await tokens.run({ ...retry, budget: { maxTokens: 1500 } }),
+    { status: "limited", turns: 1, limit: 1500, kind: "tokens" },
+  );
+  assert.equal(tokens.model.seen.length, 1);
+  agree("thrown-tokens", await tokens.events());
+});
+
+test("the budget is checked before each retry of a model call", async () => {
+  const billed = () =>
+    new ModelCallError("stream cut", {
+      telemetry: {
+        costUsd: 2,
+        usage: { inputTokens: 1000, outputTokens: 4096 },
+      },
+    });
+  const exceeded = async (h: Harness) =>
+    (await h.events())
+      .filter((event) => event.type === EVENT_TYPES.budgetExceeded)
+      .map((event) => event.data);
+
+  // Every attempt fails and is billed; the host would retry five times.
+  const attempts: number[] = [];
+  const waits: number[] = [];
+  const cost = await harness("retry-cost", [
+    { throws: billed() },
+    { throws: billed() },
+    { throws: billed() },
+  ]);
+  assert.deepEqual(
+    await cost.run({
+      budget: { maxCostUsd: 1, maxTokens: 100, maxModelCalls: 2 },
+      modelRetryDelayMs: (_error, attempt) => {
+        attempts.push(attempt);
+        return attempt < 6 ? 0 : null;
+      },
+    }),
+    // The turn that was under way is counted.
+    { status: "limited", turns: 1, limit: 1, kind: "cost" },
+  );
+  // One call was made: its cost reached the bound, so no retry started.
+  assert.equal(cost.model.seen.length, 1);
+  assert.deepEqual(attempts, [1]);
+  assert.deepEqual(await exceeded(cost), [
+    {
+      kind: "cost",
+      limit: 1,
+      measured: 2,
+      scope: "session",
+      usage: {
+        costUsd: 2,
+        tokens: 5096,
+        actions: 0,
+        modelCalls: 1,
+        modelCallsStarted: 1,
+      },
+    },
+  ]);
+  assert.deepEqual(
+    (await cost.events()).slice(-3).map((event) => event.type),
+    ["model.call.completed", "budget.exceeded", "run.completed"],
+  );
+
+  // A bound on model calls counts each attempt.
+  const calls = await harness("retry-calls", [
+    { throws: new Error("down") },
+    { throws: new Error("down") },
+    { throws: new Error("down") },
+  ]);
+  assert.deepEqual(
+    await calls.run({
+      budget: { maxModelCalls: 2 },
+      modelRetryDelayMs: () => 0,
+    }),
+    { status: "limited", turns: 1, limit: 2, kind: "model_calls" },
+  );
+  assert.equal(calls.model.seen.length, 2);
+
+  // A retry that the budget stops is not waited for.
+  const waited = await harness("retry-wait", [
+    { throws: billed() },
+    "never reached",
+  ]);
+  const before = Date.now();
+  assert.equal(
+    (
+      await waited.run({
+        budget: { maxCostUsd: 1 },
+        modelRetryDelayMs: () => {
+          waits.push(60_000);
+          return 60_000;
+        },
+      })
+    ).status,
+    "limited",
+  );
+  assert.deepEqual(waits, [60_000]);
+  assert.ok(Date.now() - before < 5_000);
+
+  // A failed attempt whose cost is unknown stops a cost budget the same
+  // way a turn boundary does: it cannot be enforced.
+  const unknown = await harness("retry-unpriced", [
+    {
+      throws: new ModelCallError("stream cut", {
+        telemetry: { usage: { outputTokens: 4096 } },
+      }),
+    },
+    "never reached",
+  ]);
+  const stopped = await unknown.run({
+    budget: { maxCostUsd: 1 },
+    modelRetryDelayMs: () => 0,
+  });
+  assert.equal(stopped.status, "failed");
+  assert.equal(stopped.turns, 1);
+  assert.match(
+    (stopped as { error: string }).error,
+    /^budget\.maxCostUsd cannot be enforced: the cost of model call \S+ is unknown/,
+  );
+  assert.equal(unknown.model.seen.length, 1);
+
+  // The host that does not retry gets the failure, not a limit.
+  const noRetry = await harness("retry-none", [{ throws: billed() }]);
+  assert.deepEqual(await noRetry.run({ budget: { maxCostUsd: 1 } }), {
+    status: "failed",
+    turns: 1,
+    error: "stream cut",
+  });
+  assert.deepEqual(await exceeded(noRetry), []);
+});
+
+test("a thrown call that reports nothing is retried under a budget exactly as without one", async () => {
+  // What 0.3.1 could bound (cost, tokens, actions) a plain thrown call
+  // never adds to, so the check before a retry cannot fire for it: the
+  // journal is the one written with no budget at all.
+  const script = (): ScriptedReplyInput[] => [
+    { throws: new Error("down") },
+    { throws: "still down" },
+    { text: "up", costUsd: 0.25, usage: { inputTokens: 40, outputTokens: 2 } },
+  ];
+  const plain = await harness("retry-same", script());
+  const bounded = await harness("retry-same", script());
+  const retry = { modelRetryDelayMs: () => 0 };
+  assert.deepEqual(await plain.run(retry), { status: "completed", turns: 1 });
+  assert.deepEqual(
+    await bounded.run({
+      ...retry,
+      budget: { maxCostUsd: 0.25, maxTokens: 42, maxActions: 1 },
+    }),
     { status: "completed", turns: 1 },
   );
-  assert.deepEqual(await tokens.run({ budget: { maxTokens: 1500 } }), {
-    status: "limited",
-    turns: 0,
-    limit: 1500,
-    kind: "tokens",
-  });
-  agree("thrown-tokens", await tokens.events());
+  assert.deepEqual(await bounded.events(), await plain.events());
+  assert.equal(bounded.model.seen.length, 3);
 });

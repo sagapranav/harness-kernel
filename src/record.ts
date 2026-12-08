@@ -491,6 +491,16 @@ export interface EvaluationSummary {
    * The latest `evaluated` record of each evaluator, keyed by evaluator id.
    * A later abstention does not replace it: failing to re-run a check does
    * not withdraw what the check last found.
+   *
+   * The key is `evaluator.id` alone, whatever the record's `kind` or
+   * `version`. Two evaluators that share an id are one evaluator here: the
+   * later `evaluated` record replaces the earlier, so a model judge that
+   * reuses a code check's id replaces the code check's verdict, and
+   * `passed` below then reads the judge's. Keep ids unique across kinds.
+   *
+   * A later `evaluated` record that carries scores and no `passed` also
+   * replaces the entry, with `passed: null`: that evaluator then counts
+   * neither as passed nor as failed.
    */
   latestByEvaluator: Record<string, EvaluationVerdict>;
   /**

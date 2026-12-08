@@ -153,8 +153,16 @@ export interface AtifExportInput {
   agent?: { name: string; version: string };
   children?: AtifChildReference[];
   /**
-   * The context a child inherited from its parent (the parent projected at
-   * the fork event). Exported first, marked `is_copied_context`.
+   * The context a child session started from: the messages it inherited
+   * from its ancestors, as its model was shown them. Exported first, marked
+   * `is_copied_context`. Pass `await sessions.inheritedMessages(child.id)`.
+   *
+   * That is the parent's context at the fork event, except for a tool call
+   * that had no result there: the message that issued it is inherited only
+   * when the child's own journal holds the result (see
+   * `SessionManager.project()`). Messages projected from the parent's
+   * journal by hand include such a message either way; run them through
+   * `omitUnansweredToolCalls()` with the child's messages as `followedBy`.
    */
   inherited?: CanonicalMessage[];
   /**

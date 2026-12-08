@@ -9,7 +9,9 @@ import type {
   ContextCompaction,
   ContextProjection,
   JournalEvent,
+  Metadata,
 } from "./protocol.js";
+import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 
 export const EVENT_TYPES = {
   sessionStarted: "session.started",
@@ -293,72 +295,139 @@ export function projectContext(
   };
 }
 
+/** Options of `omitUnansweredToolCalls()`. */
+export interface OmitUnansweredToolCallsOptions {
+  /**
+   * The messages that come after `messages` in the context, for a child the
+   * child's own. A call one of them answers is not unanswered. They are only
+   * read: none of them is returned or changed. Default: none.
+   */
+  followedBy?: CanonicalMessage[];
+  /**
+   * Ids of awaiting-authorization placeholder messages whose call has since
+   * started (an `action.started` for it follows the placeholder in the
+   * journal the messages came from). Such a placeholder no longer stands for
+   * the result: the call is running, and its result is still to come.
+   * Messages alone cannot show this, so the caller says. Default: none.
+   */
+  startedPlaceholderIds?: Iterable<string>;
+}
+
 /**
- * Leaves out of a transcript every message that issued a tool call which has
- * no result later in the list, together with the results that message's
- * other calls did get. Every other message is returned as it was, in order.
+ * Leaves out of a transcript the tool calls that have no result, in the list
+ * or in the messages that follow it, so that what remains is a transcript a
+ * provider accepts. Every message it does not have to touch is returned as
+ * it was, in order.
  *
  * A provider rejects a tool call that is not followed by its result. A
  * session's own context is never in that state when a model is called, but a
  * slice of another session's context can be: a child forked while its parent
  * was inside a tool call inherits the parent's transcript up to a point where
  * the call is still running. `SessionManager.project()` applies this to the
- * messages a child inherits; call it yourself on inherited messages you
- * build by hand.
+ * messages a child inherits, with the child's own messages as `followedBy`;
+ * call it yourself on inherited messages you build by hand.
  *
- * The whole message is left out, not only its unanswered call. What would
- * remain of it is not safe to send either: reasoning that a provider issued
- * with the call is rejected without it, and so is a message with no content.
- * Without the message the transcript is the one the parent's model was last
- * called with, which any provider accepts and which shares its cached
- * prefix.
+ * For each message of `messages` that issued tool calls:
+ *
+ * - every call has a result (in `messages` or in `followedBy`): the message
+ *   and its results stay as they are;
+ * - some call has none, and `followedBy` answers none of its calls: the whole
+ *   message is left out, together with the results its other calls did get.
+ *   What would remain of it is not safe to send: reasoning that a provider
+ *   issued with a call is rejected without it, and so is a message with no
+ *   content. Without the message the transcript is the one the parent's
+ *   model was last called with;
+ * - some call has none, but `followedBy` answers another of its calls (a
+ *   child that wrote the result of the call that spawned it, while that
+ *   call's siblings were still running): the message is kept as a copy
+ *   without the unanswered calls, so the answered call keeps its result.
+ *
+ * So the output never holds a call of `messages` without a result, and never
+ * a result whose call this function removed.
  *
  * Pairing follows the loop's rule for reused call ids: a result belongs to
  * the latest call issued with its id before it. The awaiting-authorization
- * placeholder counts as a result, so a held call stays, paired with it. A
- * result whose call is nowhere in the list is left alone. Pure: `messages`
- * and its messages are not changed, and the returned array is a new one.
+ * placeholder counts as a result, so a held call stays, paired with it,
+ * unless its message is named in `startedPlaceholderIds`. A result whose
+ * call is nowhere in the list is left alone. Pure: `messages`, `followedBy`
+ * and their messages are not changed, and the returned array is a new one.
  */
 export function omitUnansweredToolCalls(
   messages: CanonicalMessage[],
+  options: OmitUnansweredToolCallsOptions = {},
 ): CanonicalMessage[] {
-  // For each call id, the index of the latest message that issued it.
+  const started = new Set(options.startedPlaceholderIds ?? []);
+  // For each call id, the index of the latest message that issued it; -1
+  // when that message is one of `followedBy`, whose calls are not ours.
   const issuer = new Map<string, number>();
   const resultIssuer = new Map<ContentBlock, number>();
-  const open = new Map<number, Set<string>>();
-  messages.forEach((message, index) => {
+  type CallState = "open" | "answered" | "answered_after";
+  const states = new Map<number, Map<string, CallState>>();
+  const visit = (message: CanonicalMessage, index: number) => {
     if (!Array.isArray(message.content)) return;
+    const stale =
+      index >= 0 &&
+      message.metadata?.status === AWAITING_AUTHORIZATION_STATUS &&
+      started.has(message.id);
     for (const block of message.content as Array<ContentBlock | null>) {
       if (block?.type === "tool_call" && typeof block.id === "string") {
         issuer.set(block.id, index);
-        let calls = open.get(index);
-        if (calls === undefined) open.set(index, (calls = new Set()));
-        calls.add(block.id);
+        if (index < 0) continue;
+        let calls = states.get(index);
+        if (calls === undefined) states.set(index, (calls = new Map()));
+        calls.set(block.id, "open");
       } else if (
         block?.type === "tool_result" &&
         typeof block.toolCallId === "string"
       ) {
         const from = issuer.get(block.toolCallId);
-        if (from === undefined) continue;
-        resultIssuer.set(block, from);
-        open.get(from)?.delete(block.toolCallId);
+        if (from === undefined || from < 0) continue;
+        if (index >= 0) resultIssuer.set(block, from);
+        if (stale) continue;
+        const calls = states.get(from)!;
+        if (index < 0) calls.set(block.toolCallId, "answered_after");
+        else if (calls.get(block.toolCallId) === "open") {
+          calls.set(block.toolCallId, "answered");
+        }
       }
     }
-  });
-  const omitted = new Set<number>();
-  for (const [index, calls] of open) if (calls.size > 0) omitted.add(index);
-  if (omitted.size === 0) return [...messages];
+  };
+  messages.forEach(visit);
+  for (const message of options.followedBy ?? []) visit(message, -1);
+
+  // Per issuing message: the call ids to remove, or "all" for the message.
+  const removed = new Map<number, Set<string> | "all">();
+  for (const [index, calls] of states) {
+    const open = [...calls].filter(([, state]) => state === "open");
+    if (open.length === 0) continue;
+    const answeredAfter = [...calls.values()].includes("answered_after");
+    removed.set(
+      index,
+      answeredAfter ? new Set(open.map(([callId]) => callId)) : "all",
+    );
+  }
+  if (removed.size === 0) return [...messages];
 
   const kept: CanonicalMessage[] = [];
   messages.forEach((message, index) => {
-    if (omitted.has(index)) return;
+    const own = removed.get(index);
+    if (own === "all") return;
     if (!Array.isArray(message.content)) {
       kept.push(message);
       return;
     }
     const content = message.content.filter((block) => {
+      if (own !== undefined && block?.type === "tool_call") {
+        return !own.has(block.id);
+      }
       const from = resultIssuer.get(block);
-      return from === undefined || !omitted.has(from);
+      if (from === undefined) return true;
+      const gone = removed.get(from);
+      if (gone === undefined) return true;
+      return (
+        gone !== "all" &&
+        !(block.type === "tool_result" && gone.has(block.toolCallId))
+      );
     });
     if (content.length === message.content.length) kept.push(message);
     else if (content.length > 0) kept.push({ ...message, content });
@@ -460,6 +529,68 @@ export function messageEvent(
     turnId,
     data: { message },
   };
+}
+
+/** Options of `userMessage()`. */
+export interface UserMessageOptions {
+  /**
+   * Source of the message id and timestamp. Default `defaultRuntime`. Pass
+   * the runtime the journal and the loop were given, so that a host with
+   * its own ids or clock, or a test with `fixedRuntime()`, gets them here
+   * too.
+   */
+  runtime?: RuntimeServices;
+  /** `message.metadata`, journaled as given. Omitted: no metadata. */
+  metadata?: Metadata;
+}
+
+/**
+ * The append input for a user text message:
+ * `journal.append(sessionId, userMessage("Look up the answer."))`. It is
+ * `messageEvent()` over a one-block user message, so the event is a
+ * context-visible `message.appended` with a null turn id. The message id
+ * is `runtime.createId("msg")` and its `createdAt` is `runtime.nowIso()`,
+ * taken in that order from `options.runtime` (default `defaultRuntime`).
+ * For any other role, several blocks, or a turn id, build the message and
+ * call `messageEvent()`.
+ *
+ * Throws `TypeError` for a `text` that is not a string, for a second
+ * argument that is not an options object (a runtime passed bare is refused
+ * instead of being ignored), and for a `metadata` that is not an object.
+ */
+export function userMessage(
+  text: string,
+  options: UserMessageOptions = {},
+): AppendEventInput<{ message: CanonicalMessage }> {
+  if (typeof text !== "string") {
+    throw new TypeError("userMessage text must be a string");
+  }
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof (options as Partial<RuntimeServices>).createId === "function"
+  ) {
+    throw new TypeError(
+      "userMessage options must be an object such as { runtime }",
+    );
+  }
+  const { metadata } = options;
+  if (
+    metadata !== undefined &&
+    (typeof metadata !== "object" ||
+      metadata === null ||
+      Array.isArray(metadata))
+  ) {
+    throw new TypeError("userMessage metadata must be an object");
+  }
+  const runtime = options.runtime ?? defaultRuntime;
+  return messageEvent({
+    id: runtime.createId("msg"),
+    role: "user",
+    createdAt: runtime.nowIso(),
+    content: [{ type: "text", text }],
+    ...(metadata === undefined ? {} : { metadata }),
+  });
 }
 
 export function compactionEvent(

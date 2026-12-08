@@ -148,6 +148,34 @@ test("eventData returns null for data that is not the type's shape", async () =>
     null,
   );
 
+  // Nor does an object whose reads throw: a getter on `type` or `data`, a
+  // getter inside the data, a revoked proxy.
+  const throwing = (key: string, rest: object = {}) =>
+    Object.defineProperty({ ...rest }, key, {
+      get() {
+        throw new Error(`${key} cannot be read`);
+      },
+      enumerable: true,
+    });
+  const revoked = () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  };
+  for (const hostile of [
+    throwing("type", { data: {} }),
+    throwing("data", { type: "run.completed" }),
+    { type: "run.completed", data: throwing("outcome") },
+    { type: "run.completed", data: { outcome: throwing("status") } },
+    { type: "run.completed", data: revoked() },
+    revoked(),
+  ]) {
+    assert.equal(
+      eventData(hostile as unknown as JournalEvent, "run.completed"),
+      null,
+    );
+  }
+
   // Fields from a newer writer are ignored, not rejected.
   const newer = sample("run.completed");
   (newer.data as Record<string, unknown>).addedLater = { anything: true };

@@ -1,17 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  FIXED_RUNTIME_NOW,
   MemoryJournalStore,
   defaultRuntime,
-  fixedRuntime,
   runAgentLoop,
-  scriptedModel,
   userMessage,
   type ActionExecutor,
   type ImmutableRunConfig,
+  type JournalEvent,
   type ModelRequest,
+  type ModelStreamEvent,
+  type NormalizedModelResponse,
 } from "../src/index.js";
+import {
+  FIXED_RUNTIME_NOW,
+  fixedRuntime,
+  scriptedModel,
+} from "../src/testing.js";
+import * as root from "../src/index.js";
+import * as projection from "../src/projection.js";
 import * as testing from "../src/testing.js";
 
 const config: ImmutableRunConfig = {
@@ -41,16 +48,20 @@ function request(overrides: Partial<ModelRequest> = {}): ModelRequest {
   };
 }
 
-test("the testing subpath exports the helpers the root re-exports", () => {
-  assert.equal(testing.fixedRuntime, fixedRuntime);
-  assert.equal(testing.scriptedModel, scriptedModel);
-  assert.equal(testing.userMessage, userMessage);
+test("the helpers are exported from the testing subpath and not from the root", () => {
   assert.deepEqual(Object.keys(testing).sort(), [
     "FIXED_RUNTIME_NOW",
     "fixedRuntime",
     "scriptedModel",
-    "userMessage",
   ]);
+  // A runtime whose ids repeat is not one import away from production code.
+  for (const name of Object.keys(testing)) {
+    assert.equal(name in root, false, `${name} is exported from the root`);
+  }
+  // userMessage() is for production code too: it is in the root and in the
+  // projection subpath beside messageEvent(), and not here.
+  assert.equal(root.userMessage, projection.userMessage);
+  assert.equal(typeof root.userMessage, "function");
 });
 
 test("fixedRuntime counts ids from one counter and never moves its clock", async () => {
@@ -140,9 +151,118 @@ test("scriptedModel fills ids, timestamps and telemetry around a terse reply", a
   assert.equal((await model.invoke(request())).telemetry.stopReason, "length");
   // An empty reply is an assistant message with no content.
   assert.deepEqual((await model.invoke(request())).message.content, []);
-  await assert.rejects(model.invoke(request()), /model script exhausted/);
+  // A list has to cover every invocation: one past its end throws, and
+  // the error says how long the script was.
+  await assert.rejects(model.invoke(request()), {
+    name: "Error",
+    message:
+      "model script exhausted: the script has 5 entries and this is invocation 6",
+  });
   // Every invocation was recorded, including the one that found no reply.
   assert.equal(model.seen.length, 6);
+});
+
+test("a script entry can be a complete response, a function that returns one, or a function that streams", async () => {
+  const runtime = fixedRuntime();
+  const complete: NormalizedModelResponse = {
+    message: {
+      id: "msg-from-provider",
+      role: "assistant",
+      createdAt: "2026-02-02T00:00:00.000Z",
+      content: [
+        {
+          type: "text",
+          text: "served elsewhere",
+          providerMetadata: { raw: { type: "text", text: "served elsewhere" } },
+        },
+      ],
+    },
+    telemetry: {
+      provider: "openrouter",
+      model: "vendor/model",
+      servedModel: "vendor/model-2026-01",
+      upstreamProvider: "vendor-cloud",
+      requestId: "req_1",
+      latencyMs: 12,
+      stopReason: "end",
+      usage: { inputTokens: 3, outputTokens: 4 },
+      costUsd: 0.001,
+    },
+    providerSnapshot: { provider: "openrouter", raw: { id: "gen-1" } },
+  };
+  const streamed: ModelStreamEvent[] = [];
+  const model = scriptedModel(
+    [
+      complete,
+      async () => ({ ...complete, message: { ...complete.message, id: "b" } }),
+      (incoming) => {
+        incoming.onStream?.({ type: "text_delta", text: "str" });
+        incoming.onStream?.({ type: "text_delta", text: "eamed" });
+        return "streamed";
+      },
+      "terse",
+    ],
+    { runtime },
+  );
+  // A complete response is answered as it is: nothing filled in from the
+  // request's config or the runtime.
+  const first = await model.invoke(request());
+  assert.deepEqual(first, complete);
+  // A copy: editing what the loop got does not change the script entry.
+  assert.notEqual(first, complete);
+  first.message.content.length = 0;
+  assert.equal(complete.message.content.length, 1);
+  assert.equal((await model.invoke(request())).message.id, "b");
+  const third = await model.invoke(
+    request({ onStream: (event) => streamed.push(event) }),
+  );
+  assert.deepEqual(streamed, [
+    { type: "text_delta", text: "str" },
+    { type: "text_delta", text: "eamed" },
+  ]);
+  // The complete responses took no id from the runtime.
+  assert.equal(third.message.id, "msg_1");
+  assert.equal((await model.invoke(request())).message.id, "msg_2");
+
+  // Through the loop: the journal has the served model the script named.
+  const journal = new MemoryJournalStore(runtime);
+  await journal.append("served", userMessage("hi", { runtime }));
+  assert.deepEqual(
+    await runAgentLoop({
+      sessionId: "served",
+      config,
+      journal,
+      runtime,
+      model: scriptedModel([complete], { runtime }),
+      actions: {
+        async execute() {
+          throw new Error("no tools");
+        },
+      },
+    }),
+    { status: "completed", turns: 1 },
+  );
+  const completed = (await journal.read("served")).find(
+    (event) => event.type === "model.call.completed",
+  )!;
+  assert.deepEqual(
+    (completed.data as { telemetry: unknown }).telemetry,
+    complete.telemetry,
+  );
+});
+
+test("recordSeen: false keeps no copy of the contexts", async () => {
+  const model = scriptedModel(["one", "two"], {
+    runtime: fixedRuntime(),
+    recordSeen: false,
+  });
+  const text = async () =>
+    ((await model.invoke(request())).message.content[0] as { text: string })
+      .text;
+  // The script still advances one entry per invocation.
+  assert.deepEqual([await text(), await text()], ["one", "two"]);
+  assert.deepEqual(model.seen, []);
+  await assert.rejects(model.invoke(request()), /model script exhausted/);
 });
 
 test("scriptedModel takes defaults, exact content, a malformed call, and a thrown value", async () => {
@@ -235,9 +355,9 @@ test("scriptedModel can answer from what it is shown, and copies what it saw", a
   );
 });
 
-test("userMessage is a context-visible user text message from the runtime", () => {
+test("userMessage is a context-visible user text message from the runtime, with optional metadata", () => {
   const runtime = fixedRuntime();
-  assert.deepEqual(userMessage("Look up the answer.", runtime), {
+  assert.deepEqual(userMessage("Look up the answer.", { runtime }), {
     category: "context",
     type: "message.appended",
     affectsContext: true,
@@ -254,9 +374,134 @@ test("userMessage is a context-visible user text message from the runtime", () =
   // Without a runtime the ids are real ones.
   const live = userMessage("hi").data.message;
   assert.match(live.id, /^msg_[0-9a-f-]{36}$/);
+  assert.match(userMessage("hi", {}).data.message.id, /^msg_[0-9a-f-]{36}$/);
   assert.throws(
     () => userMessage(undefined as unknown as string),
     /userMessage text must be a string/,
+  );
+  // The runtime goes in an options object, as for scriptedModel(). Passed
+  // bare it is refused, not silently replaced by the default runtime.
+  assert.throws(
+    () => userMessage("hi", runtime as never),
+    /^TypeError: userMessage options must be an object such as \{ runtime \}$/,
+  );
+  assert.throws(
+    () => userMessage("hi", null as never),
+    /userMessage options must be an object/,
+  );
+  // Metadata is journaled as given, and absent when not given.
+  const tagged = userMessage("hi", {
+    runtime,
+    metadata: { source: "slack", thread: "T1" },
+  }).data.message;
+  assert.deepEqual(tagged.metadata, { source: "slack", thread: "T1" });
+  assert.equal(
+    "metadata" in userMessage("hi", { runtime }).data.message,
+    false,
+  );
+  for (const metadata of [null, "tag", ["tag"]]) {
+    assert.throws(
+      () => userMessage("hi", { metadata: metadata as never }),
+      /^TypeError: userMessage metadata must be an object$/,
+    );
+  }
+});
+
+test("a scripted reply's content is copied, and a context no cloner accepts is still recorded", async () => {
+  const runtime = fixedRuntime();
+  const shared = [{ type: "text" as const, text: "same words" }];
+  const model = scriptedModel([{ content: shared }, { content: shared }], {
+    runtime,
+  });
+  const first = (await model.invoke(request())).message;
+  const second = (await model.invoke(request())).message;
+  assert.deepEqual(first.content, shared);
+  assert.notEqual(first.content, shared);
+  assert.notEqual(first.content, second.content);
+  assert.notEqual(first.content[0], second.content[0]);
+  // Changing one message, as a host that post-processes a response might,
+  // changes neither the other message nor the script.
+  (first.content[0] as { text: string }).text = "edited";
+  assert.equal((second.content[0] as { text: string }).text, "same words");
+  assert.equal(shared[0]!.text, "same words");
+
+  // A message holding a function cannot be cloned by structuredClone; the
+  // helper records it anyway and keeps the function as it is.
+  const callback = () => "not data";
+  const odd = {
+    id: "m1",
+    role: "user" as const,
+    createdAt: FIXED_RUNTIME_NOW,
+    content: [{ type: "text" as const, text: "hello" }],
+    metadata: { callback } as never,
+  };
+  const recorder = scriptedModel(["ok"], { runtime });
+  await recorder.invoke(
+    request({ context: { ...request().context, messages: [odd] } }),
+  );
+  const seen = recorder.seen[0]![0]!;
+  assert.notEqual(seen, odd);
+  assert.notEqual(seen.content, odd.content);
+  assert.deepEqual(seen.content, odd.content);
+  assert.equal((seen.metadata as { callback?: unknown }).callback, callback);
+});
+
+test("with fixedRuntime a journal is reproducible only when tools settle in a fixed order", async () => {
+  const run = async (delays: Record<string, number>) => {
+    const runtime = fixedRuntime();
+    const journal = new MemoryJournalStore(runtime);
+    await journal.append("demo", userMessage("two lookups", { runtime }));
+    const actions: ActionExecutor = {
+      async execute(invocation) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, delays[invocation.call.id]),
+        );
+        return {
+          invocationId: invocation.invocationId,
+          status: "succeeded",
+          content: [{ type: "text", text: "found" }],
+        };
+      },
+    };
+    await runAgentLoop({
+      sessionId: "demo",
+      config,
+      journal,
+      model: scriptedModel(
+        [
+          {
+            toolCalls: [
+              { id: "a", name: "lookup" },
+              { id: "b", name: "lookup" },
+            ],
+          },
+          "done",
+        ],
+        { runtime },
+      ),
+      actions,
+      runtime,
+    });
+    return journal.read("demo");
+  };
+  const inOrder = { a: 1, b: 15 };
+  assert.deepEqual(await run(inOrder), await run(inOrder));
+  // The same script with the tools settling the other way round: each
+  // receipt is journaled when its tool settles, so the receipts change
+  // places and take their event ids in the other order.
+  const reversed = await run({ a: 15, b: 1 });
+  assert.notDeepEqual(reversed, await run(inOrder));
+  const receipts = (events: JournalEvent[]) =>
+    events
+      .filter((event) => event.type === "action.completed")
+      .map(
+        (event) =>
+          (event.data as { receipt: { invocationId: string } }).receipt
+            .invocationId,
+      );
+  assert.deepEqual(
+    receipts(reversed),
+    [...receipts(await run(inOrder))].reverse(),
   );
 });
 
@@ -277,7 +522,10 @@ test("the three helpers are enough to run the loop reproducibly", async () => {
         };
       },
     };
-    await journal.append("demo", userMessage("Look up the answer.", runtime));
+    await journal.append(
+      "demo",
+      userMessage("Look up the answer.", { runtime }),
+    );
     const outcome = await runAgentLoop({
       sessionId: "demo",
       config,

@@ -575,8 +575,15 @@ void COVERS_EVERY_EVENT_TYPE;
  * passes through, so it is not a substitute for the `assert…` functions.
  *
  * The returned value is the event's own `data` object, not a copy. Nothing
- * is thrown for any input. Fields added by a later kernel version are
- * ignored, so an event from a newer writer still reads.
+ * is thrown for any input: an event or data whose property read throws (a
+ * getter that throws, a revoked proxy) reads as `null` too. Fields added by
+ * a later kernel version are ignored, so an event from a newer writer still
+ * reads.
+ *
+ * It takes one call per type. `JournalEvent` is open on `type` and `data`,
+ * so `switch (event.type)` does not narrow `event.data` in a `case`; call
+ * `eventData(event, <that type>)` inside the case, or instead of the
+ * switch, to get the typed and checked data.
  *
  * ```ts
  * const done = eventData(event, EVENT_TYPES.runCompleted);
@@ -587,13 +594,15 @@ export function eventData<T extends KernelEventType>(
   event: Pick<JournalEvent<unknown>, "type" | "data">,
   type: T,
 ): KernelEventDataMap[T] | null {
-  if (event === null || typeof event !== "object" || event.type !== type) {
-    return null;
-  }
-  const check = Object.hasOwn(CHECKS, type) ? CHECKS[type] : undefined;
-  const data = shape(event.data);
-  if (check === undefined || data === null) return null;
+  // One guard around every read: a getter on `type` or `data` that throws,
+  // and a revoked proxy, are damaged events like any other.
   try {
+    if (event === null || typeof event !== "object" || event.type !== type) {
+      return null;
+    }
+    const check = Object.hasOwn(CHECKS, type) ? CHECKS[type] : undefined;
+    const data = shape(event.data);
+    if (check === undefined || data === null) return null;
     return check(data) ? (data as unknown as KernelEventDataMap[T]) : null;
   } catch {
     return null;

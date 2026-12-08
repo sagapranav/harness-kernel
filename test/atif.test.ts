@@ -1034,7 +1034,8 @@ test("ATIF export marks inherited context as copied", async () => {
     child.id,
     messageEvent(say("user", [{ type: "text", text: "Child task." }])),
   );
-  const inherited = (await sessions.project(child.id)).messages.slice(0, 1);
+  const inherited = await sessions.inheritedMessages(child.id);
+  assert.equal(inherited.length, 1);
   const trajectory = toAtifTrajectory({
     session: child,
     events: await journal.read(child.id),

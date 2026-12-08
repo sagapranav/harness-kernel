@@ -17,6 +17,5 @@ export * from "./runtime.js";
 export * from "./sessions.js";
 export * from "./storage.js";
 export * from "./telemetry.js";
-export * from "./testing.js";
 export * from "./version.js";
 export * from "./work.js";

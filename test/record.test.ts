@@ -623,3 +623,64 @@ test("a later abstention does not erase a recorded failure", async () => {
   assert.equal(only.passed, null);
   assert.deepEqual(only.latestByEvaluator, {});
 });
+
+test("an evaluator is its id alone: a record of another kind with the same id replaces the verdict", async () => {
+  // The documented rule, pinned so that a host's guide can rely on it. Ids
+  // must be unique across kinds; when they are not, the later record wins.
+  const journal = new MemoryJournalStore();
+  const fold = async () =>
+    foldProjection(
+      sessionId,
+      await journal.read(sessionId),
+      evaluationProjection,
+    ).state;
+  const check = { kind: "code" as const, id: "outputs-exist", version: "1" };
+  await journal.append(
+    sessionId,
+    evaluationEvent({ ...testsPassed, evaluator: check, passed: false }),
+  );
+  assert.equal((await fold()).passed, false);
+  await journal.append(
+    sessionId,
+    evaluationEvent({
+      ...testsPassed,
+      evaluator: { ...check, kind: "model" },
+      passed: true,
+    }),
+  );
+  let state = await fold();
+  assert.deepEqual(Object.keys(state.latestByEvaluator), ["outputs-exist"]);
+  assert.equal(
+    state.latestByEvaluator["outputs-exist"]?.evaluator.kind,
+    "model",
+  );
+  assert.equal(state.passed, true);
+  // The counts still tell the two kinds apart, and keep the failure.
+  assert.deepEqual(state.evaluations.byEvaluatorKind, { code: 1, model: 1 });
+  assert.equal(state.evaluations.failed, 1);
+
+  // With ids that differ by kind the failed check keeps the flag false.
+  await journal.append(
+    sessionId,
+    evaluationEvent({
+      ...testsPassed,
+      evaluator: { ...check, id: "code/outputs-exist" },
+      passed: false,
+    }),
+  );
+  state = await fold();
+  assert.equal(state.passed, false);
+
+  // An evaluated record with scores and no verdict replaces a verdict too.
+  const { passed: _verdict, ...scoresOnly } = testsPassed;
+  await journal.append(
+    sessionId,
+    evaluationEvent({
+      ...scoresOnly,
+      evaluator: { ...check, id: "code/outputs-exist" },
+    }),
+  );
+  state = await fold();
+  assert.equal(state.latestByEvaluator["code/outputs-exist"]?.passed, null);
+  assert.equal(state.passed, true);
+});

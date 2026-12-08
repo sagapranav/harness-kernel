@@ -8,18 +8,20 @@ import {
   environmentEvent,
   evaluationEvent,
   feedbackEvent,
-  fixedRuntime,
   runAgentLoop,
-  scriptedModel,
-  userMessage,
   workspaceChangeEvent,
+  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
   type JournalEvent,
   type LoopOutcome,
-  type ScriptedReplyInput,
 } from "../../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel,
+  type ScriptedReplyInput,
+} from "../../src/testing.js";
 
 /**
  * One session that makes the kernel write every event type it has, through
@@ -98,7 +100,7 @@ export async function kitchenSink(): Promise<KitchenSink> {
     sessionId,
     environmentEvent({ harness: { name: "sink", version: "1" } }),
   );
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   await run([
     {
       toolCalls: [
@@ -147,7 +149,7 @@ export async function kitchenSink(): Promise<KitchenSink> {
   // A child: forked, finished through the session manager, and a second one
   // whose result and a note arrive by mail.
   const child = await sessions.fork(sessionId, config(1), { id: "sink-child" });
-  await journal.append(child.id, userMessage("child task", runtime));
+  await journal.append(child.id, userMessage("child task", { runtime }));
   await sessions.completeChild(sessionId, {
     childSessionId: child.id,
     status: "completed",
@@ -278,7 +280,7 @@ export async function kitchenSink(): Promise<KitchenSink> {
       projectorVersion: 1,
     }),
   );
-  await journal.append(sessionId, userMessage("continue", runtime));
+  await journal.append(sessionId, userMessage("continue", { runtime }));
 
   // A rejected response under a budget, and one without.
   const duplicate = {
@@ -304,7 +306,7 @@ export async function kitchenSink(): Promise<KitchenSink> {
     },
   });
   await run([{ text: "recovered" }]);
-  await journal.append(sessionId, userMessage("once more", runtime));
+  await journal.append(sessionId, userMessage("once more", { runtime }));
   await journal.append(sessionId, {
     category: "trace",
     type: EVENT_TYPES.modelCallStarted,
@@ -334,7 +336,7 @@ export async function kitchenSink(): Promise<KitchenSink> {
 
   // The remaining outcomes: a budget stop, a turn limit, a cancellation, a
   // host checkpoint, and a tool that ends the run.
-  await journal.append(sessionId, userMessage("and again", runtime));
+  await journal.append(sessionId, userMessage("and again", { runtime }));
   await run([], { budget: { maxModelCalls: 1 } });
   await run([], { maxTurns: 0 });
   const aborted = new AbortController();

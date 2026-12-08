@@ -3,20 +3,22 @@ import test from "node:test";
 import {
   MemoryJournalStore,
   canonicalJson,
-  fixedRuntime,
   inspectActionState,
   messageEvent,
   projectToolCalls,
   runAgentLoop,
-  scriptedModel,
   userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
   type JournalEvent,
-  type ScriptedReplyInput,
   type ToolCallFacts,
 } from "../src/index.js";
+import {
+  fixedRuntime,
+  scriptedModel,
+  type ScriptedReplyInput,
+} from "../src/testing.js";
 import { kitchenSink } from "./support/kitchen-sink.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
@@ -42,7 +44,7 @@ const succeeding: ActionExecutor = {
 async function harness(sessionId: string) {
   const runtime = fixedRuntime();
   const journal = new MemoryJournalStore(runtime);
-  await journal.append(sessionId, userMessage("begin", runtime));
+  await journal.append(sessionId, userMessage("begin", { runtime }));
   return {
     runtime,
     journal,
@@ -430,6 +432,7 @@ test("a held call shows as awaiting authorization under the key the outcome repo
   assert.deepEqual(held.decisions, [
     {
       eventId: held.decisions[0]!.eventId,
+      sequence: held.decisions[0]!.sequence,
       decision: "ask",
       reason: "needs a human",
       request: { level: 2 },
@@ -440,7 +443,9 @@ test("a held call shows as awaiting authorization under the key the outcome repo
   assert.deepEqual(held.requests, [
     {
       eventId: held.openRequestEventId,
+      sequence: held.openRequestSequence,
       decisionEventId: held.decisions[0]!.eventId,
+      decisionSequence: held.decisions[0]!.sequence,
       reason: "needs a human",
       request: { level: 2 },
     },
@@ -530,12 +535,498 @@ test("a result written by the host, with no action trace, is `answered`", async 
   );
   assert.deepEqual(facts[0]!.result, {
     eventId: facts[0]!.result!.eventId,
+    // The third event of the journal: the user message, the call, this.
+    sequence: 3,
     messageId: "tool-1",
     block: facts[0]!.result!.block,
     status: null,
     invocationId: null,
     placeholder: false,
   });
+});
+
+// ---------------------------------------------------------------------------
+// More than one invocation of one call
+// ---------------------------------------------------------------------------
+
+const UNRESOLVED = ["started", "pending", "unknown"];
+
+/** Appends hand-written action events, as an importer or another harness might. */
+async function imported(sessionId: string) {
+  const h = await harness(sessionId);
+  await h.journal.append(
+    sessionId,
+    messageEvent(
+      {
+        id: "assistant-1",
+        role: "assistant",
+        createdAt: NOW,
+        content: [
+          { type: "tool_call", id: "call-x", name: "alpha", input: {} },
+        ],
+      },
+      "turn-1",
+    ),
+  );
+  const invocation = (invocationId: string) => ({
+    invocationId,
+    sessionId,
+    turnId: "turn-1",
+    call: { type: "tool_call", id: "call-x", name: "alpha", input: {} },
+    idempotencyKey: `${sessionId}:call-x`,
+  });
+  return {
+    ...h,
+    started: (invocationId: string) =>
+      h.journal.append(sessionId, {
+        category: "trace",
+        type: "action.started",
+        turnId: "turn-1",
+        data: { invocation: invocation(invocationId) },
+      }),
+    completed: (invocationId: string, status: string) =>
+      h.journal.append(sessionId, {
+        category: "trace",
+        type: "action.completed",
+        turnId: "turn-1",
+        data: {
+          invocation: invocation(invocationId),
+          receipt: { invocationId, status, content: [] },
+        },
+      }),
+  };
+}
+
+test("a call with several invocations stands where crash repair says it does", async () => {
+  // The loop runs a call under one invocation. A journal it did not write
+  // can hold more, and the loop stops for any of them that is unresolved.
+  // The first invocation never got a receipt; a second one succeeded.
+  const first = await imported("first-open");
+  const firstStart = await first.started("inv-1");
+  await first.started("inv-2");
+  await first.completed("inv-2", "succeeded");
+  let [fact] = projectToolCalls(await first.events());
+  assert.deepEqual(
+    fact!.invocations.map((entry) => [entry.invocationId, entry.status]),
+    [
+      ["inv-1", "started"],
+      ["inv-2", "succeeded"],
+    ],
+  );
+  // Not `succeeded`: inv-1 may have had its side effect, and the loop will
+  // not go on until it is reconciled.
+  assert.equal(fact!.status, "started");
+  assert.equal(fact!.started?.eventId, firstStart.id);
+  assert.equal(fact!.receipt, null);
+  assert.equal(fact!.completions.length, 1);
+  assert.deepEqual(
+    inspectActionState(await first.events()).unresolved.map(
+      (entry) => entry.invocation.invocationId,
+    ),
+    ["inv-1"],
+  );
+
+  // The first succeeded; a later one is still pending.
+  const second = await imported("second-open");
+  await second.started("inv-1");
+  await second.completed("inv-1", "succeeded");
+  const secondStart = await second.started("inv-2");
+  await second.completed("inv-2", "pending");
+  [fact] = projectToolCalls(await second.events());
+  assert.equal(fact!.status, "pending");
+  assert.equal(fact!.started?.eventId, secondStart.id);
+  assert.equal(fact!.receipt?.invocationId, "inv-2");
+  assert.deepEqual(
+    inspectActionState(await second.events()).unresolved.map(
+      (entry) => entry.invocation.invocationId,
+    ),
+    ["inv-2"],
+  );
+
+  // Every invocation resolved: the most recent one stands.
+  const settled = await imported("all-settled");
+  await settled.started("inv-1");
+  await settled.completed("inv-1", "failed");
+  await settled.started("inv-2");
+  await settled.completed("inv-2", "succeeded");
+  [fact] = projectToolCalls(await settled.events());
+  assert.equal(fact!.status, "succeeded");
+  assert.equal(fact!.receipt?.invocationId, "inv-2");
+  assert.equal(fact!.completions.length, 2);
+  assert.deepEqual(inspectActionState(await settled.events()).unresolved, []);
+
+  // A completion with no action.started is an invocation all the same.
+  const bare = await imported("completion-only");
+  await bare.completed("inv-1", "unknown");
+  [fact] = projectToolCalls(await bare.events());
+  assert.equal(fact!.status, "unknown");
+  assert.equal(fact!.started, null);
+  assert.deepEqual(
+    fact!.invocations.map((entry) => [entry.started, entry.status]),
+    [[null, "unknown"]],
+  );
+
+  // A journal the loop wrote has at most one invocation per call, and the
+  // call's own fields are that invocation's.
+  const { events } = await kitchenSink();
+  for (const call of projectToolCalls(events)) {
+    assert.ok(call.invocations.length <= 1);
+    const only = call.invocations[0];
+    assert.equal(call.started, only?.started ?? null);
+    assert.equal(call.receipt, only?.receipt ?? null);
+    if (only !== undefined) {
+      assert.equal(call.status, only.status);
+      assert.deepEqual(call.completions, only.completions);
+    }
+  }
+});
+
+test("projectToolCalls and inspectActionState agree on journals the loop would never write", async () => {
+  // Seeded journals of facts in any order: calls reissued under the same
+  // id, results that name an invocation or none, several invocations of
+  // one call, receipts with no start, and receipts that name another
+  // invocation than the event they are on.
+  const prng = (seed: number) => {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  let multiple = 0;
+  for (let seed = 1; seed <= 600; seed += 1) {
+    const rand = prng(seed);
+    const pick = <T>(items: readonly T[]): T =>
+      items[Math.floor(rand() * items.length)]!;
+    const wild = seed % 2 === 0;
+    const runtime = fixedRuntime();
+    const journal = new MemoryJournalStore(runtime);
+    const ids = ["c0", "c1"];
+    const invocations: Array<{ invocationId: string; call: { id: string } }> =
+      [];
+    let turn = 0;
+    const invocationFor = (callId: string) => ({
+      invocationId: runtime.createId("invocation"),
+      sessionId: "s",
+      turnId: `turn_${turn}`,
+      call: { type: "tool_call", id: callId, name: "alpha", input: {} },
+      idempotencyKey: `s:${callId}`,
+    });
+    const steps = 4 + Math.floor(rand() * 14);
+    for (let step = 0; step < steps; step += 1) {
+      const callId = pick(ids);
+      const turnId = `turn_${turn}`;
+      const kind = pick([
+        "assistant",
+        "assistant",
+        "result",
+        "result",
+        "decided",
+        "decided",
+        "requested",
+        "started",
+        "started",
+        "completed",
+        "completed",
+      ] as const);
+      if (kind === "assistant") {
+        turn += 1;
+        await journal.append(
+          "s",
+          messageEvent(
+            {
+              id: runtime.createId("msg"),
+              role: "assistant",
+              createdAt: NOW,
+              content: (rand() < 0.3 ? ids : [callId]).map((id) => ({
+                type: "tool_call" as const,
+                id,
+                name: "alpha",
+                input: {},
+              })),
+            },
+            `turn_${turn}`,
+          ),
+        );
+      } else if (kind === "result") {
+        const named =
+          rand() < 0.5 && invocations.length > 0 ? pick(invocations) : null;
+        const status = pick([
+          "succeeded",
+          "failed",
+          "pending",
+          "unknown",
+          "awaiting_authorization",
+          "denied",
+          "malformed_call",
+          undefined,
+        ]);
+        await journal.append(
+          "s",
+          messageEvent(
+            {
+              id: runtime.createId("msg"),
+              role: "tool",
+              createdAt: NOW,
+              content: [
+                {
+                  type: "tool_result",
+                  toolCallId: named === null ? callId : named.call.id,
+                  isError: false,
+                  content: [],
+                },
+              ],
+              metadata: {
+                ...(status === undefined ? {} : { status }),
+                ...(named === null ? {} : { invocationId: named.invocationId }),
+              },
+            },
+            turnId,
+          ),
+        );
+      } else if (kind === "decided") {
+        await journal.append("s", {
+          category: "control",
+          type: "authorization.decided",
+          turnId,
+          data: {
+            callId,
+            toolName: "alpha",
+            invocationId: runtime.createId("invocation"),
+            decision: pick(["allow", "deny", "ask", "ask"]),
+            reason: "r",
+          },
+        });
+      } else if (kind === "requested") {
+        await journal.append("s", {
+          category: "control",
+          type: "authorization.requested",
+          turnId,
+          data: { callId, toolName: "alpha" },
+        });
+      } else if (kind === "started") {
+        const invocation = invocationFor(callId);
+        invocations.push(invocation);
+        await journal.append("s", {
+          category: "trace",
+          type: "action.started",
+          turnId,
+          data: { invocation },
+        });
+      } else {
+        const known = invocations.length > 0 && rand() < 0.85;
+        const invocation = known ? pick(invocations) : invocationFor(callId);
+        if (!known) invocations.push(invocation);
+        const named =
+          wild && rand() < 0.2 && invocations.length > 1
+            ? pick(invocations)
+            : invocation;
+        await journal.append("s", {
+          category: "trace",
+          type: "action.completed",
+          turnId,
+          data: {
+            invocation,
+            receipt: {
+              invocationId: named.invocationId,
+              status: pick(["succeeded", "failed", "pending", "unknown"]),
+              content: [],
+            },
+          },
+        });
+      }
+    }
+    const events = await journal.read("s");
+    const facts = projectToolCalls(events);
+    const inspection = inspectActionState(events);
+    const label = `seed ${seed}`;
+    const sorted = (items: unknown[]) =>
+      items.map((item) => JSON.stringify(item)).sort();
+
+    // The never-started buckets are the never-started statuses.
+    assert.deepEqual(
+      sorted(
+        facts
+          .filter((fact) => fact.status === "unstarted")
+          .map((fact) => [fact.callId, fact.turnId]),
+      ),
+      sorted(
+        inspection.unstartedCalls.map((item) => [item.call.id, item.turnId]),
+      ),
+      label,
+    );
+    assert.deepEqual(
+      sorted(
+        facts
+          .filter((fact) => fact.status === "awaiting_authorization")
+          .map((fact) => [
+            fact.callId,
+            fact.turnId,
+            fact.openRequestEventId,
+            fact.results.some((result) => result.placeholder),
+          ]),
+      ),
+      sorted(
+        inspection.awaitingAuthorization.map((item) => [
+          item.call.id,
+          item.turnId,
+          item.requestEventId,
+          item.hasPlaceholder,
+        ]),
+      ),
+      label,
+    );
+    assert.deepEqual(
+      sorted(
+        facts
+          .filter((fact) => fact.status === "denied" && fact.result === null)
+          .map((fact) => [
+            fact.callId,
+            fact.decisions.find((entry) => entry.decision === "deny")?.eventId,
+          ]),
+      ),
+      sorted(
+        inspection.deniedWithoutResult.map((item) => [
+          item.call.id,
+          item.decisionEventId,
+        ]),
+      ),
+      label,
+    );
+
+    // Every invocation of every call is unresolved for the pairing exactly
+    // when crash repair lists it, and a call is unresolved exactly when one
+    // of its invocations is.
+    const unresolved = new Set(
+      inspection.unresolved.map((entry) => entry.invocation.invocationId),
+    );
+    for (const fact of facts) {
+      if (fact.invocations.length > 1) multiple += 1;
+      for (const entry of fact.invocations) {
+        assert.equal(
+          UNRESOLVED.includes(entry.status),
+          unresolved.has(entry.invocationId),
+          `${label}: invocation ${entry.invocationId}`,
+        );
+      }
+      assert.equal(
+        UNRESOLVED.includes(fact.status),
+        fact.invocations.some((entry) => unresolved.has(entry.invocationId)),
+        `${label}: call ${fact.callId} is ${fact.status}`,
+      );
+      // The invocation the status describes is one crash repair lists.
+      if (UNRESOLVED.includes(fact.status) && fact.started !== null) {
+        assert.ok(
+          unresolved.has(fact.started.invocation.invocationId),
+          `${label}: started`,
+        );
+      }
+    }
+  }
+  // The generator does produce the case under test.
+  assert.ok(multiple > 100, `${multiple} calls with several invocations`);
+});
+
+test("every event id in the facts has its journal sequence beside it", async () => {
+  // The kitchen sink uses every loop option; a second journal has calls of
+  // one turn that finish in the reverse of the order they were issued.
+  const sink = await kitchenSink();
+  const h = await harness("sequences");
+  const release: Array<() => void> = [];
+  const outcome = h.run(
+    [
+      {
+        toolCalls: [
+          { id: "slow", name: "alpha" },
+          { id: "fast", name: "alpha" },
+        ],
+      },
+      "done",
+    ],
+    {
+      actions: {
+        async execute(invocation) {
+          if (invocation.call.id === "slow") {
+            await new Promise<void>((resolve) => release.push(resolve));
+          } else {
+            setTimeout(() => release.forEach((resolve) => resolve()), 5);
+          }
+          return {
+            invocationId: invocation.invocationId,
+            status: "succeeded",
+            content: [{ type: "text", text: "ran" }],
+          };
+        },
+      },
+    },
+  );
+  assert.deepEqual(await outcome, { status: "completed", turns: 2 });
+
+  let checked = 0;
+  for (const events of [sink.events, sink.childEvents, await h.events()]) {
+    const sequenceOf = new Map(
+      events.map((event) => [event.id, event.sequence]),
+    );
+    const pair = (eventId: string | null, sequence: number | null) => {
+      assert.equal(sequence, eventId === null ? null : sequenceOf.get(eventId));
+      if (eventId !== null) checked += 1;
+    };
+    for (const fact of projectToolCalls(events)) {
+      pair(fact.messageEventId, fact.messageSequence);
+      pair(fact.openRequestEventId, fact.openRequestSequence);
+      for (const decision of fact.decisions) {
+        pair(decision.eventId, decision.sequence);
+      }
+      for (const request of fact.requests) {
+        pair(request.eventId, request.sequence);
+        assert.equal(
+          request.decisionSequence,
+          request.decisionEventId === undefined
+            ? undefined
+            : sequenceOf.get(request.decisionEventId),
+        );
+      }
+      for (const result of fact.results) pair(result.eventId, result.sequence);
+      const starts = [fact.started, ...fact.invocations.map((i) => i.started)];
+      for (const started of starts) {
+        if (started !== null) pair(started.eventId, started.sequence);
+      }
+      for (const completion of [
+        ...fact.completions,
+        ...fact.invocations.flatMap((invocation) => invocation.completions),
+      ]) {
+        pair(completion.eventId, completion.sequence);
+      }
+    }
+  }
+  assert.ok(checked > 40, `only ${checked} event ids were checked`);
+
+  // The facts come in the order the calls were issued. The sequences give
+  // the order their receipts were journaled without reading the events.
+  const facts = projectToolCalls(await h.events());
+  assert.deepEqual(
+    facts.map((fact) => fact.callId),
+    ["slow", "fast"],
+  );
+  assert.deepEqual(
+    [...facts]
+      .sort(
+        (left, right) =>
+          left.completions.at(-1)!.sequence -
+          right.completions.at(-1)!.sequence,
+      )
+      .map((fact) => fact.callId),
+    ["fast", "slow"],
+  );
+  // A request names the decision it follows, with that decision's sequence.
+  const held = projectToolCalls(sink.events).flatMap((fact) => fact.requests);
+  assert.ok(held.length > 0);
+  for (const request of held) {
+    assert.equal(typeof request.decisionSequence, "number");
+    assert.ok(request.decisionSequence! < request.sequence);
+  }
 });
 
 test("projectToolCalls is pure: it changes nothing and repeats itself", async () => {

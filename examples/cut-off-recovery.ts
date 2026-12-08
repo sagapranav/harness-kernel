@@ -18,6 +18,7 @@
 import {
   MemoryJournalStore,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type CanonicalMessage,
@@ -26,7 +27,6 @@ import {
 import {
   fixedRuntime,
   scriptedModel,
-  userMessage,
   type ScriptedReplyInput,
 } from "@sagapranav/harness-kernel/testing";
 
@@ -70,7 +70,7 @@ async function scenario(
       };
     },
   };
-  await journal.append("demo", userMessage("Write the report.", runtime));
+  await journal.append("demo", userMessage("Write the report.", { runtime }));
   const outcome = await runAgentLoop({
     sessionId: "demo",
     config,

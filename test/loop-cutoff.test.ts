@@ -6,7 +6,6 @@ import {
   MemoryMailboxStore,
   ProviderEncodingError,
   createChatCompletionStreamAccumulator,
-  fixedRuntime,
   foldProjection,
   fromOpenAIChatCompletion,
   inspectActionState,
@@ -33,6 +32,7 @@ import {
   type ToolCallBlock,
   type ToolResultBlock,
 } from "../src/index.js";
+import { fixedRuntime } from "../src/testing.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
@@ -428,7 +428,9 @@ test("nonsense cut-off options are rejected before anything is journaled", async
     { recoverMalformedToolCalls: { maxConsecutive: 1.5 } },
     { recoverMalformedToolCalls: { maxConsecutive: "2" } },
     { recoverMalformedToolCalls: { maxConsecutives: 2 } },
-    { recoverMalformedToolCalls: { message: "retry" } },
+    { recoverMalformedToolCalls: { message: "" } },
+    { recoverMalformedToolCalls: { message: 7 } },
+    { continueAfterOutputLimit: { message: null } },
     { recoverMalformedToolCalls: new Date(0) },
     { continueAfterOutputLimit: new Map([["maxConsecutive", 1]]) },
     { continueAfterOutputLimit: "yes" },
