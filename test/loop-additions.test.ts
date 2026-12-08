@@ -7,10 +7,14 @@ import {
   FIXED_RUNTIME_NOW,
   MALFORMED_CALL_STATUS,
   MemoryJournalStore,
+  ModelCallError,
   OUTPUT_LIMIT_CONTINUATION_STATUS,
   fixedRuntime,
+  foldProjection,
+  measureBudgetUsage,
   runAgentLoop,
   scriptedModel,
+  telemetryProjection,
   userMessage,
   type ActionExecutor,
   type ActionInvocation,
@@ -628,4 +632,312 @@ test("an outcome with nothing held has no heldCalls, and no gate means no key is
     ofType(await pending.events(), EVENT_TYPES.authorizationDecided).length,
     0,
   );
+});
+
+// ---------------------------------------------------------------------------
+// ModelCallError: detail on a thrown model call
+// ---------------------------------------------------------------------------
+
+const PLACEHOLDER_TELEMETRY = {
+  provider: "test",
+  model: "test-model",
+  latencyMs: 0,
+  usage: { inputTokens: 0, outputTokens: 0 },
+  stopReason: "error",
+};
+
+function completions(events: JournalEvent[]): Array<Record<string, unknown>> {
+  return ofType(events, EVENT_TYPES.modelCallCompleted).map(
+    (event) => event.data,
+  );
+}
+
+test("any thrown value that is not a ModelCallError journals exactly what it did", async () => {
+  class HttpError extends Error {
+    // Looks like the new class; is not it.
+    readonly detail = { status: 429 };
+    readonly latencyMs = 12;
+    readonly telemetry = { costUsd: 1 };
+  }
+  const h = await harness("thrown-plain", [
+    { throws: "connection reset" },
+    { throws: new HttpError("rate limited") },
+    { throws: { code: "ECONNRESET" } },
+    "done",
+  ]);
+  assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
+    status: "completed",
+    turns: 1,
+  });
+  const failed = completions(await h.events()).slice(0, 3);
+  for (const data of failed) {
+    assert.deepEqual(Object.keys(data), ["error", "telemetry"]);
+    assert.deepEqual(data.telemetry, PLACEHOLDER_TELEMETRY);
+  }
+  assert.deepEqual(
+    failed.map((data) => data.error),
+    ["connection reset", "rate limited", "[object Object]"],
+  );
+  // Free to the budget and to the projection, as before.
+  const events = await h.events();
+  assert.equal(measureBudgetUsage(events).costUsd, 0);
+  assert.equal(
+    foldProjection(h.sessionId, events, telemetryProjection).state
+      .thrownModelCalls,
+    3,
+  );
+});
+
+test("a ModelCallError journals its detail, latency and telemetry under failure", async () => {
+  const cause = new Error("socket hang up");
+  const outage = new ModelCallError("stream ended after 900 s", {
+    detail: { kind: "stream_cut", httpStatus: 200, bytes: 48_213 },
+    latencyMs: 900_000,
+    telemetry: {
+      requestId: "req_123",
+      servedModel: "test-model-0613",
+      upstreamProvider: "Example",
+      usage: { inputTokens: 1200, outputTokens: 4096, cacheReadTokens: 800 },
+      costUsd: 0.07,
+    },
+    cause,
+  });
+  assert.equal(outage.name, "ModelCallError");
+  assert.equal(outage.message, "stream ended after 900 s");
+  assert.equal(outage.cause, cause);
+  assert.ok(outage instanceof Error);
+
+  const seen: Array<{ error: unknown; attempt: number }> = [];
+  const h = await harness("thrown-detail", [
+    { throws: outage },
+    { throws: new ModelCallError("rate limited") },
+    "done",
+  ]);
+  assert.deepEqual(
+    await h.run({
+      modelRetryDelayMs: (error, attempt) => {
+        seen.push({ error, attempt });
+        // The policy reads the detail instead of parsing the message.
+        return error instanceof ModelCallError ? 0 : null;
+      },
+    }),
+    { status: "completed", turns: 1 },
+  );
+  // The retry hook is handed the very object the invoker threw.
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.error, outage);
+  assert.equal(seen[0]!.attempt, 1);
+  assert.equal(seen[1]!.attempt, 2);
+
+  const events = await h.events();
+  const [first, second, answered] = completions(events);
+  assert.deepEqual(first, {
+    // What every reader already sees for a thrown call, unchanged.
+    error: "stream ended after 900 s",
+    telemetry: PLACEHOLDER_TELEMETRY,
+    // What the host knew, verbatim. The cause is not journaled.
+    failure: {
+      detail: { kind: "stream_cut", httpStatus: 200, bytes: 48_213 },
+      latencyMs: 900_000,
+      telemetry: {
+        requestId: "req_123",
+        servedModel: "test-model-0613",
+        upstreamProvider: "Example",
+        usage: { inputTokens: 1200, outputTokens: 4096, cacheReadTokens: 800 },
+        costUsd: 0.07,
+      },
+    },
+  });
+  // The class alone, with nothing to add, still marks the event.
+  assert.deepEqual(second, {
+    error: "rate limited",
+    telemetry: PLACEHOLDER_TELEMETRY,
+    failure: {},
+  });
+  assert.equal("failure" in answered!, false);
+  // Nothing about the failure reaches the model.
+  assert.equal(JSON.stringify(h.model.seen).includes("stream_cut"), false);
+
+  // Without a retry policy the run ends failed with the message, as before.
+  const once = await harness("thrown-detail-once", [{ throws: outage }]);
+  assert.deepEqual(await once.run(), {
+    status: "failed",
+    turns: 1,
+    error: "stream ended after 900 s",
+  });
+});
+
+test("a ModelCallError field that cannot be journaled is left out and named, and the run goes on", async () => {
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  const h = await harness("thrown-invalid", [
+    {
+      throws: new ModelCallError("bad detail", {
+        detail: { when: 10n },
+        latencyMs: 250,
+        telemetry: { costUsd: 0.5 },
+      }),
+    },
+    {
+      throws: new ModelCallError("bad figures", {
+        detail: { kind: "http", status: 503 },
+        latencyMs: -1,
+        telemetry: { costUsd: -2 },
+      }),
+    },
+    {
+      throws: new ModelCallError("bad usage", {
+        detail: circular,
+        telemetry: {
+          usage: { outputTokens: 1.5 },
+        },
+      }),
+    },
+    {
+      throws: new ModelCallError("not telemetry", {
+        telemetry: "fast" as unknown as { costUsd: number },
+      }),
+    },
+    "done",
+  ]);
+  assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
+    status: "completed",
+    turns: 1,
+  });
+  const failures = completions(await h.events())
+    .slice(0, 4)
+    .map((data) => data.failure);
+  assert.deepEqual(failures, [
+    {
+      latencyMs: 250,
+      telemetry: { costUsd: 0.5 },
+      invalid: ["detail is not durable JSON: $.when is not JSON-serializable"],
+    },
+    {
+      detail: { kind: "http", status: 503 },
+      invalid: [
+        "latencyMs must be a non-negative finite number",
+        "telemetry costUsd must be a non-negative finite number",
+      ],
+    },
+    {
+      invalid: [
+        "detail is not durable JSON: $.self contains a cycle",
+        "telemetry outputTokens must be a non-negative safe integer",
+      ],
+    },
+    { invalid: ["telemetry must be an object"] },
+  ]);
+  // Only the valid cost was counted.
+  assert.equal(measureBudgetUsage(await h.events()).costUsd, 0.5);
+});
+
+test("a thrown call is free unless its ModelCallError reports a cost, and the projection agrees", async () => {
+  const billed = (costUsd: number | undefined, outputTokens = 100) =>
+    new ModelCallError("stream cut", {
+      latencyMs: 2_000,
+      telemetry: {
+        usage: { inputTokens: 1000, outputTokens, reasoningTokens: 7 },
+        ...(costUsd === undefined ? {} : { costUsd }),
+      },
+    });
+  const retry = { modelRetryDelayMs: () => 0 };
+  /** The projection's figures are the budget's, at every prefix. */
+  const agree = (sessionId: string, events: JournalEvent[]) => {
+    for (let cut = 0; cut <= events.length; cut += 1) {
+      const prefix = events.slice(0, cut);
+      const usage = measureBudgetUsage(prefix);
+      const { state } = foldProjection(sessionId, prefix, telemetryProjection);
+      assert.equal(state.costUsd, usage.costUsd, `${sessionId} cost at ${cut}`);
+      assert.equal(
+        state.unpricedModelCalls,
+        usage.unpriced.length,
+        `${sessionId} unpriced at ${cut}`,
+      );
+      // Both read the same tokens: accepted calls plus what a failure
+      // reported. (A rejected response is the one place they differ, and
+      // none is journaled here.)
+      assert.equal(
+        state.inputTokens + state.outputTokens,
+        usage.tokens,
+        `${sessionId} tokens at ${cut}`,
+      );
+    }
+    return foldProjection(sessionId, events, telemetryProjection);
+  };
+
+  // A reported cost is counted by both, and the call is still a thrown one.
+  const priced = await harness("thrown-cost", [
+    { throws: billed(0.25) },
+    { throws: billed(undefined, 40) },
+    { text: "done", costUsd: 0.5, usage: { inputTokens: 10, outputTokens: 2 } },
+  ]);
+  assert.deepEqual(await priced.run(retry), { status: "completed", turns: 1 });
+  const summary = agree("thrown-cost", await priced.events());
+  assert.equal(summary.version, 4);
+  assert.equal(summary.state.costUsd, 0.75);
+  assert.equal(summary.state.unpricedModelCalls, 0);
+  assert.equal(summary.state.thrownModelCalls, 2);
+  assert.equal(summary.state.modelCalls, 3);
+  assert.equal(summary.state.stopReasons.error, 2);
+  // What the two failures reported is in the sums.
+  assert.equal(summary.state.inputTokens, 1000 + 1000 + 10);
+  assert.equal(summary.state.outputTokens, 100 + 40 + 2);
+  assert.equal(summary.state.reasoningTokens, 14);
+  assert.equal(summary.state.latencyMs, 4_000);
+  assert.deepEqual(measureBudgetUsage(await priced.events()), {
+    costUsd: 0.75,
+    tokens: 1000 + 100 + 1000 + 40 + 10 + 2,
+    actions: 0,
+    modelCalls: 3,
+    modelCallsStarted: 3,
+    unpriced: [],
+  });
+
+  // A cost budget is stopped by what failed calls reported...
+  const capped = await harness("thrown-cost-capped", [
+    { throws: billed(0.6) },
+    { throws: billed(0.6) },
+    "never reached",
+  ]);
+  const budget = { maxCostUsd: 1 };
+  assert.equal((await capped.run({ budget })).status, "failed");
+  assert.equal((await capped.run({ budget })).status, "failed");
+  assert.deepEqual(await capped.run({ budget }), {
+    status: "limited",
+    turns: 0,
+    limit: 1,
+    kind: "cost",
+  });
+  assert.equal(capped.model.seen.length, 2);
+  agree("thrown-cost-capped", await capped.events());
+
+  // ...and is not failed by one that reports none: it stays free.
+  const free = await harness("thrown-free", [
+    { throws: billed(undefined) },
+    { text: "done", costUsd: 0.1 },
+  ]);
+  assert.deepEqual(await free.run({ ...retry, budget: { maxCostUsd: 1 } }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(agree("thrown-free", await free.events()).state.costUsd, 0.1);
+
+  // Reported tokens count toward a token budget.
+  const tokens = await harness("thrown-tokens", [
+    { throws: billed(undefined, 500) },
+    { text: "done", costUsd: 0 },
+    "never reached",
+  ]);
+  assert.deepEqual(
+    await tokens.run({ ...retry, budget: { maxTokens: 1500 } }),
+    { status: "completed", turns: 1 },
+  );
+  assert.deepEqual(await tokens.run({ budget: { maxTokens: 1500 } }), {
+    status: "limited",
+    turns: 0,
+    limit: 1500,
+    kind: "tokens",
+  });
+  agree("thrown-tokens", await tokens.events());
 });

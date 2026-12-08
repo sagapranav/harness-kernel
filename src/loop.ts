@@ -34,6 +34,7 @@ import type {
   ModelStreamEvent,
   ModelTelemetry,
   NormalizedModelResponse,
+  TokenUsage,
   ToolCallBlock,
 } from "./protocol.js";
 
@@ -122,6 +123,110 @@ export interface ModelInvoker {
     request: ModelRequest,
     signal?: AbortSignal,
   ): Promise<NormalizedModelResponse>;
+}
+
+/**
+ * Telemetry a host observed for a model call before it failed: any subset of
+ * `ModelTelemetry`, with any subset of `usage`. `latencyMs` is not here; it
+ * is `ModelCallError.latencyMs`.
+ */
+export type ModelCallFailureTelemetry = Partial<
+  Omit<ModelTelemetry, "latencyMs" | "usage">
+> & { usage?: Partial<TokenUsage> };
+
+export interface ModelCallErrorOptions {
+  /**
+   * What the host knows about the failure, as JSON-serializable data: an
+   * HTTP status, a provider error code, whether it was a network outage or
+   * a stream cut, how many bytes arrived. The kernel records it and does
+   * not read it.
+   */
+  detail?: unknown;
+  /** How long the call ran before it failed, in milliseconds. */
+  latencyMs?: number;
+  /**
+   * What the provider reported before the failure, when it reported
+   * anything: a request id, the served model, usage so far, a cost.
+   */
+  telemetry?: ModelCallFailureTelemetry;
+  /** The underlying error, kept as `Error.cause`. Not journaled. */
+  cause?: unknown;
+}
+
+/**
+ * What the loop journals as `failure` on the `model.call.completed` event of
+ * a model call that threw a `ModelCallError`: the fields the error carried,
+ * each only when it was given and valid.
+ */
+export interface ModelCallFailure {
+  /** `ModelCallError.detail`, copied. */
+  detail?: unknown;
+  /** `ModelCallError.latencyMs`. */
+  latencyMs?: number;
+  /** `ModelCallError.telemetry`, copied. */
+  telemetry?: ModelCallFailureTelemetry;
+  /**
+   * One sentence for each field the error carried that could not be
+   * journaled (a `detail` that is not JSON, a negative `latencyMs`, a
+   * `telemetry` with a malformed figure). That field is left out; the others
+   * are kept, and the run goes on as for any thrown call. Absent when every
+   * given field was valid.
+   */
+  invalid?: string[];
+}
+
+/**
+ * An error a `ModelInvoker` may throw to say more about a failed call than a
+ * message string can. A model invocation that throws is journaled as a
+ * `model.call.completed` event with `error` (the message) and placeholder
+ * telemetry (`latencyMs: 0`, zero usage, `stopReason: "error"`). When, and
+ * only when, the thrown value is an instance of this class, the event also
+ * carries `failure`: the `detail`, `latencyMs` and `telemetry` given here.
+ * `error` and the placeholder `telemetry` are journaled exactly as for any
+ * other thrown value, so readers that know nothing of `failure` see what
+ * they always saw. Any other thrown value journals no `failure`.
+ *
+ * Throwing it changes nothing else about the turn: `modelRetryDelayMs`
+ * receives this same error object and decides whether to retry, and without
+ * a retry the run ends `failed` with the message.
+ *
+ * Budget: a thrown call is free unless `telemetry.costUsd` is given, in
+ * which case that cost is counted; `telemetry.usage` tokens are counted
+ * toward `maxTokens`. A thrown call with no `costUsd` never makes a cost
+ * budget fail as unpriced, exactly as before. `measureBudgetUsage()` and
+ * `telemetryProjection` read the same fields and agree.
+ *
+ * The constructor does not validate. A field the loop cannot journal is left
+ * out and named in `failure.invalid`; it never fails the run. The class is
+ * matched with `instanceof`, so it must come from the same copy of the
+ * kernel as the loop.
+ *
+ * ```ts
+ * throw new ModelCallError("stream ended after 900 s", {
+ *   detail: { kind: "stream_cut", httpStatus: 200 },
+ *   latencyMs: 900_000,
+ *   telemetry: { requestId: "req_123", usage: { outputTokens: 4096 } },
+ * });
+ * ```
+ */
+export class ModelCallError extends Error {
+  /** See `ModelCallErrorOptions.detail`. */
+  readonly detail?: unknown;
+  /** See `ModelCallErrorOptions.latencyMs`. */
+  readonly latencyMs?: number;
+  /** See `ModelCallErrorOptions.telemetry`. */
+  readonly telemetry?: ModelCallFailureTelemetry;
+
+  constructor(message: string, options: ModelCallErrorOptions = {}) {
+    super(
+      message,
+      options.cause === undefined ? undefined : { cause: options.cause },
+    );
+    this.name = "ModelCallError";
+    if (options.detail !== undefined) this.detail = options.detail;
+    if (options.latencyMs !== undefined) this.latencyMs = options.latencyMs;
+    if (options.telemetry !== undefined) this.telemetry = options.telemetry;
+  }
 }
 
 export interface ActionExecutor {
@@ -213,7 +318,10 @@ export interface AgentLoopOptions {
   /**
    * Retry policy for thrown model invocations. Return a delay in milliseconds
    * to retry the same turn, or null to record a failed outcome. Every attempt
-   * is journaled as its own model.call.started/completed pair.
+   * is journaled as its own model.call.started/completed pair. `error` is
+   * the value the invoker threw, untouched: a `ModelCallError` arrives as
+   * that object, with its `detail`, so the policy can tell an outage from a
+   * rate limit without parsing the message.
    */
   modelRetryDelayMs?: (
     error: unknown,
@@ -795,6 +903,17 @@ function scanActionState(events: JournalEvent[]): {
   return { neverStarted, unresolved, missingResults };
 }
 
+const MODEL_STOP_REASONS: readonly string[] = [
+  "end",
+  "tool_use",
+  "length",
+  "content_filter",
+  "pause",
+  "error",
+  "aborted",
+  "unknown",
+];
+
 function telemetryProtocolError(value: unknown): string | null {
   const telemetry = record(value);
   if (telemetry === null) return "model telemetry must be an object";
@@ -804,17 +923,7 @@ function telemetryProtocolError(value: unknown): string | null {
     return "model telemetry model must be a non-empty string";
   if (!nonNegativeNumber(telemetry.latencyMs))
     return "model telemetry latencyMs must be a non-negative finite number";
-  const allowedStops = [
-    "end",
-    "tool_use",
-    "length",
-    "content_filter",
-    "pause",
-    "error",
-    "aborted",
-    "unknown",
-  ];
-  if (!allowedStops.includes(String(telemetry.stopReason)))
+  if (!MODEL_STOP_REASONS.includes(String(telemetry.stopReason)))
     return "model telemetry stopReason is invalid";
   const usage = record(telemetry.usage);
   if (usage === null) return "model telemetry usage must be an object";
@@ -854,6 +963,96 @@ function telemetryProtocolError(value: unknown): string | null {
     }
   }
   return null;
+}
+
+const TOKEN_USAGE_COUNTS = [
+  "inputTokens",
+  "outputTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+] as const;
+
+/** Why partial telemetry cannot be journaled; null when every field is sound. */
+function failureTelemetryError(value: unknown): string | null {
+  const telemetry = record(value);
+  if (telemetry === null) return "telemetry must be an object";
+  try {
+    assertJsonSerializable(telemetry);
+  } catch (error) {
+    return `telemetry is not durable JSON: ${errorText(error)}`;
+  }
+  for (const key of ["provider", "model"]) {
+    const field = telemetry[key];
+    if (
+      field !== undefined &&
+      (typeof field !== "string" || field.length === 0)
+    ) {
+      return `telemetry ${key} must be a non-empty string`;
+    }
+  }
+  for (const key of ["requestId", "servedModel", "upstreamProvider"]) {
+    if (telemetry[key] !== undefined && typeof telemetry[key] !== "string") {
+      return `telemetry ${key} must be a string`;
+    }
+  }
+  if (
+    telemetry.stopReason !== undefined &&
+    !MODEL_STOP_REASONS.includes(String(telemetry.stopReason))
+  ) {
+    return "telemetry stopReason is invalid";
+  }
+  if (telemetry.usage !== undefined) {
+    const usage = record(telemetry.usage);
+    if (usage === null) return "telemetry usage must be an object";
+    for (const key of TOKEN_USAGE_COUNTS) {
+      if (usage[key] !== undefined && !tokenCount(usage[key])) {
+        return `telemetry ${key} must be a non-negative safe integer`;
+      }
+    }
+  }
+  if (telemetry.retries !== undefined && !tokenCount(telemetry.retries)) {
+    return "telemetry retries must be a non-negative safe integer";
+  }
+  if (
+    telemetry.costUsd !== undefined &&
+    !nonNegativeNumber(telemetry.costUsd)
+  ) {
+    return "telemetry costUsd must be a non-negative finite number";
+  }
+  return null;
+}
+
+/**
+ * The `failure` field for a thrown `ModelCallError`. Never throws: whatever
+ * the error carries, the failed call still gets its completion event.
+ */
+function modelCallFailure(error: ModelCallError): ModelCallFailure {
+  const failure: ModelCallFailure = {};
+  const invalid: string[] = [];
+  try {
+    const { detail, latencyMs, telemetry } = error;
+    if (detail !== undefined) {
+      try {
+        failure.detail = cloneJson(detail);
+      } catch (problem) {
+        invalid.push(`detail is not durable JSON: ${errorText(problem)}`);
+      }
+    }
+    if (latencyMs !== undefined) {
+      if (nonNegativeNumber(latencyMs)) failure.latencyMs = latencyMs;
+      else invalid.push("latencyMs must be a non-negative finite number");
+    }
+    if (telemetry !== undefined) {
+      const problem = failureTelemetryError(telemetry);
+      if (problem === null) failure.telemetry = cloneJson(telemetry);
+      else invalid.push(problem);
+    }
+  } catch (problem) {
+    invalid.push(`the error could not be read: ${errorText(problem)}`);
+  }
+  if (invalid.length > 0) failure.invalid = invalid;
+  return failure;
 }
 
 /**
@@ -1887,8 +2086,17 @@ function journaledReceiptCompletion(events: JournalEvent[]): string[] | null {
 }
 
 export interface BudgetUsage {
+  /**
+   * Journaled cost in USD, read from the same three places as `tokens`,
+   * plus what the pricing hooks return. A call that threw is free unless
+   * its `failure.telemetry` carries a `costUsd`.
+   */
   costUsd: number;
-  /** Sum of `usage.inputTokens + usage.outputTokens` as journaled. */
+  /**
+   * Sum of `usage.inputTokens + usage.outputTokens` as journaled: from
+   * `telemetry` of an accepted call, `responseTelemetry` of a rejected one,
+   * and `failure.telemetry` of a call that threw a `ModelCallError`.
+   */
   tokens: number;
   /** `action.started` events. */
   actions: number;
@@ -2034,16 +2242,27 @@ class BudgetMeter {
     const telemetry = record(
       rejected ? data.responseTelemetry : data.telemetry,
     );
-    const tokens = record(telemetry?.usage);
-    for (const key of ["inputTokens", "outputTokens"]) {
-      if (tokenCount(tokens?.[key]))
-        this.usage.tokens += tokens![key] as number;
+    // An invocation that threw has placeholder telemetry. What the host
+    // observed before the failure, if it threw a ModelCallError, is under
+    // `failure.telemetry` and is counted on top; with none the call adds
+    // what it always did.
+    const thrown = failed && !rejected;
+    const observed = thrown ? record(record(data.failure)?.telemetry) : null;
+    let priced = false;
+    for (const source of [telemetry, observed]) {
+      if (source === null) continue;
+      const tokens = record(source.usage);
+      for (const key of ["inputTokens", "outputTokens"]) {
+        if (tokenCount(tokens?.[key]))
+          this.usage.tokens += tokens![key] as number;
+      }
+      if (nonNegativeNumber(source.costUsd)) {
+        this.usage.costUsd += source.costUsd as number;
+        priced = true;
+      }
     }
-    if (telemetry !== null && nonNegativeNumber(telemetry.costUsd)) {
-      this.usage.costUsd += telemetry.costUsd as number;
-      return;
-    }
-    if (failed && !rejected) {
+    if (priced) return;
+    if (thrown) {
       this.unaccountedFailureEventId = event.id;
       return;
     }
@@ -2997,6 +3216,11 @@ export async function runAgentLoop(
               usage: { inputTokens: 0, outputTokens: 0 },
               stopReason: "error",
             },
+            // Only a ModelCallError says more than its message. Any other
+            // thrown value journals exactly the two fields above.
+            ...(error instanceof ModelCallError
+              ? { failure: modelCallFailure(error) }
+              : {}),
           },
         });
         const retryDelay =
