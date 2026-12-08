@@ -7,7 +7,7 @@
 // Completions endpoint: canonical context encodes with toOpenAIChatInput(),
 // SSE chunks stream through sseJsonEvents() into an accumulator that emits
 // live ModelStreamEvents, and the loop journals only the complete
-// normalized response — streaming is a live projection, not durable state.
+// normalized response. Streaming is a live projection, not durable state.
 import {
   MemoryJournalStore,
   MemorySessionCatalog,

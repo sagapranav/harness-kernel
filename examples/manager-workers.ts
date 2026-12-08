@@ -7,7 +7,7 @@
 // a worker host runs the child (which uses its own tool), and the child's
 // conclusion returns to the manager as one model-visible observation. Which
 // provider runs each session is configuration, not an orchestration
-// primitive — the manager is Anthropic-configured and the worker
+// primitive: the manager is Anthropic-configured and the worker
 // OpenAI-configured here purely to show they can differ. Both models are
 // deterministic stand-ins so the example runs offline.
 import {
@@ -199,7 +199,7 @@ const managerActions: ActionExecutor = {
         id: `child_${invocation.idempotencyKey ?? invocation.call.id}`,
         purpose: input.purpose,
         // The manager loop owns the manager journal for this turn, so the
-        // spawn tool must not write child.started to it — the loop records
+        // spawn tool must not write child.started to it. The loop records
         // this spawn as the action receipt instead.
         linkInParent: false,
       },
