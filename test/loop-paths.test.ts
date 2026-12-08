@@ -4,9 +4,12 @@ import {
   EVENT_TYPES,
   MemoryJournalStore,
   fixedRuntime,
+  foldProjection,
+  measureBudgetUsage,
   messageEvent,
   runAgentLoop,
   scriptedModel,
+  telemetryProjection,
   userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
@@ -15,6 +18,7 @@ import {
   type ModelInvoker,
   type ScriptedReplyInput,
 } from "../src/index.js";
+import { kitchenSink } from "./support/kitchen-sink.js";
 
 // Paths of the loop that were implemented and had no test: cancellation by
 // the abort signal, the `content_filter` and `aborted` stop reasons, and
@@ -668,4 +672,91 @@ test("a gate that throws on a turn with a malformed call leaves both calls unans
           .metadata?.status,
     );
   assert.deepEqual(statuses, ["malformed_call", "succeeded", undefined]);
+});
+
+// ---------------------------------------------------------------------------
+// Telemetry
+// ---------------------------------------------------------------------------
+
+test("telemetry counts an action once, however many receipts it has", async () => {
+  const h = await harness();
+  const telemetry = async () =>
+    foldProjection(h.sessionId, await h.events(), telemetryProjection).state;
+  // One action that ends `pending`, and one that fails.
+  const first = await h.run(
+    [
+      {
+        toolCalls: [
+          { id: "call-slow", name: "alpha" },
+          { id: "call-bad", name: "alpha" },
+        ],
+      },
+    ],
+    {
+      actions: {
+        async execute(invocation) {
+          return {
+            invocationId: invocation.invocationId,
+            status: invocation.call.id === "call-slow" ? "pending" : "failed",
+            content: [{ type: "text", text: "..." }],
+          };
+        },
+      },
+    },
+  );
+  assert.equal(first.status, "checkpointed");
+  assert.deepEqual(
+    [(await telemetry()).actionCalls, (await telemetry()).actionFailures],
+    [2, 1],
+  );
+  // The host reconciles the pending one: a second action.completed for the
+  // same action. It is still one action.
+  await h.run(["done"], {
+    reconcileAction: async ({ invocation }) => ({
+      invocationId: invocation.invocationId,
+      status: "failed",
+      content: [{ type: "text", text: "it did not happen" }],
+    }),
+  });
+  const events = await h.events();
+  assert.equal(
+    events.filter((event) => event.type === "action.completed").length,
+    3,
+  );
+  const after = await telemetry();
+  assert.deepEqual([after.actionCalls, after.actionFailures], [2, 2]);
+  assert.equal(after.actionCalls, measureBudgetUsage(events).actions);
+
+  // An action that started and has no receipt yet is an action too.
+  await h.journal.append(h.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.actionStarted,
+    turnId: "turn-crashed",
+    data: {
+      invocation: {
+        invocationId: "inv-lost",
+        sessionId: h.sessionId,
+        turnId: "turn-crashed",
+        call: { type: "tool_call", id: "call-lost", name: "alpha", input: {} },
+      },
+    },
+  });
+  assert.equal((await telemetry()).actionCalls, 3);
+
+  // On a journal that uses every loop option the count is the budget's.
+  const sink = await kitchenSink();
+  const summary = foldProjection(
+    sink.sessionId,
+    sink.events,
+    telemetryProjection,
+  ).state;
+  assert.equal(summary.actionCalls, measureBudgetUsage(sink.events).actions);
+  assert.equal(
+    summary.actionCalls,
+    sink.events.filter((event) => event.type === "action.started").length,
+  );
+  assert.ok(
+    sink.events.filter((event) => event.type === "action.completed").length >
+      summary.actionCalls,
+  );
 });

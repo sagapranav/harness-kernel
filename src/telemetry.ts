@@ -48,7 +48,20 @@ export interface CacheHealthSummary {
 
 export interface TelemetrySummary {
   modelCalls: number;
+  /**
+   * Actions begun: the number of `action.started` events. An action is
+   * counted once whether it has no receipt yet, one, or several (a `pending`
+   * or `unknown` receipt that the host later reconciled). It equals
+   * `measureBudgetUsage(events).actions` for the whole journal. Calls the
+   * gate denied or held, and malformed calls answered without running, never
+   * start and are not counted.
+   */
   actionCalls: number;
+  /**
+   * `action.completed` events whose receipt is `failed`. An executor that
+   * threw is one of them. A `pending` or `unknown` receipt is not a failure;
+   * if it is reconciled to `failed`, that receipt counts once.
+   */
   actionFailures: number;
   /**
    * Sum of `TokenUsage.inputTokens` as each provider reported it. Providers
@@ -333,7 +346,10 @@ function foldCache(
  * `model.call.completed` event: `failure.telemetry.costUsd` is added to
  * `costUsd`, `failure.telemetry.usage` to the token sums, and
  * `failure.latencyMs` to `latencyMs`. A journal with no such event folds to
- * the same state under versions 3 and 4.
+ * the same state under versions 3 and 4. Version 4 also counts `actionCalls`
+ * from `action.started` instead of `action.completed`, so an action with two
+ * receipts (reconciled after `pending` or `unknown`) is one action, as it is
+ * for the budget, and an action with no receipt yet is counted.
  */
 export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
   name: "telemetry",
@@ -448,14 +464,14 @@ export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
         cache: foldCache(state.cache, telemetry),
       };
     }
+    if (event.type === EVENT_TYPES.actionStarted) {
+      return { ...state, actionCalls: state.actionCalls + 1 };
+    }
     if (event.type === EVENT_TYPES.actionCompleted) {
       const receipt = record(record(event.data).receipt);
-      return {
-        ...state,
-        actionCalls: state.actionCalls + 1,
-        actionFailures:
-          state.actionFailures + (receipt.status === "failed" ? 1 : 0),
-      };
+      return receipt.status === "failed"
+        ? { ...state, actionFailures: state.actionFailures + 1 }
+        : state;
     }
     return state;
   },
