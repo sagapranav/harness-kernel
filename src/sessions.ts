@@ -2,15 +2,19 @@ import { assertArtifactRef } from "./artifacts.js";
 import { assertJsonSerializable, cloneJson, jsonEqual } from "./json.js";
 import { JournalConflictError, type JournalStore } from "./journal.js";
 import {
+  AWAITING_AUTHORIZATION_STATUS,
   EVENT_TYPES,
   omitUnansweredToolCalls,
   projectContext,
 } from "./projection.js";
 import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 import type {
+  CanonicalMessage,
   ChildResult,
+  ContentBlock,
   ContextProjection,
   ImmutableRunConfig,
+  JournalEvent,
   SessionDescriptor,
 } from "./protocol.js";
 
@@ -341,6 +345,143 @@ export function immutableConfigConflict(
   );
 }
 
+interface LineageLevel {
+  session: SessionDescriptor;
+  events: JournalEvent[];
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** The message a context-visible event carries, as `projectContext()` reads it. */
+function contextMessage(event: JournalEvent): CanonicalMessage | null {
+  if (!event.affectsContext) return null;
+  const message = record(event.data).message;
+  return typeof message === "object" && message !== null
+    ? (message as CanonicalMessage)
+    : null;
+}
+
+/** Projects a lineage, root first, each level inheriting the one above. */
+function projectLevels(levels: LineageLevel[]): ContextProjection {
+  let projection: ContextProjection | undefined;
+  for (const level of levels) {
+    projection = projectContext(
+      level.session.id,
+      level.events,
+      projection === undefined
+        ? {}
+        : {
+            inheritedMessages: projection.messages,
+            inheritedEvidenceRefs: projection.evidenceRefs,
+          },
+    );
+  }
+  return projection!;
+}
+
+/**
+ * Ids of the awaiting-authorization placeholder messages of one journal
+ * whose call has since started: an `action.started` for the call follows
+ * the placeholder. From then on the placeholder no longer stands for the
+ * call's result.
+ */
+function startedPlaceholderIds(events: JournalEvent[]): string[] {
+  const started: string[] = [];
+  // Per call id, the placeholders written since the call was last issued.
+  const waiting = new Map<string, string[]>();
+  for (const event of events) {
+    const message = contextMessage(event);
+    if (message !== null && Array.isArray(message.content)) {
+      const placeholder =
+        message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
+      for (const block of message.content as Array<ContentBlock | null>) {
+        if (block?.type === "tool_call" && typeof block.id === "string") {
+          waiting.delete(block.id);
+        } else if (
+          placeholder &&
+          block?.type === "tool_result" &&
+          typeof block.toolCallId === "string"
+        ) {
+          const ids = waiting.get(block.toolCallId) ?? [];
+          ids.push(message.id);
+          waiting.set(block.toolCallId, ids);
+        }
+      }
+    }
+    if (event.type !== EVENT_TYPES.actionStarted) continue;
+    const callId = record(record(record(event.data).invocation).call).id;
+    if (typeof callId !== "string") continue;
+    started.push(...(waiting.get(callId) ?? []));
+    waiting.delete(callId);
+  }
+  return started;
+}
+
+/**
+ * What `omitUnansweredToolCalls()` did to `before`: the messages it left
+ * out, and the ones it returned as a copy with fewer blocks.
+ */
+function difference(
+  before: CanonicalMessage[],
+  after: CanonicalMessage[],
+): { omitted: CanonicalMessage[]; trimmed: CanonicalMessage[] } {
+  const kept = new Set(after);
+  const original = new Set(before);
+  const copies = new Set(
+    after.filter((message) => !original.has(message)).map(({ id }) => id),
+  );
+  const omitted: CanonicalMessage[] = [];
+  const trimmed: CanonicalMessage[] = [];
+  for (const message of before) {
+    if (kept.has(message)) continue;
+    (copies.has(message.id) ? trimmed : omitted).push(message);
+  }
+  return { omitted, trimmed };
+}
+
+/**
+ * The lineage with the evidence refs of the given messages removed from the
+ * events that carry them. The messages themselves stay, so every level
+ * projects exactly as before apart from its evidence refs.
+ */
+function withoutEvidenceOf(
+  levels: LineageLevel[],
+  messages: CanonicalMessage[],
+): LineageLevel[] {
+  const objects = new Set<unknown>(messages);
+  // A projection can hold a copy of a journaled message (a tool message
+  // that lost a superseded result); such a copy is matched by its id.
+  const journaled = new Set<unknown>(
+    levels.flatMap((level) => level.events.map(contextMessage)),
+  );
+  const ids = new Set(
+    messages.filter((message) => !journaled.has(message)).map(({ id }) => id),
+  );
+  return levels.map((level) => ({
+    session: level.session,
+    events: level.events.map((event) => {
+      const message = contextMessage(event);
+      if (message === null) return event;
+      if (!objects.has(message) && !ids.has(message.id)) return event;
+      const data = { ...record(event.data) };
+      delete data.evidenceRefs;
+      if (typeof data.result === "object" && data.result !== null) {
+        const result = { ...record(data.result) };
+        delete result.evidenceRefs;
+        data.result = result;
+      }
+      const metadata = { ...record(message.metadata) };
+      delete metadata.evidenceRefs;
+      data.message = { ...message, metadata };
+      return { ...event, data };
+    }),
+  }));
+}
+
 export interface CreateSessionOptions {
   /**
    * The session id. Default: `runtime.createId("session")`. It must be new:
@@ -379,8 +520,9 @@ export interface ForkSessionOptions extends CreateSessionOptions {
    *
    * A point between a tool call and its result is legal too, and it is where
    * the default lands when `fork()` is called from inside a tool executor.
-   * The child then does not inherit the assistant message whose call was
-   * unanswered at that point; see `SessionManager.project()`.
+   * The child then inherits the assistant message that issued the call only
+   * if the child's own journal holds the call's result; see
+   * `SessionManager.project()`.
    */
   atEventId?: string;
   /**
@@ -576,74 +718,129 @@ export class SessionManager {
    * messages; a grandchild inherits through each ancestor's fork event in
    * turn. Pass it to the loop as `project: () => sessions.project(id)`.
    *
-   * The inherited part is always a transcript a provider accepts. If the
-   * fork event lies between a tool call and its result, as it does for a
-   * child forked from inside a tool executor, the assistant message that
-   * issued the unanswered call is left out of what the child inherits,
-   * together with any results its other calls already had
-   * (`omitUnansweredToolCalls()`). The child then starts from the context
-   * the parent's model was last called with. The parent's own projection is
-   * not affected, and nothing in either journal changes.
+   * A tool call never appears without its result because of where the fork
+   * point lies. If the fork event is between a tool call and its result, as
+   * it is for a child forked from inside a tool executor, one of two things
+   * holds:
+   *
+   * - The session's own journal holds the result of that call (the host
+   *   wrote it there, usually to hand the child its task). The call and the
+   *   result are shown, paired, exactly as before 0.3.2. If the same message
+   *   issued other calls that have no result, it is shown as a copy without
+   *   them.
+   * - Nothing answers the call. The message that issued it is left out of
+   *   what the session inherits, with the results its other calls already
+   *   had, and with the evidence refs those messages carried. The session
+   *   then starts from the context the parent's model was last called with.
+   *
+   * A placeholder left by the authorization gate stands for a call's result
+   * while the call is held, but not once the call has started. What was left
+   * out is named in `omittedMessageIds` and `trimmedMessageIds`; both are
+   * absent when everything inherited is shown, and the projection is then
+   * the one earlier versions returned. A session's own messages are never
+   * left out, the parent's own projection is not affected, and nothing in
+   * any journal changes. See `omitUnansweredToolCalls()` for the rule.
    */
   async project(sessionId: string): Promise<ContextProjection> {
-    return this.projectRecursive(sessionId, new Set());
+    const levels = await this.lineage(sessionId);
+    const self = levels.at(-1)!;
+    if (levels.length === 1) {
+      return projectContext(self.session.id, self.events);
+    }
+    const ancestors = levels.slice(0, -1);
+    const inherited = projectLevels(ancestors);
+    const whole = projectContext(self.session.id, self.events, {
+      inheritedMessages: inherited.messages,
+      inheritedEvidenceRefs: inherited.evidenceRefs,
+    });
+    // A compaction of the session's own that covers what it inherited shows
+    // none of it, so there is nothing to leave out.
+    const compaction = self.events.find(
+      (event) => event.id === whole.compactionEventId,
+    );
+    if (record(compaction?.data).scope === "including_inherited") return whole;
+
+    const shown = omitUnansweredToolCalls(inherited.messages, {
+      followedBy: projectContext(self.session.id, self.events).messages,
+      startedPlaceholderIds: ancestors.flatMap((level) =>
+        startedPlaceholderIds(level.events),
+      ),
+    });
+    const { omitted, trimmed } = difference(inherited.messages, shown);
+    if (omitted.length === 0 && trimmed.length === 0) return whole;
+    return {
+      ...projectContext(self.session.id, self.events, {
+        inheritedMessages: shown,
+        inheritedEvidenceRefs:
+          omitted.length === 0
+            ? inherited.evidenceRefs
+            : projectLevels(withoutEvidenceOf(ancestors, omitted)).evidenceRefs,
+      }),
+      ...(omitted.length === 0
+        ? {}
+        : { omittedMessageIds: omitted.map((message) => message.id) }),
+      ...(trimmed.length === 0
+        ? {}
+        : { trimmedMessageIds: trimmed.map((message) => message.id) }),
+    };
   }
 
-  private async projectRecursive(
-    sessionId: string,
-    visited: Set<string>,
-  ): Promise<ContextProjection> {
-    if (visited.has(sessionId))
-      throw new Error(`session ancestry cycle at ${sessionId}`);
-    visited.add(sessionId);
-    const session = await this.requireSession(sessionId);
-    const events = await this.journal.read(session.id);
-
-    if (
-      session.parentSessionId === undefined ||
-      session.forkEventId === undefined
-    ) {
-      return projectContext(session.id, events);
-    }
-
-    const parent = await this.requireSession(session.parentSessionId);
-    const parentEvents = await this.journal.read(parent.id);
-    const fork = parentEvents.find((event) => event.id === session.forkEventId);
-    if (fork === undefined)
-      throw new Error(`missing fork event ${session.forkEventId}`);
-    const inherited = await this.projectAt(parent, fork.sequence, visited);
-    return projectContext(session.id, events, {
-      inheritedMessages: omitUnansweredToolCalls(inherited.messages),
-      inheritedEvidenceRefs: inherited.evidenceRefs,
+  /**
+   * The messages a child session's context starts with: its ancestors'
+   * context through each fork event, as `project()` shows it before any
+   * compaction of the session's own. A tool call that has no result at the
+   * fork point is in it only when the session's own journal answers it (see
+   * `project()`). Empty for a root session.
+   *
+   * This is the `inherited` input of `toAtifTrajectory()`: the copied steps
+   * of the export are then the ones the session's model was shown.
+   */
+  async inheritedMessages(sessionId: string): Promise<CanonicalMessage[]> {
+    const levels = await this.lineage(sessionId);
+    if (levels.length === 1) return [];
+    const ancestors = levels.slice(0, -1);
+    return omitUnansweredToolCalls(projectLevels(ancestors).messages, {
+      followedBy: levels.at(-1)!.events.flatMap((event) => {
+        const message = contextMessage(event);
+        return message === null ? [] : [message];
+      }),
+      startedPlaceholderIds: ancestors.flatMap((level) =>
+        startedPlaceholderIds(level.events),
+      ),
     });
   }
 
-  private async projectAt(
-    session: SessionDescriptor,
-    throughSequence: number,
-    visited: Set<string>,
-  ): Promise<ContextProjection> {
-    const events = await this.journal.read(session.id, { throughSequence });
-    if (
-      session.parentSessionId === undefined ||
-      session.forkEventId === undefined
-    ) {
-      return projectContext(session.id, events);
+  /**
+   * The session and its ancestors, root first. Each ancestor's events stop
+   * at the fork event of the session below it.
+   */
+  private async lineage(sessionId: string): Promise<LineageLevel[]> {
+    const levels: LineageLevel[] = [];
+    const visited = new Set<string>();
+    let session = await this.requireSession(sessionId);
+    let events = await this.journal.read(session.id);
+    for (;;) {
+      if (visited.has(session.id))
+        throw new Error(`session ancestry cycle at ${session.id}`);
+      visited.add(session.id);
+      levels.unshift({ session, events });
+      if (
+        session.parentSessionId === undefined ||
+        session.forkEventId === undefined
+      ) {
+        return levels;
+      }
+      if (visited.has(session.parentSessionId)) {
+        throw new Error(`session ancestry cycle at ${session.parentSessionId}`);
+      }
+      const forkEventId = session.forkEventId;
+      const parent = await this.requireSession(session.parentSessionId);
+      const parentEvents = await this.journal.read(parent.id);
+      const fork = parentEvents.findIndex((event) => event.id === forkEventId);
+      if (fork < 0) throw new Error(`missing fork event ${forkEventId}`);
+      session = parent;
+      events = parentEvents.slice(0, fork + 1);
     }
-    if (visited.has(session.parentSessionId)) {
-      throw new Error(`session ancestry cycle at ${session.parentSessionId}`);
-    }
-    visited.add(session.parentSessionId);
-    const parent = await this.requireSession(session.parentSessionId);
-    const parentEvents = await this.journal.read(parent.id);
-    const fork = parentEvents.find((event) => event.id === session.forkEventId);
-    if (fork === undefined)
-      throw new Error(`missing fork event ${session.forkEventId}`);
-    const inherited = await this.projectAt(parent, fork.sequence, visited);
-    return projectContext(session.id, events, {
-      inheritedMessages: omitUnansweredToolCalls(inherited.messages),
-      inheritedEvidenceRefs: inherited.evidenceRefs,
-    });
   }
 
   private async requireSession(sessionId: string): Promise<SessionDescriptor> {

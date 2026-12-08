@@ -478,6 +478,22 @@ export interface ContextProjection {
   rawThroughSequence: number;
   compactionEventId: string | null;
   evidenceRefs: ArtifactRef[];
+  /**
+   * Ids of the inherited messages that `SessionManager.project()` left out
+   * of `messages` because a tool call of the parent had no result at the
+   * fork point and none in this session: the message that issued the call
+   * and the results its other calls had. In the order they would have
+   * appeared. Present only when at least one message was left out; a
+   * projection that shows everything it inherited has no such field.
+   */
+  omittedMessageIds?: string[];
+  /**
+   * Ids of the inherited messages that are in `messages` as a copy without
+   * some of their blocks, for the same reason: a message of several tool
+   * calls of which this session answered one itself is shown without the
+   * calls that have no result. Present only when there is one.
+   */
+  trimmedMessageIds?: string[];
 }
 
 export interface ContextCompaction {
