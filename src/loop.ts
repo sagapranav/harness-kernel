@@ -197,7 +197,15 @@ export interface ModelCallErrorOptions {
    * What the host knows about the failure, as JSON-serializable data: an
    * HTTP status, a provider error code, whether it was a network outage or
    * a stream cut, how many bytes arrived. The kernel records it and does
-   * not read it.
+   * not read it; the shape is the host's own.
+   *
+   * An object property whose value is `undefined` is left out, at any
+   * depth, as `JSON.stringify` leaves it out, so an optional field may be
+   * written `{ httpStatus: response?.status }`. Anything else that is not
+   * JSON still cannot be journaled: a function, a bigint, a symbol, a
+   * non-finite number, `undefined` inside an array, a class instance, a
+   * cycle. The whole `detail` is then left out and `failure.invalid` says
+   * why.
    */
   detail?: unknown;
   /** How long the call ran before it failed, in milliseconds. */
@@ -217,7 +225,12 @@ export interface ModelCallErrorOptions {
  * each only when it was given and valid.
  */
 export interface ModelCallFailure {
-  /** `ModelCallError.detail`, copied. */
+  /**
+   * `ModelCallError.detail`, copied without object properties whose value
+   * was `undefined`. Typed `unknown` because its shape is the host's: the
+   * kernel never reads it, and a reader narrows it to what its own invoker
+   * writes.
+   */
   detail?: unknown;
   /** `ModelCallError.latencyMs`. */
   latencyMs?: number;
@@ -252,8 +265,9 @@ export interface ModelCallFailure {
  * message string can. A model invocation that throws is journaled as a
  * `model.call.completed` event with `error` (the message) and placeholder
  * telemetry (`latencyMs: 0`, zero usage, `stopReason: "error"`). When, and
- * only when, the thrown value is an instance of this class, the event also
- * carries `failure`: the `detail`, `latencyMs` and `telemetry` given here.
+ * only when, the thrown value is a `ModelCallError` (`isModelCallError()`
+ * is true for it), the event also carries `failure`: the `detail`,
+ * `latencyMs` and `telemetry` given here.
  * `error` and the placeholder `telemetry` are journaled exactly as for any
  * other thrown value, so readers that know nothing of `failure` see what
  * they always saw. Any other thrown value journals no `failure`.
@@ -285,8 +299,9 @@ export interface ModelCallFailure {
  * The constructor does not validate. The loop reads `telemetry` field by
  * field: a field it cannot journal is left out and named in
  * `failure.invalid`, the valid ones are kept, and it never fails the run.
- * The class is matched with `instanceof`, so it must come from the same
- * copy of the kernel as the loop.
+ * The loop recognises the class with `isModelCallError()`, not with
+ * `instanceof`, so an error built by a second copy of the kernel in the
+ * same process is journaled the same way.
  *
  * ```ts
  * throw new ModelCallError("stream ended after 900 s", {
@@ -313,6 +328,34 @@ export class ModelCallError extends Error {
     if (options.detail !== undefined) this.detail = options.detail;
     if (options.latencyMs !== undefined) this.latencyMs = options.latencyMs;
     if (options.telemetry !== undefined) this.telemetry = options.telemetry;
+  }
+}
+
+const MODEL_CALL_ERROR_BRAND = Symbol.for(
+  "@sagapranav/harness-kernel/ModelCallError",
+);
+Object.defineProperty(ModelCallError.prototype, MODEL_CALL_ERROR_BRAND, {
+  value: true,
+});
+
+/**
+ * Whether `value` is a `ModelCallError`, from this copy of the kernel or
+ * from another one. Two copies can be installed side by side (a host and
+ * a provider adapter each resolving their own), and then `instanceof` is
+ * false for an error built by the other copy. The class is recognised by a
+ * `Symbol.for()` mark on its prototype, which every copy shares. The loop
+ * uses this check, so a `ModelCallError` from any copy journals its
+ * `failure`; use it in a retry hook for the same reason. Never throws.
+ */
+export function isModelCallError(value: unknown): value is ModelCallError {
+  try {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      (value as Record<symbol, unknown>)[MODEL_CALL_ERROR_BRAND] === true
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -1563,11 +1606,80 @@ function failureTelemetryFieldError(
       return "telemetry latencyMs is not read; give latencyMs on the error itself";
     default:
       try {
-        assertJsonSerializable(field);
+        assertJsonSerializable(withoutUndefinedProperties(field));
         return null;
       } catch (error) {
         return `telemetry ${key} is not durable JSON: ${errorText(error)}`;
       }
+  }
+}
+
+/**
+ * `value` as `JSON.stringify` would see its objects: a copy in which a
+ * plain object's property whose value is `undefined` is absent, at any
+ * depth. Nothing else is changed or forgiven. Whatever is not a plain
+ * object or a plain dense array (a class instance, an accessor, a symbol
+ * key, a hole) is kept as it is, and a cycle stays a cycle, for the JSON
+ * check that follows to reject.
+ */
+function withoutUndefinedProperties(
+  value: unknown,
+  ancestors = new Map<object, unknown>(),
+): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  if (ancestors.has(value)) return ancestors.get(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
+  const keys = Reflect.ownKeys(value);
+  try {
+    if (Array.isArray(value)) {
+      if (
+        prototype !== Array.prototype ||
+        keys.length !== value.length + 1 ||
+        !keys.every(
+          (key, index) =>
+            key === (index < value.length ? String(index) : "length") &&
+            "value" in (Object.getOwnPropertyDescriptor(value, key) ?? {}),
+        )
+      ) {
+        return value;
+      }
+      const items: unknown[] = [];
+      ancestors.set(value, items);
+      for (const item of value) {
+        items.push(withoutUndefinedProperties(item, ancestors));
+      }
+      return items;
+    }
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    const descriptors = keys.map((key) =>
+      Object.getOwnPropertyDescriptor(value, key),
+    );
+    if (
+      keys.some((key) => typeof key !== "string") ||
+      descriptors.some(
+        (descriptor) =>
+          descriptor === undefined ||
+          descriptor.enumerable !== true ||
+          !("value" in descriptor),
+      )
+    ) {
+      return value;
+    }
+    const copy: Record<string, unknown> = {};
+    ancestors.set(value, copy);
+    for (const [index, key] of keys.entries()) {
+      const item: unknown = descriptors[index]!.value;
+      if (item === undefined) continue;
+      Object.defineProperty(copy, key, {
+        value: withoutUndefinedProperties(item, ancestors),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return copy;
+  } finally {
+    ancestors.delete(value);
   }
 }
 
@@ -1629,12 +1741,13 @@ function readFailureTelemetry(value: unknown): {
             problem = `telemetry ${name} must be a non-negative safe integer`;
         } else {
           try {
-            assertJsonSerializable(figure);
+            assertJsonSerializable(withoutUndefinedProperties(figure));
           } catch (error) {
             problem = `telemetry usage.${name} is not durable JSON: ${errorText(error)}`;
           }
         }
-        if (problem === null) figures[name] = cloneJson(figure);
+        if (problem === null)
+          figures[name] = cloneJson(withoutUndefinedProperties(figure));
         else {
           invalid.push(problem);
           if (counted) usageProblem ??= problem;
@@ -1646,7 +1759,8 @@ function readFailureTelemetry(value: unknown): {
       continue;
     }
     const problem = failureTelemetryFieldError(key, field);
-    if (problem === null) kept[key] = cloneJson(field);
+    if (problem === null)
+      kept[key] = cloneJson(withoutUndefinedProperties(field));
     else {
       invalid.push(problem);
       if (key === "costUsd") costProblem = problem;
@@ -1680,7 +1794,7 @@ function modelCallFailure(error: ModelCallError): ModelCallFailure {
     const { detail, latencyMs, telemetry } = error;
     if (detail !== undefined) {
       try {
-        failure.detail = cloneJson(detail);
+        failure.detail = cloneJson(withoutUndefinedProperties(detail));
       } catch (problem) {
         invalid.push(`detail is not durable JSON: ${errorText(problem)}`);
       }
@@ -4047,7 +4161,7 @@ export async function runAgentLoop(
             },
             // Only a ModelCallError says more than its message. Any other
             // thrown value journals exactly the two fields above.
-            ...(error instanceof ModelCallError
+            ...(isModelCallError(error)
               ? { failure: modelCallFailure(error) }
               : {}),
           },

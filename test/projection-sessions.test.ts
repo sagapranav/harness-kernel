@@ -7,6 +7,7 @@ import {
   compactionBoundaryError,
   foldProjection,
   ImmutableConfigConflictError,
+  isImmutableConfigConflictError,
   MemoryJournalStore,
   MemorySessionCatalog,
   SessionManager,
@@ -480,6 +481,7 @@ test("a config conflict names the top-level fields that differ", async () => {
         (error: unknown) => {
           // A class a host can test for, with the facts as fields.
           assert.ok(error instanceof ImmutableConfigConflictError);
+          assert.ok(isImmutableConfigConflictError(error));
           assert.ok(error instanceof Error);
           assert.equal(error.name, "ImmutableConfigConflictError");
           assert.equal(error.configId, "fixed-id");
@@ -508,6 +510,26 @@ test("a config conflict names the top-level fields that differ", async () => {
       );
       // The comparison is as strict as it was, and the stored value stands.
       assert.deepEqual(await catalog.getConfig("fixed-id"), stored);
+    }
+    // The guard recognises the error of another copy of the kernel, where
+    // instanceof does not, and nothing else.
+    const specifier = "../src/sessions.js?second-copy";
+    const second = (await import(
+      specifier
+    )) as typeof import("../src/sessions.js");
+    const foreign = new second.ImmutableConfigConflictError(stored, {
+      ...stored,
+      version: 2,
+    });
+    assert.equal(foreign instanceof ImmutableConfigConflictError, false);
+    assert.equal(isImmutableConfigConflictError(foreign), true);
+    assert.deepEqual(foreign.fields, ["version"]);
+    for (const other of [
+      new Error("immutable config conflict: fixed-id"),
+      null,
+      "ImmutableConfigConflictError",
+    ]) {
+      assert.equal(isImmutableConfigConflictError(other), false);
     }
     // A second SessionManager on the same file root, as after a restart.
     const journal = new MemoryJournalStore();

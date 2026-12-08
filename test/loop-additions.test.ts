@@ -9,6 +9,7 @@ import {
   ModelCallError,
   OUTPUT_LIMIT_CONTINUATION_STATUS,
   foldProjection,
+  isModelCallError,
   measureBudgetUsage,
   runAgentLoop,
   telemetryProjection,
@@ -947,6 +948,165 @@ test("a ModelCallError journals its detail, latency and telemetry under failure"
     turns: 1,
     error: "stream ended after 900 s",
   });
+});
+
+test("a detail property left undefined is journaled as absent, and what is not JSON is still refused", async () => {
+  class Status {
+    code = 503;
+  }
+  const circular: Record<string, unknown> = { kind: undefined };
+  circular.self = circular;
+  const details: unknown[] = [
+    // The natural way to write an optional field.
+    { kind: "http", httpStatus: undefined },
+    {
+      kind: "stream_cut",
+      response: { status: 200, retryAfter: undefined },
+      chunks: [{ bytes: 10, note: undefined }],
+    },
+    // Still not JSON, whatever else the object holds.
+    { kind: "http", parse: () => 1, httpStatus: undefined },
+    { kind: "http", at: 10n },
+    { kind: "http", headers: [undefined] },
+    { kind: "http", status: new Status() },
+    circular,
+    Object.defineProperty({ kind: "http" }, "status", {
+      get: () => 503,
+      enumerable: true,
+    }),
+  ];
+  const h = await harness("thrown-undefined", [
+    ...details.map((detail) => ({
+      throws: new ModelCallError("failed", {
+        detail,
+        // The same rule for a telemetry field the kernel does not know.
+        telemetry: { region: { name: "eu", zone: undefined } } as never,
+      }),
+    })),
+    "done",
+  ]);
+  assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
+    status: "completed",
+    turns: 1,
+  });
+  const failures = completions(await h.events())
+    .slice(0, details.length)
+    .map((data) => data.failure as { detail?: unknown; invalid?: string[] });
+  for (const failure of failures) {
+    assert.deepEqual((failure as { telemetry?: unknown }).telemetry, {
+      region: { name: "eu" },
+    });
+  }
+  assert.deepEqual(
+    failures.map((failure) => [failure.detail, failure.invalid]),
+    [
+      [{ kind: "http" }, undefined],
+      [
+        {
+          kind: "stream_cut",
+          response: { status: 200 },
+          chunks: [{ bytes: 10 }],
+        },
+        undefined,
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.parse is not JSON-serializable"],
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.at is not JSON-serializable"],
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.headers[0] is not JSON-serializable"],
+      ],
+      [
+        undefined,
+        ["detail is not durable JSON: $.status must be a plain object"],
+      ],
+      [undefined, ["detail is not durable JSON: $.self contains a cycle"]],
+      [
+        undefined,
+        [
+          "detail is not durable JSON: $.status must be an enumerable data property",
+        ],
+      ],
+    ],
+  );
+  // The detail on the error object itself is the host's, untouched.
+  assert.deepEqual(details[0], { kind: "http", httpStatus: undefined });
+});
+
+test("a ModelCallError from another copy of the kernel is recognised by its mark, not by instanceof", async () => {
+  // A second copy of the kernel in one process: the same module loaded
+  // under another URL, as a duplicate in node_modules would be.
+  const specifier = "../src/loop.js?second-copy";
+  const second = (await import(specifier)) as typeof import("../src/loop.js");
+  assert.notEqual(second.ModelCallError, ModelCallError);
+  const foreign = new second.ModelCallError("rate limited", {
+    detail: { httpStatus: 429 },
+    telemetry: { requestId: "req_other_copy" },
+  });
+  assert.equal(foreign instanceof ModelCallError, false);
+  assert.equal(isModelCallError(foreign), true);
+  assert.equal(second.isModelCallError(new ModelCallError("x")), true);
+  assert.equal(isModelCallError(new ModelCallError("x")), true);
+  // A subclass, and any error that carries the mark.
+  class Throttled extends ModelCallError {}
+  assert.equal(isModelCallError(new Throttled("x")), true);
+  const lookAlike = Object.assign(new Error("from elsewhere"), {
+    [Symbol.for("@sagapranav/harness-kernel/ModelCallError")]: true,
+    detail: { httpStatus: 500 },
+  });
+  assert.equal(isModelCallError(lookAlike), true);
+  // Everything else is not one, and nothing makes the check throw.
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  for (const other of [
+    new Error("plain"),
+    { name: "ModelCallError", message: "named like one" },
+    null,
+    undefined,
+    "ModelCallError",
+    proxy,
+  ]) {
+    assert.equal(isModelCallError(other), false);
+  }
+
+  // The loop journals the foreign error's failure, and the retry hook can
+  // tell what it is the same way.
+  const seen: boolean[] = [];
+  const h = await harness("thrown-foreign", [
+    { throws: foreign },
+    { throws: lookAlike },
+    "done",
+  ]);
+  assert.deepEqual(
+    await h.run({
+      modelRetryDelayMs: (error) => {
+        seen.push(isModelCallError(error));
+        return 0;
+      },
+    }),
+    { status: "completed", turns: 1 },
+  );
+  assert.deepEqual(seen, [true, true]);
+  assert.deepEqual(
+    completions(await h.events())
+      .slice(0, 2)
+      .map((data) => [data.error, data.failure]),
+    [
+      [
+        "rate limited",
+        {
+          detail: { httpStatus: 429 },
+          telemetry: { requestId: "req_other_copy" },
+        },
+      ],
+      ["from elsewhere", { detail: { httpStatus: 500 } }],
+    ],
+  );
 });
 
 test("a ModelCallError field that cannot be journaled is left out and named, and the run goes on", async () => {

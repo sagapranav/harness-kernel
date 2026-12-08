@@ -327,9 +327,10 @@ export class MemorySessionCatalog implements SessionCatalog {
  * the fix is a literal `createdAt`, or a new `id` when the config did change.
  *
  * The message starts with `immutable config conflict: <id>`, as it always
- * has. Test for the class with `instanceof`, and read `configId` and
- * `fields` instead of parsing the message. Exported so that other catalog
- * adapters report the conflict the same way:
+ * has. Test for it with `isImmutableConfigConflictError()`, which also
+ * recognises one thrown by another copy of the kernel, and read `configId`
+ * and `fields` instead of parsing the message. Exported so that other
+ * catalog adapters report the conflict the same way:
  * `throw new ImmutableConfigConflictError(stored, given)`.
  */
 export class ImmutableConfigConflictError extends Error {
@@ -364,6 +365,38 @@ export class ImmutableConfigConflictError extends Error {
     this.name = "ImmutableConfigConflictError";
     this.configId = incoming.id;
     this.fields = fields;
+  }
+}
+
+const IMMUTABLE_CONFIG_CONFLICT_BRAND = Symbol.for(
+  "@sagapranav/harness-kernel/ImmutableConfigConflictError",
+);
+Object.defineProperty(
+  ImmutableConfigConflictError.prototype,
+  IMMUTABLE_CONFIG_CONFLICT_BRAND,
+  { value: true },
+);
+
+/**
+ * Whether `value` is an `ImmutableConfigConflictError`, from this copy of
+ * the kernel or from another one. Two copies can be installed side by side
+ * (a host and one of its dependencies each resolving their own), and then
+ * `instanceof` is false for an error the other copy threw. The class is
+ * recognised by a `Symbol.for()` mark on its prototype, which every copy
+ * shares. Never throws.
+ */
+export function isImmutableConfigConflictError(
+  value: unknown,
+): value is ImmutableConfigConflictError {
+  try {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      (value as Record<symbol, unknown>)[IMMUTABLE_CONFIG_CONFLICT_BRAND] ===
+        true
+    );
+  } catch {
+    return false;
   }
 }
 
