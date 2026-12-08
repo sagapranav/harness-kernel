@@ -432,6 +432,7 @@ test("a held call shows as awaiting authorization under the key the outcome repo
   assert.deepEqual(held.decisions, [
     {
       eventId: held.decisions[0]!.eventId,
+      sequence: held.decisions[0]!.sequence,
       decision: "ask",
       reason: "needs a human",
       request: { level: 2 },
@@ -442,7 +443,9 @@ test("a held call shows as awaiting authorization under the key the outcome repo
   assert.deepEqual(held.requests, [
     {
       eventId: held.openRequestEventId,
+      sequence: held.openRequestSequence,
       decisionEventId: held.decisions[0]!.eventId,
+      decisionSequence: held.decisions[0]!.sequence,
       reason: "needs a human",
       request: { level: 2 },
     },
@@ -532,6 +535,8 @@ test("a result written by the host, with no action trace, is `answered`", async 
   );
   assert.deepEqual(facts[0]!.result, {
     eventId: facts[0]!.result!.eventId,
+    // The third event of the journal: the user message, the call, this.
+    sequence: 3,
     messageId: "tool-1",
     block: facts[0]!.result!.block,
     status: null,
@@ -922,6 +927,106 @@ test("projectToolCalls and inspectActionState agree on journals the loop would n
   }
   // The generator does produce the case under test.
   assert.ok(multiple > 100, `${multiple} calls with several invocations`);
+});
+
+test("every event id in the facts has its journal sequence beside it", async () => {
+  // The kitchen sink uses every loop option; a second journal has calls of
+  // one turn that finish in the reverse of the order they were issued.
+  const sink = await kitchenSink();
+  const h = await harness("sequences");
+  const release: Array<() => void> = [];
+  const outcome = h.run(
+    [
+      {
+        toolCalls: [
+          { id: "slow", name: "alpha" },
+          { id: "fast", name: "alpha" },
+        ],
+      },
+      "done",
+    ],
+    {
+      actions: {
+        async execute(invocation) {
+          if (invocation.call.id === "slow") {
+            await new Promise<void>((resolve) => release.push(resolve));
+          } else {
+            setTimeout(() => release.forEach((resolve) => resolve()), 5);
+          }
+          return {
+            invocationId: invocation.invocationId,
+            status: "succeeded",
+            content: [{ type: "text", text: "ran" }],
+          };
+        },
+      },
+    },
+  );
+  assert.deepEqual(await outcome, { status: "completed", turns: 2 });
+
+  let checked = 0;
+  for (const events of [sink.events, sink.childEvents, await h.events()]) {
+    const sequenceOf = new Map(
+      events.map((event) => [event.id, event.sequence]),
+    );
+    const pair = (eventId: string | null, sequence: number | null) => {
+      assert.equal(sequence, eventId === null ? null : sequenceOf.get(eventId));
+      if (eventId !== null) checked += 1;
+    };
+    for (const fact of projectToolCalls(events)) {
+      pair(fact.messageEventId, fact.messageSequence);
+      pair(fact.openRequestEventId, fact.openRequestSequence);
+      for (const decision of fact.decisions) {
+        pair(decision.eventId, decision.sequence);
+      }
+      for (const request of fact.requests) {
+        pair(request.eventId, request.sequence);
+        assert.equal(
+          request.decisionSequence,
+          request.decisionEventId === undefined
+            ? undefined
+            : sequenceOf.get(request.decisionEventId),
+        );
+      }
+      for (const result of fact.results) pair(result.eventId, result.sequence);
+      const starts = [fact.started, ...fact.invocations.map((i) => i.started)];
+      for (const started of starts) {
+        if (started !== null) pair(started.eventId, started.sequence);
+      }
+      for (const completion of [
+        ...fact.completions,
+        ...fact.invocations.flatMap((invocation) => invocation.completions),
+      ]) {
+        pair(completion.eventId, completion.sequence);
+      }
+    }
+  }
+  assert.ok(checked > 40, `only ${checked} event ids were checked`);
+
+  // The facts come in the order the calls were issued. The sequences give
+  // the order their receipts were journaled without reading the events.
+  const facts = projectToolCalls(await h.events());
+  assert.deepEqual(
+    facts.map((fact) => fact.callId),
+    ["slow", "fast"],
+  );
+  assert.deepEqual(
+    [...facts]
+      .sort(
+        (left, right) =>
+          left.completions.at(-1)!.sequence -
+          right.completions.at(-1)!.sequence,
+      )
+      .map((fact) => fact.callId),
+    ["fast", "slow"],
+  );
+  // A request names the decision it follows, with that decision's sequence.
+  const held = projectToolCalls(sink.events).flatMap((fact) => fact.requests);
+  assert.ok(held.length > 0);
+  for (const request of held) {
+    assert.equal(typeof request.decisionSequence, "number");
+    assert.ok(request.decisionSequence! < request.sequence);
+  }
 });
 
 test("projectToolCalls is pure: it changes nothing and repeats itself", async () => {

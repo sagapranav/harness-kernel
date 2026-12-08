@@ -838,6 +838,7 @@ interface CallIssuance {
   call: ToolCallBlock | null;
   /** The `message.appended` event that issued the call, and its message. */
   messageEventId: string;
+  messageSequence: number;
   messageId: string;
   sessionId: string;
   turnId: string | null;
@@ -850,13 +851,14 @@ interface CallIssuance {
   denied: { decisionEventId: string; reason: string } | null;
   ask: Omit<CallHold, "requestEventId"> | null;
   openRequestEventId: string | null;
+  openRequestSequence: number | null;
   decisions: ToolCallDecision[];
   requests: ToolCallAuthorizationRequest[];
   results: ToolCallResult[];
   /** Every invocation that started under this issuance, oldest first. */
   invocations: ScannedInvocation[];
   /** Every `action.completed` of those invocations, in journal order. */
-  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  completions: ToolCallCompletion[];
 }
 
 /** One invocation id, as `action.started` and `action.completed` name it. */
@@ -864,9 +866,9 @@ interface ScannedInvocation {
   /** The invocation as the latest event that names it carries it. */
   invocation: ActionInvocation;
   /** Its first `action.started` event, when the journal has one. */
-  started: { eventId: string; invocation: ActionInvocation } | null;
+  started: ToolCallStart | null;
   /** The `action.completed` events journaled for it, oldest first. */
-  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  completions: ToolCallCompletion[];
   /** The call it started under; null when its call id is not a string. */
   issuance: CallIssuance | null;
 }
@@ -934,6 +936,7 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
         callId,
         call: null,
         messageEventId: "",
+        messageSequence: 0,
         messageId: "",
         sessionId: "",
         turnId: null,
@@ -945,6 +948,7 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
         denied: null,
         ask: null,
         openRequestEventId: null,
+        openRequestSequence: null,
         decisions: [],
         requests: [],
         results: [],
@@ -962,6 +966,8 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
     stopReason: string | null;
   } | null = null;
   const starts = new Map<string, ScannedInvocation>();
+  // Where each decision is, for a request that names the one it follows.
+  const decisionSequences = new Map<string, number>();
   const receipts = new Map<string, ActionReceipt>();
   const resultInvocationStatuses = new Map<string, unknown>();
   const start = (invocation: ActionInvocation): ScannedInvocation => {
@@ -998,8 +1004,10 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
       }
       const issuance = issuanceOf(data.callId);
       const request = record(data.request);
+      decisionSequences.set(event.id, event.sequence);
       issuance.decisions.push({
         eventId: event.id,
+        sequence: event.sequence,
         decision: data.decision,
         ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
         ...(typeof data.grant === "string" ? { grant: data.grant } : {}),
@@ -1020,6 +1028,7 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
       } else if (data.decision === "deny") {
         issuance.ask = null;
         issuance.openRequestEventId = null;
+        issuance.openRequestSequence = null;
         issuance.denied ??= {
           decisionEventId: event.id,
           reason: typeof data.reason === "string" ? data.reason : "",
@@ -1027,20 +1036,28 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
       } else {
         issuance.ask = null;
         issuance.openRequestEventId = null;
+        issuance.openRequestSequence = null;
       }
     } else if (event.type === EVENT_TYPES.authorizationRequested) {
       if (typeof data.callId !== "string") continue;
       const issuance = issuanceOf(data.callId);
       const request = record(data.request);
+      const decisionSequence =
+        typeof data.decisionEventId === "string"
+          ? decisionSequences.get(data.decisionEventId)
+          : undefined;
       issuance.requests.push({
         eventId: event.id,
+        sequence: event.sequence,
         ...(typeof data.decisionEventId === "string"
           ? { decisionEventId: data.decisionEventId }
           : {}),
+        ...(decisionSequence === undefined ? {} : { decisionSequence }),
         ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
         ...(request === null ? {} : { request }),
       });
       issuance.openRequestEventId = event.id;
+      issuance.openRequestSequence = event.sequence;
     } else if (event.type === EVENT_TYPES.messageAppended) {
       const message =
         typeof data.message === "object" && data.message !== null
@@ -1076,6 +1093,7 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
             }
             issuance.call = block as unknown as ToolCallBlock;
             issuance.messageEventId = event.id;
+            issuance.messageSequence = event.sequence;
             issuance.messageId = messageId;
             issuance.sessionId = event.sessionId;
             issuance.turnId = event.turnId;
@@ -1097,6 +1115,7 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
             else issuance.hasResult = true;
             issuance.results.push({
               eventId: event.id,
+              sequence: event.sequence,
               messageId,
               block: block as unknown as ToolCallBlockResult,
               status: typeof status === "string" ? status : null,
@@ -1123,7 +1142,11 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
       const invocation = data.invocation as ActionInvocation | undefined;
       if (invocation?.invocationId !== undefined) {
         const entry = start(invocation);
-        entry.started ??= { eventId: event.id, invocation };
+        entry.started ??= {
+          eventId: event.id,
+          sequence: event.sequence,
+          invocation,
+        };
       }
     } else if (event.type === EVENT_TYPES.actionCompleted) {
       const invocation = data.invocation as ActionInvocation | undefined;
@@ -1133,7 +1156,11 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
       if (receipt?.invocationId !== undefined) {
         receipts.set(receipt.invocationId, receipt);
         if (entry !== null && typeof receipt.invocationId === "string") {
-          const completion = { eventId: event.id, receipt };
+          const completion = {
+            eventId: event.id,
+            sequence: event.sequence,
+            receipt,
+          };
           entry.completions.push(completion);
           entry.issuance?.completions.push(completion);
         }
@@ -1242,6 +1269,8 @@ export type ToolCallStatus =
 /** One `authorization.decided` event, as `ToolCallFacts.decisions` lists it. */
 export interface ToolCallDecision {
   eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
   decision: "allow" | "deny" | "ask";
   reason?: string;
   grant?: string;
@@ -1253,7 +1282,15 @@ export interface ToolCallDecision {
 /** One `authorization.requested` event, as `ToolCallFacts.requests` lists it. */
 export interface ToolCallAuthorizationRequest {
   eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  /** The `authorization.decided` event the request says it follows. */
   decisionEventId?: string;
+  /**
+   * The sequence number of that decision, when the journal given has an
+   * `authorization.decided` event with that id before the request.
+   */
+  decisionSequence?: number;
   reason?: string;
   request?: Metadata;
 }
@@ -1262,6 +1299,8 @@ export interface ToolCallAuthorizationRequest {
 export interface ToolCallResult {
   /** The `message.appended` event of the tool message. */
   eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
   /** The tool message's id. */
   messageId: string;
   /** The `tool_result` block itself. */
@@ -1277,6 +1316,22 @@ export interface ToolCallResult {
   placeholder: boolean;
 }
 
+/** One `action.started` event, as the tool-call facts carry it. */
+export interface ToolCallStart {
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  invocation: ActionInvocation;
+}
+
+/** One `action.completed` event, as the tool-call facts carry it. */
+export interface ToolCallCompletion {
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  receipt: ActionReceipt;
+}
+
 /**
  * One invocation of a tool call, as `ToolCallFacts.invocations` lists it:
  * one invocation id, with its `action.started` and its receipts.
@@ -1288,9 +1343,9 @@ export interface ToolCallInvocation {
    * The invocation's `action.started`, or null when the journal has only
    * its `action.completed`.
    */
-  started: { eventId: string; invocation: ActionInvocation } | null;
+  started: ToolCallStart | null;
   /** Every `action.completed` journaled for the invocation, oldest first. */
-  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  completions: ToolCallCompletion[];
   /**
    * The receipt that stands for the invocation: the latest receipt in the
    * journal that names its id, or null. It is the one crash repair reads.
@@ -1319,12 +1374,20 @@ type ToolCallBlockResult = Extract<
  * is a different call with its own entry here. The pair is unique in any
  * journal the loop wrote, because the loop rejects a response that repeats
  * a call id within one message.
+ *
+ * Every event id here has the event's journal sequence number beside it,
+ * so facts can be put in journal order without reading the events again:
+ * an `eventId` has a `sequence` in the same object, and a `<name>EventId`
+ * has a `<name>Sequence`. To list calls in the order their receipts were
+ * journaled, sort by `completions.at(-1)?.sequence`.
  */
 export interface ToolCallFacts {
   /** The `tool_call` block's id. Not unique within a journal. */
   callId: string;
   /** The `message.appended` event whose assistant message issued the call. */
   messageEventId: string;
+  /** The journal sequence number of that event. */
+  messageSequence: number;
   /** That message's id. */
   messageId: string;
   /** The turn the call was issued in. */
@@ -1357,6 +1420,8 @@ export interface ToolCallFacts {
    * and its request was journaled; otherwise null.
    */
   openRequestEventId: string | null;
+  /** The journal sequence number of that event; null when there is none. */
+  openRequestSequence: number | null;
   /**
    * Every invocation the journal records for the call, in the order each
    * first appears. The loop runs a call under exactly one, so a journal it
@@ -1370,12 +1435,12 @@ export interface ToolCallFacts {
    * executor was given. With one invocation, that is the call's
    * `action.started`.
    */
-  started: { eventId: string; invocation: ActionInvocation } | null;
+  started: ToolCallStart | null;
   /**
    * Every `action.completed` for the call, oldest first, whichever of its
    * invocations it belongs to. A reconciled action has more than one.
    */
-  completions: Array<{ eventId: string; receipt: ActionReceipt }>;
+  completions: ToolCallCompletion[];
   /**
    * The receipt that stands: that of the invocation `status` describes, or
    * null. With one invocation it is the latest in `completions`.
@@ -1403,9 +1468,13 @@ export interface ToolCallFacts {
  * it cannot change what the loop does.
  *
  * Returns one entry per issued call, in the order the calls were issued:
- * by the journal position of the assistant message, then by the position of
- * the `tool_call` block in it. A `tool_call` block needs a string `id` and
- * `name` to count, as it does for the loop.
+ * by the journal position of the assistant message (`messageSequence`),
+ * then by the position of the `tool_call` block in it. That is not the
+ * order in which the calls ran or finished: the calls of one turn start
+ * together and settle in any order. Each list inside an entry (`decisions`,
+ * `requests`, `invocations`, `completions`, `results`) is in journal
+ * order, oldest first. A `tool_call` block needs a string `id` and `name`
+ * to count, as it does for the loop.
  *
  * Facts are attributed by the same scan the loop's own crash repair uses
  * (`inspectActionState()`), so the two always agree, and a reused call id
@@ -1475,6 +1544,7 @@ export function projectToolCalls(events: JournalEvent[]): ToolCallFacts[] {
     return {
       callId: issuance.callId,
       messageEventId: issuance.messageEventId,
+      messageSequence: issuance.messageSequence,
       messageId: issuance.messageId,
       turnId: issuance.turnId,
       ordinal: issuance.ordinal,
@@ -1491,6 +1561,7 @@ export function projectToolCalls(events: JournalEvent[]): ToolCallFacts[] {
       decisions: issuance.decisions,
       requests: issuance.requests,
       openRequestEventId: issuance.openRequestEventId,
+      openRequestSequence: issuance.openRequestSequence,
       invocations,
       started: standing?.started ?? null,
       completions: issuance.completions,
