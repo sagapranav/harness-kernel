@@ -7,6 +7,7 @@ import {
   messageEvent,
   projectToolCalls,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
@@ -16,7 +17,6 @@ import {
 import {
   fixedRuntime,
   scriptedModel,
-  userMessage,
   type ScriptedReplyInput,
 } from "../src/testing.js";
 import { kitchenSink } from "./support/kitchen-sink.js";

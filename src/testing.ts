@@ -1,18 +1,17 @@
 /**
  * Deterministic stand-ins for tests and examples: a runtime with counter ids
- * and a fixed clock, a model that replays a script, and a one-line user
- * message. Portable and dependency-free like the rest of the core. Nothing
- * here is used by the kernel itself; it exists so an adopter's first test
- * does not have to hand-write a `NormalizedModelResponse`.
+ * and a fixed clock, and a model that replays a script. Portable and
+ * dependency-free like the rest of the core. Nothing here is used by the
+ * kernel itself; it exists so an adopter's first test does not have to
+ * hand-write a `NormalizedModelResponse`.
  *
  * Import it from `@sagapranav/harness-kernel/testing`. The package root does
  * not export these names: a runtime whose ids repeat must not be reachable
- * from production code by accident.
+ * from production code by accident. `userMessage()`, which production code
+ * does use, is in the root and in `@sagapranav/harness-kernel/projection`.
  */
 import type { ModelInvoker, ModelRequest } from "./loop.js";
-import { messageEvent } from "./projection.js";
 import type {
-  AppendEventInput,
   CanonicalMessage,
   ContentBlock,
   Metadata,
@@ -288,51 +287,4 @@ function deepCopy<T>(value: T, copies = new Map<object, unknown>()): T {
     copy[key] = deepCopy(item, copies);
   }
   return copy as T;
-}
-
-/** Options of `userMessage()`. */
-export interface UserMessageOptions {
-  /**
-   * Source of the message id and timestamp. Default `defaultRuntime`; pass
-   * the test's `fixedRuntime()` for reproducible journals.
-   */
-  runtime?: RuntimeServices;
-}
-
-/**
- * The append input for a user text message, for
- * `journal.append(sessionId, userMessage("Look up the answer."))`. The
- * message id and timestamp come from `options.runtime` (default
- * `defaultRuntime`), id first, the way `scriptedModel()` takes its runtime:
- * `userMessage("Look up the answer.", { runtime })`. It is `messageEvent()`
- * over a one-block user message, so the event is a context-visible
- * `message.appended` with a null turn id.
- *
- * Throws `TypeError` for a `text` that is not a string, and for a second
- * argument that is not an options object: a runtime passed bare is refused
- * instead of being ignored.
- */
-export function userMessage(
-  text: string,
-  options: UserMessageOptions = {},
-): AppendEventInput<{ message: CanonicalMessage }> {
-  if (typeof text !== "string") {
-    throw new TypeError("userMessage text must be a string");
-  }
-  if (
-    typeof options !== "object" ||
-    options === null ||
-    typeof (options as Partial<RuntimeServices>).createId === "function"
-  ) {
-    throw new TypeError(
-      "userMessage options must be an object such as { runtime }",
-    );
-  }
-  const runtime = options.runtime ?? defaultRuntime;
-  return messageEvent({
-    id: runtime.createId("msg"),
-    role: "user",
-    createdAt: runtime.nowIso(),
-    content: [{ type: "text", text }],
-  });
 }

@@ -4,6 +4,7 @@ import {
   MemoryJournalStore,
   defaultRuntime,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
   type ImmutableRunConfig,
   type JournalEvent,
@@ -13,9 +14,9 @@ import {
   FIXED_RUNTIME_NOW,
   fixedRuntime,
   scriptedModel,
-  userMessage,
 } from "../src/testing.js";
 import * as root from "../src/index.js";
+import * as projection from "../src/projection.js";
 import * as testing from "../src/testing.js";
 
 const config: ImmutableRunConfig = {
@@ -50,12 +51,15 @@ test("the helpers are exported from the testing subpath and not from the root", 
     "FIXED_RUNTIME_NOW",
     "fixedRuntime",
     "scriptedModel",
-    "userMessage",
   ]);
   // A runtime whose ids repeat is not one import away from production code.
   for (const name of Object.keys(testing)) {
     assert.equal(name in root, false, `${name} is exported from the root`);
   }
+  // userMessage() is for production code too: it is in the root and in the
+  // projection subpath beside messageEvent(), and not here.
+  assert.equal(root.userMessage, projection.userMessage);
+  assert.equal(typeof root.userMessage, "function");
 });
 
 test("fixedRuntime counts ids from one counter and never moves its clock", async () => {
@@ -240,7 +244,7 @@ test("scriptedModel can answer from what it is shown, and copies what it saw", a
   );
 });
 
-test("userMessage is a context-visible user text message from the runtime", () => {
+test("userMessage is a context-visible user text message from the runtime, with optional metadata", () => {
   const runtime = fixedRuntime();
   assert.deepEqual(userMessage("Look up the answer.", { runtime }), {
     category: "context",
@@ -274,6 +278,22 @@ test("userMessage is a context-visible user text message from the runtime", () =
     () => userMessage("hi", null as never),
     /userMessage options must be an object/,
   );
+  // Metadata is journaled as given, and absent when not given.
+  const tagged = userMessage("hi", {
+    runtime,
+    metadata: { source: "slack", thread: "T1" },
+  }).data.message;
+  assert.deepEqual(tagged.metadata, { source: "slack", thread: "T1" });
+  assert.equal(
+    "metadata" in userMessage("hi", { runtime }).data.message,
+    false,
+  );
+  for (const metadata of [null, "tag", ["tag"]]) {
+    assert.throws(
+      () => userMessage("hi", { metadata: metadata as never }),
+      /^TypeError: userMessage metadata must be an object$/,
+    );
+  }
 });
 
 test("a scripted reply's content is copied, and a context no cloner accepts is still recorded", async () => {

@@ -10,6 +10,7 @@ import {
   feedbackEvent,
   runAgentLoop,
   workspaceChangeEvent,
+  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
@@ -19,7 +20,6 @@ import {
 import {
   fixedRuntime,
   scriptedModel,
-  userMessage,
   type ScriptedReplyInput,
 } from "../../src/testing.js";
 

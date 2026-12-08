@@ -12,6 +12,7 @@ import {
   measureBudgetUsage,
   runAgentLoop,
   telemetryProjection,
+  userMessage,
   type ActionExecutor,
   type ActionInvocation,
   type AgentLoopOptions,
@@ -29,7 +30,6 @@ import {
   FIXED_RUNTIME_NOW,
   fixedRuntime,
   scriptedModel,
-  userMessage,
   type ScriptedModel,
   type ScriptedReplyInput,
 } from "../src/testing.js";

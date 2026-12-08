@@ -11,11 +11,12 @@ import {
   SessionManager,
   createMemoryStorage,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
   type CanonicalMessage,
   type ImmutableRunConfig,
 } from "@sagapranav/harness-kernel";
-import { scriptedModel, userMessage } from "@sagapranav/harness-kernel/testing";
+import { scriptedModel } from "@sagapranav/harness-kernel/testing";
 
 const storage = createMemoryStorage();
 const journal = storage.journal;

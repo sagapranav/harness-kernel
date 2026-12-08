@@ -21,6 +21,7 @@ import {
   projectContext,
   runAgentLoop,
   telemetryProjection,
+  userMessage,
   type ActionAuthorization,
   type ActionExecutor,
   type ActionInvocation,
@@ -36,7 +37,6 @@ import {
 import {
   fixedRuntime,
   scriptedModel as kernelScriptedModel,
-  userMessage,
   type ScriptedModel,
 } from "../src/testing.js";
 

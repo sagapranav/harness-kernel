@@ -12,6 +12,7 @@ import {
   toAtifTrajectory,
   toOpenAIChatInput,
   toOpenAIInput,
+  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ArtifactRef,
@@ -23,7 +24,6 @@ import {
 import {
   fixedRuntime,
   scriptedModel,
-  userMessage,
   type ScriptedReplyInput,
 } from "../src/testing.js";
 

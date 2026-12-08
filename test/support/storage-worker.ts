@@ -7,12 +7,13 @@ import {
   SessionManager,
   defaultRuntime,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
   type ArtifactRef,
   type ImmutableRunConfig,
   type RuntimeServices,
 } from "../../src/index.js";
-import { scriptedModel, userMessage } from "../../src/testing.js";
+import { scriptedModel } from "../../src/testing.js";
 import {
   FileMailboxStore,
   JsonlJournalStore,

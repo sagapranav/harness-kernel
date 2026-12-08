@@ -9,7 +9,9 @@ import type {
   ContextCompaction,
   ContextProjection,
   JournalEvent,
+  Metadata,
 } from "./protocol.js";
+import { defaultRuntime, type RuntimeServices } from "./runtime.js";
 
 export const EVENT_TYPES = {
   sessionStarted: "session.started",
@@ -527,6 +529,68 @@ export function messageEvent(
     turnId,
     data: { message },
   };
+}
+
+/** Options of `userMessage()`. */
+export interface UserMessageOptions {
+  /**
+   * Source of the message id and timestamp. Default `defaultRuntime`. Pass
+   * the runtime the journal and the loop were given, so that a host with
+   * its own ids or clock, or a test with `fixedRuntime()`, gets them here
+   * too.
+   */
+  runtime?: RuntimeServices;
+  /** `message.metadata`, journaled as given. Omitted: no metadata. */
+  metadata?: Metadata;
+}
+
+/**
+ * The append input for a user text message:
+ * `journal.append(sessionId, userMessage("Look up the answer."))`. It is
+ * `messageEvent()` over a one-block user message, so the event is a
+ * context-visible `message.appended` with a null turn id. The message id
+ * is `runtime.createId("msg")` and its `createdAt` is `runtime.nowIso()`,
+ * taken in that order from `options.runtime` (default `defaultRuntime`).
+ * For any other role, several blocks, or a turn id, build the message and
+ * call `messageEvent()`.
+ *
+ * Throws `TypeError` for a `text` that is not a string, for a second
+ * argument that is not an options object (a runtime passed bare is refused
+ * instead of being ignored), and for a `metadata` that is not an object.
+ */
+export function userMessage(
+  text: string,
+  options: UserMessageOptions = {},
+): AppendEventInput<{ message: CanonicalMessage }> {
+  if (typeof text !== "string") {
+    throw new TypeError("userMessage text must be a string");
+  }
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof (options as Partial<RuntimeServices>).createId === "function"
+  ) {
+    throw new TypeError(
+      "userMessage options must be an object such as { runtime }",
+    );
+  }
+  const { metadata } = options;
+  if (
+    metadata !== undefined &&
+    (typeof metadata !== "object" ||
+      metadata === null ||
+      Array.isArray(metadata))
+  ) {
+    throw new TypeError("userMessage metadata must be an object");
+  }
+  const runtime = options.runtime ?? defaultRuntime;
+  return messageEvent({
+    id: runtime.createId("msg"),
+    role: "user",
+    createdAt: runtime.nowIso(),
+    content: [{ type: "text", text }],
+    ...(metadata === undefined ? {} : { metadata }),
+  });
 }
 
 export function compactionEvent(
