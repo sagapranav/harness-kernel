@@ -3980,7 +3980,13 @@ async function recoverCrashBoundary(
  *   loop call), interrupted calls go through `reconcileAction`, lost model
  *   responses are marked and re-invoked, and a finished turn's lost outcome
  *   is replayed.
- * - Guards are opt-in and leave the default event sequence untouched:
+ * - Guards are opt-in. With no guard option set, the loop appends the
+ *   events it appended before guards existed, byte for byte, apart from
+ *   the fixes the changelog lists; pinned digests in the tests hold it to
+ *   that. A journal written with a guard set is outside that statement:
+ *   its events can gain fields in a later version, as those of
+ *   `authorizeAction` did in 0.3.2, and the changelog says which. The
+ *   guard options are these seven:
  *   `authorizeAction` gates each call before action.started, `budget` stops
  *   before a model call, and `markConfigChanges` / `fingerprintContext`
  *   record config and prompt-prefix drift. `completeOnReceipt` lets a
