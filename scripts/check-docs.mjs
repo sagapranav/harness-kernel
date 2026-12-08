@@ -10,11 +10,16 @@
 //   4. a field of AgentLoopOptions is missing from the options table of
 //      docs/LOOP.md, or the table names a field that does not exist;
 //   5. a `ts` block does not typecheck as a file against the built library,
-//      or a fragment's first line is not `// Fragment: assumes ...`;
+//      or a fragment's first line is not `// Fragment: assumes ...`, or a
+//      fragment is not syntactically valid TypeScript;
 //   6. a guide uses a banned word or history phrasing, or an em dash;
 //   7. two headings of one file are the same (CHANGELOG.md repeats "Added"
 //      under each version and is exempt);
-//   8. the install line in README.md does not pin the package.json version.
+//   8. the install line or the status line in README.md does not name the
+//      package.json version;
+//   9. docs/internals/CRASH-CASES.md puts in double quotes something that
+//      is not the name of a test in `test/`. In that file a double-quoted
+//      phrase outside code is always a test name, written exactly.
 //
 // `node scripts/check-docs.mjs --api-skeleton` prints the tables of
 // docs/API.md as the exports require them, with the descriptions the file
@@ -43,6 +48,8 @@ const PACKAGE = JSON.parse(read("package.json"));
 const API_DOC = "docs/API.md";
 const EVENTS_DOC = "docs/EVENTS.md";
 const LOOP_DOC = "docs/LOOP.md";
+const CRASH_DOC = "docs/internals/CRASH-CASES.md";
+const TEST_DIR = "test";
 const SNIPPET_DIR = join(root, "dist", "docs-snippets");
 const MAX_API_DESCRIPTION = 110;
 
@@ -561,6 +568,7 @@ function collectSnippets(documents) {
             block.startLine + 1,
             'a fragment starts with "// Fragment: assumes <names> from <where>."',
           );
+        checkFragmentSyntax(document, block);
         continue;
       }
       const isModule = block.body.some((line) =>
@@ -579,6 +587,40 @@ function collectSnippets(documents) {
     }
   }
   return snippets;
+}
+
+/**
+ * A fragment is not compiled, because the names it assumes are not there.
+ * It is still parsed, so a mistyped bracket or keyword fails the check.
+ */
+function checkFragmentSyntax(document, block) {
+  const text = block.body.join("\n");
+  const source = ts.createSourceFile(
+    "fragment.mts",
+    text,
+    ts.ScriptTarget.ES2022,
+    false,
+    ts.ScriptKind.TS,
+  );
+  const { diagnostics = [] } = ts.transpileModule(text, {
+    fileName: "fragment.mts",
+    reportDiagnostics: true,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+    },
+  });
+  for (const diagnostic of diagnostics) {
+    const position =
+      diagnostic.start === undefined
+        ? 0
+        : source.getLineAndCharacterOfPosition(diagnostic.start).line;
+    fail(
+      document.path,
+      block.startLine + 1 + position,
+      `the fragment is not valid TypeScript: TS${diagnostic.code} ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`,
+    );
+  }
 }
 
 function checkSnippets(program, snippets) {
@@ -623,6 +665,111 @@ function checkInstallLine(document) {
   if (!seen) fail(document.path, 1, "there is no pinned install line");
 }
 
+function checkStatusLine(document) {
+  let seen = false;
+  for (const { text, line, code } of document.lines) {
+    if (code) continue;
+    const match = /^\*\*Status:\*\* version (\S+?)\.(?:\s|$)/u.exec(text);
+    if (match === null) continue;
+    seen = true;
+    if (match[1] !== PACKAGE.version)
+      fail(
+        document.path,
+        line,
+        `the status line says version ${match[1]}; package.json is at ${PACKAGE.version}`,
+      );
+  }
+  if (!seen)
+    fail(document.path, 1, 'there is no "**Status:** version X.Y.Z." line');
+}
+
+// ------------------------------------------------------------- CRASH-CASES
+
+/** The name of every `test("...")` and `it("...")` under `test/`. */
+function testNames() {
+  const names = new Set();
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      let callee = node.expression;
+      // test.skip("..."), test.only("...")
+      if (ts.isPropertyAccessExpression(callee)) callee = callee.expression;
+      const [first] = node.arguments;
+      if (
+        ts.isIdentifier(callee) &&
+        (callee.text === "test" || callee.text === "it") &&
+        first !== undefined &&
+        (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))
+      )
+        names.add(first.text.replace(/\s+/gu, " ").trim());
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const entry of readdirSync(join(root, TEST_DIR))) {
+    if (!entry.endsWith(".ts")) continue;
+    const path = `${TEST_DIR}/${entry}`;
+    visit(ts.createSourceFile(path, read(path), ts.ScriptTarget.ES2022, false));
+  }
+  return names;
+}
+
+/**
+ * The double-quoted phrases of a document outside code, each with the line
+ * it starts on. A code span outside a phrase is skipped, so a quote inside
+ * one (`kind: "actions"`) opens nothing. Inside a phrase a code span is
+ * part of the phrase, backticks included, because test names have them.
+ */
+function quotedPhrases(document) {
+  const phrases = [];
+  let open = null;
+  for (const { text, line, code } of document.lines) {
+    if (code) continue;
+    // No phrase runs past the end of its paragraph, list item or table row,
+    // so one unclosed quote is one problem and not a run of them.
+    const startsBlock =
+      text.trim() === "" || /^\s*([-*+]|\d+\.)\s|^\s*\|/u.test(text);
+    if (startsBlock && open !== null) {
+      phrases.push({ ...open, closed: false });
+      open = null;
+    }
+    for (let index = 0; index < text.length; index += 1) {
+      const character = text[index];
+      if (character === "`") {
+        const end = text.indexOf("`", index + 1);
+        const stop = end < 0 ? text.length - 1 : end;
+        if (open !== null) open.text += text.slice(index, stop + 1);
+        index = stop;
+      } else if (character === '"') {
+        if (open === null) open = { line, text: "" };
+        else {
+          phrases.push({ ...open, closed: true });
+          open = null;
+        }
+      } else if (open !== null) open.text += character;
+    }
+    if (open !== null) open.text += " ";
+  }
+  if (open !== null) phrases.push({ ...open, closed: false });
+  return phrases.map((phrase) => ({
+    ...phrase,
+    // Line wraps, list indentation and table padding are not part of a name.
+    text: phrase.text.replace(/\s+/gu, " ").trim(),
+  }));
+}
+
+function checkTestNames(document) {
+  const names = testNames();
+  for (const phrase of quotedPhrases(document)) {
+    if (!phrase.closed)
+      fail(document.path, phrase.line, "a double quote is not closed");
+    else if (!names.has(phrase.text))
+      fail(
+        document.path,
+        phrase.line,
+        `no test in ${TEST_DIR}/ is named "${phrase.text.length > 90 ? `${phrase.text.slice(0, 90)}...` : phrase.text}". In this file double quotes are for test names only`,
+      );
+  }
+}
+
 // -------------------------------------------------------------------- main
 
 const documents = markdownFiles().map(parseMarkdown);
@@ -655,6 +802,9 @@ await checkEvents(byPath.get(EVENTS_DOC));
 checkLoopOptions(byPath.get(LOOP_DOC), loopOptionFields(program, declarations));
 checkSnippets(program, snippets);
 checkInstallLine(byPath.get("README.md"));
+checkStatusLine(byPath.get("README.md"));
+if (byPath.has(CRASH_DOC)) checkTestNames(byPath.get(CRASH_DOC));
+else fail(CRASH_DOC, 1, "the file does not exist");
 
 if (failures.length > 0) {
   failures.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);

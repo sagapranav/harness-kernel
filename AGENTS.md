@@ -23,15 +23,15 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 
 | Source file            | Lines | What it owns                                                                   | Tests                                            | Guide                     |
 | ---------------------- | ----- | ------------------------------------------------------------------------------ | ------------------------------------------------ | ------------------------- |
-| `src/protocol.ts`      | 564   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
-| `src/events.ts`        | 601   | The data type of every kernel event, `eventData()`                             | `events`                                         | EVENTS.md                 |
+| `src/protocol.ts`      | 621   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
+| `src/events.ts`        | 610   | The data type of every kernel event, `eventData()`                             | `events`                                         | EVENTS.md                 |
 | `src/journal.ts`       | 217   | `JournalStore`, the memory journal, chain validation                           | `journal-artifacts`                              | STORAGE.md                |
-| `src/projection.ts`    | 634   | `EVENT_TYPES`, the status constants, `projectContext()`, compaction, the fold  | `projection-sessions`, `fork`                    | CONCEPTS.md, EVENTS.md    |
-| `src/loop.ts`          | 3,942 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | The eight loop test files listed below           | The loop guides below     |
-| `src/providers.ts`     | 2,414 | Normalizers, encoders, cache hints, the stream accumulator                     | `providers`, `cache`                             | PROVIDERS.md, CACHING.md  |
-| `src/telemetry.ts`     | 478   | `telemetryProjection`, `cacheUsage()`                                          | `cache`, `loop-guards`                           | TELEMETRY.md, CACHING.md  |
+| `src/projection.ts`    | 765   | `EVENT_TYPES`, the status constants, `projectContext()`, compaction, the fold  | `projection-sessions`, `fork`                    | CONCEPTS.md, EVENTS.md    |
+| `src/loop.ts`          | 4,575 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | The eight loop test files listed below           | The loop guides below     |
+| `src/providers.ts`     | 2,466 | Normalizers, encoders, cache hints, the stream accumulator                     | `providers`, `cache`                             | PROVIDERS.md, CACHING.md  |
+| `src/telemetry.ts`     | 513   | `telemetryProjection`, `cacheUsage()`                                          | `cache`, `loop-guards`                           | TELEMETRY.md, CACHING.md  |
 | `src/fingerprint.ts`   | 164   | The context fingerprint                                                        | `loop-guards`                                    | TELEMETRY.md              |
-| `src/sessions.ts`      | 654   | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`, `fork` | STORAGE.md, LOOP.md       |
+| `src/sessions.ts`      | 906   | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`, `fork` | STORAGE.md, LOOP.md       |
 | `src/artifacts.ts`     | 102   | `ArtifactStore` and the memory store                                           | `journal-artifacts`                              | STORAGE.md                |
 | `src/storage.ts`       | 60    | The storage bundle, profiles, `createMemoryStorage()`                          | `storage-runtime`                                | STORAGE.md                |
 | `src/conformance.ts`   | 1,298 | The conformance checks for every port                                          | `storage-runtime`, `orchestration`, `mailbox`    | STORAGE.md                |
@@ -41,21 +41,22 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 | `src/work.ts`          | 717   | `WorkQueue`, the memory queue, `WorkerHost`                                    | `orchestration`                                  | ORCHESTRATION.md          |
 | `src/orchestration.ts` | 284   | `SessionWorkDispatcher`: sessions to queue work                                | `orchestration`                                  | ORCHESTRATION.md          |
 | `src/mailbox.ts`       | 561   | `MailboxStore`, `receiveMailbox()`, `waitForMailbox()`                         | `mailbox`                                        | MAILBOX.md                |
-| `src/record.ts`        | 654   | Builders for the four record events, `evaluationProjection`                    | `record`                                         | RECORD.md                 |
-| `src/atif.ts`          | 1,136 | `toAtifTrajectory()`                                                           | `atif`                                           | EXPORT.md                 |
-| `src/testing.ts`       | 283   | `scriptedModel()`, `userMessage()`, `fixedRuntime()` for tests and examples    | `testing`                                        | MODEL-AND-TOOLS.md        |
+| `src/record.ts`        | 664   | Builders for the four record events, `evaluationProjection`                    | `record`                                         | RECORD.md                 |
+| `src/atif.ts`          | 1,144 | `toAtifTrajectory()`                                                           | `atif`                                           | EXPORT.md                 |
+| `src/testing.ts`       | 348   | `scriptedModel()` and `fixedRuntime()`, for tests and examples                 | `testing`                                        | MODEL-AND-TOOLS.md        |
 | `src/version.ts`       | 8     | `KERNEL_VERSION`                                                               | `version`                                        | API.md                    |
 | `src/node/*.ts`        | 1,335 | Filesystem adapters, `createFileStorage()`, the viewer. The only `node:` users | The four file-adapter test files listed below    | STORAGE.md, INSPECTING.md |
 
 `src/index.ts` re-exports the portable core except `src/testing.ts`, and
 `src/node.ts` re-exports `src/node/`. A test named `x` is `test/x.test.ts`.
 
-- **Loop tests.** `loop-guards` (3,229 lines: the gate, the budget, the
-  pinned default journal), `loop-cutoff` (1,659), `loop-additions` (943:
-  `ModelCallError`, the approval key, the wording hook), `loop-telemetry`
-  (935), `loop-paths` (762: the abort signal and crash rows), `tool-calls`
-  (560: `projectToolCalls()`), `default-journal` (385: seven more pinned
-  journals), and `fork` (476: children forked inside a turn).
+- **Loop tests.** `loop-guards` (3,231 lines: the gate, the budget, the
+  pinned default journal), `loop-cutoff` (1,661), `loop-additions` (1,634:
+  `ModelCallError`, the approval key, the `message` options, the budget
+  before retries), `loop-telemetry` (935), `loop-paths` (1,122: the abort
+  signal and crash rows), `tool-calls` (1,051: `projectToolCalls()`),
+  `default-journal` (565: seven more pinned journals and the gate journal),
+  and `fork` (1,098: children forked inside a turn).
 - **Loop guides.** `docs/LOOP.md` (options, outcomes, resuming, children),
   `docs/MODEL-AND-TOOLS.md` (the invoker, the executor, ending a run from a
   tool), `docs/CUTOFF.md`, `docs/GUARDS.md`, and
@@ -115,12 +116,16 @@ Facts that save a failed run:
   `docs/LOOP.md`;
 - a `ts` code block does not typecheck against the built package. A block
   that is not a whole program starts with
-  `// Fragment: assumes <names> from <where>.` and is not compiled;
+  `// Fragment: assumes <names> from <where>.`; it is not compiled, and it
+  must still parse as TypeScript;
 - a document uses an em dash or wording that describes history
   ("now also", "as before"). Quoted text and `CHANGELOG.md` are exempt;
 - two headings in one document have the same text;
 - the README's install command does not pin `v` plus the `package.json`
-  version.
+  version, or its status line names another version;
+- `docs/internals/CRASH-CASES.md` puts in double quotes anything that is not
+  the exact name of a test in `test/`. In that file double quotes are for
+  test names only, so renaming a test means renaming it there.
 
 ## What you may change
 
@@ -134,9 +139,11 @@ Not allowed:
 
 - Changing what an existing event type, field, export, or default behavior
   means, or removing one. The kernel changes by addition only.
-- Changing the pinned digest in `test/loop-guards.test.ts` ("with no guard
-  option set the journal is byte-for-byte what it was"). If it has to
-  change, your change is not opt-in.
+- Changing a pinned digest in `test/loop-guards.test.ts` ("with no guard
+  option set the journal is byte-for-byte what it was") or in
+  `test/default-journal.test.ts`. If one has to change, your change is not
+  opt-in ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the rule and
+  its scope).
 - Editing an existing test's expectation so your change passes. That is a
   contract change; stop and reconsider.
 - Putting policy in the kernel: no permission rules, price tables, judges,
@@ -189,8 +196,8 @@ changing `src/loop.ts`, read
    state is green.
 3. Write the test first where you can. Tests import from `../src/index.js`.
    Use a fixed runtime (counter IDs, fixed clock) and a scripted model so
-   journals are reproducible: `fixedRuntime()`, `scriptedModel()`, and
-   `userMessage()`, imported from `../src/testing.js`
+   journals are reproducible: `fixedRuntime()` and `scriptedModel()`,
+   imported from `../src/testing.js`, and `userMessage(text, { runtime })`
    ([docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md#testing-without-a-provider)).
    For a loop change, write the
    crash table first: what the next loop call does when the journal ends
