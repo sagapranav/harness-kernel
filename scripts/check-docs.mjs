@@ -19,7 +19,9 @@
 //      package.json version;
 //   9. docs/internals/CRASH-CASES.md puts in double quotes something that
 //      is not the name of a test in `test/`. In that file a double-quoted
-//      phrase outside code is always a test name, written exactly.
+//      phrase outside code is always a test name, written exactly;
+//  10. a table marked `<!-- fields: TypeName -->` does not name every field
+//      of that exported type, or a type in FIELD_TABLES has no such table.
 //
 // `node scripts/check-docs.mjs --api-skeleton` prints the tables of
 // docs/API.md as the exports require them, with the descriptions the file
@@ -52,6 +54,20 @@ const CRASH_DOC = "docs/internals/CRASH-CASES.md";
 const TEST_DIR = "test";
 const SNIPPET_DIR = join(root, "dist", "docs-snippets");
 const MAX_API_DESCRIPTION = 110;
+/** The types whose fields a guide lists in full, in a marked table. */
+const FIELD_TABLES = [
+  "ModelRequest",
+  "ContextProjection",
+  "ModelStreamEvent",
+  "ActionStateInspection",
+  "ToolCallFacts",
+  "ToolCallDecision",
+  "ToolCallAuthorizationRequest",
+  "ToolCallStart",
+  "ToolCallCompletion",
+  "ToolCallInvocation",
+  "ToolCallResult",
+];
 
 // History phrasing and retired vocabulary. Guides describe the present;
 // CHANGELOG.md holds the history and is not checked for these.
@@ -549,6 +565,87 @@ function checkLoopOptions(document, fields) {
       fail(LOOP_DOC, line, `\`${name}\` is not a field of AgentLoopOptions`);
 }
 
+// ------------------------------------------------------------ field tables
+
+/**
+ * The names a table has to hold for a type: its fields; for a union, every
+ * member's fields and every value of `type`; and for a field that is a list
+ * of unnamed objects, their fields too.
+ */
+function fieldNames(checker, type, nested = true) {
+  const names = new Set();
+  for (const member of type.isUnion() ? type.types : [type]) {
+    for (const property of member.getProperties()) {
+      names.add(property.getName());
+      const propertyType = checker.getTypeOfSymbol(property);
+      if (property.getName() === "type" && propertyType.isStringLiteral())
+        names.add(propertyType.value);
+      const element = checker.isArrayType(propertyType)
+        ? checker.getTypeArguments(propertyType)[0]
+        : undefined;
+      if (nested && element?.symbol?.getName() === "__type")
+        for (const name of fieldNames(checker, element, false)) names.add(name);
+    }
+  }
+  return names;
+}
+
+/** `<!-- fields: TypeName -->` marks the table that follows it. */
+function checkFieldTables(documents, program, declarations) {
+  const checker = program.getTypeChecker();
+  const source = program.getSourceFile(declarations.get("."));
+  const moduleSymbol = source && checker.getSymbolAtLocation(source);
+  const exported = new Map(
+    (moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : []).map(
+      (symbol) => [symbol.getName(), symbol],
+    ),
+  );
+  const marked = new Set();
+  for (const document of documents) {
+    document.lines.forEach(({ text, line, code }, index) => {
+      const name = code ? null : /^<!-- fields: (\w+) -->$/u.exec(text)?.[1];
+      if (name == null) return;
+      marked.add(name);
+      const symbol = exported.get(name);
+      if (symbol === undefined) {
+        fail(document.path, line, `\`${name}\` is not exported by the package`);
+        return;
+      }
+      const target =
+        symbol.flags & ts.SymbolFlags.Alias
+          ? checker.getAliasedSymbol(symbol)
+          : symbol;
+      const rest = document.lines.slice(index + 1);
+      const start = rest.findIndex((entry) => entry.text.startsWith("|"));
+      const end = rest.findIndex(
+        (entry, at) => at > start && !entry.text.startsWith("|"),
+      );
+      const table = rest
+        .slice(start, end === -1 ? undefined : end)
+        .map((entry) => entry.text)
+        .join("\n");
+      const listed = new Set(
+        [...table.matchAll(/`([^`]+)`/gu)].flatMap(
+          (match) => match[1].match(/[A-Za-z_]\w*/gu) ?? [],
+        ),
+      );
+      for (const field of fieldNames(
+        checker,
+        checker.getDeclaredTypeOfSymbol(target),
+      ))
+        if (!listed.has(field))
+          fail(
+            document.path,
+            line,
+            `the table of \`${name}\` does not name its field \`${field}\``,
+          );
+    });
+  }
+  for (const name of FIELD_TABLES)
+    if (!marked.has(name))
+      fail("docs", 1, `no table is marked <!-- fields: ${name} -->`);
+}
+
 // ------------------------------------------------------------- `ts` blocks
 
 function collectSnippets(documents) {
@@ -800,6 +897,7 @@ if (byPath.has(API_DOC)) checkApi(byPath.get(API_DOC), program, declarations);
 else fail(API_DOC, 1, "the file does not exist");
 await checkEvents(byPath.get(EVENTS_DOC));
 checkLoopOptions(byPath.get(LOOP_DOC), loopOptionFields(program, declarations));
+checkFieldTables(documents, program, declarations);
 checkSnippets(program, snippets);
 checkInstallLine(byPath.get("README.md"));
 checkStatusLine(byPath.get("README.md"));

@@ -115,6 +115,10 @@ Facts that save a failed run:
   heading names an event type that does not exist;
 - a field of `AgentLoopOptions` has no row in the options table of
   `docs/LOOP.md`;
+- a table that follows a `<!-- fields: TypeName -->` comment does not name
+  every field of that exported type. The guides mark the tables of
+  `ModelRequest`, `ContextProjection`, `ModelStreamEvent`, `ToolCallFacts`
+  and the types inside it, and `ActionStateInspection`;
 - a `ts` code block does not typecheck against the built package. A block
   that is not a whole program starts with
   `// Fragment: assumes <names> from <where>.`; it is not compiled, and it
