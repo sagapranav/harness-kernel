@@ -5,9 +5,11 @@ import {
   compactionBoundaryError,
   compactionEvent,
   createMemoryStorage,
+  inspectActionState,
   messageEvent,
   omitUnansweredToolCalls,
   projectContext,
+  projectToolCalls,
   runAgentLoop,
   toAnthropicInput,
   toAtifTrajectory,
@@ -1261,6 +1263,123 @@ test("seeded fork trees: no call without a result, and inheritedMessages() is pr
   assert.ok(checkedChildren > 300, `children: ${checkedChildren}`);
   assert.ok(grandchildren > 100, `grandchildren: ${grandchildren}`);
   assert.ok(trimmedCopies > 20, `trimmed copies: ${trimmedCopies}`);
+});
+
+// A provider that numbers its calls per response reuses ids, so a child's own
+// first call can carry the id of the inherited call the child answered.
+
+test("a held call that reuses the id of an inherited call the child answered runs once it is approved", async () => {
+  const w = await world();
+  w.settings.answerInChild = true;
+  await w.run([{ toolCalls: [{ id: "call_0", name: "spawn" }] }, "delegated"]);
+  const child = w.children[0]!;
+  const ran: string[] = [];
+  let decision: "ask" | "allow" = "ask";
+  const asked: string[] = [];
+  const childRun = (script: ScriptedReplyInput[]) =>
+    w.run(script, {
+      sessionId: child.id,
+      project: () => w.sessions.project(child.id),
+      authorizeAction: async () => {
+        asked.push(decision);
+        return decision === "ask"
+          ? { decision: "ask", reason: "a human decides" }
+          : { decision: "allow" };
+      },
+      actions: {
+        async execute(invocation) {
+          ran.push(invocation.call.id);
+          return {
+            invocationId: invocation.invocationId,
+            status: "succeeded",
+            content: [{ type: "text", text: "the real result" }],
+          };
+        },
+      },
+    });
+  const held = await childRun([
+    { toolCalls: [{ id: "call_0", name: "lookup" }] },
+  ]);
+  assert.equal(held.status, "checkpointed");
+  // The child's answer to the inherited call is not this call's result.
+  const state = inspectActionState(await w.storage.journal.read(child.id));
+  assert.deepEqual(
+    state.awaitingAuthorization.map(({ call }) => call.id),
+    ["call_0"],
+  );
+  decision = "allow";
+  const resumed = await childRun(["done"]);
+  assert.deepEqual(resumed, { status: "completed", turns: 1 });
+  assert.deepEqual(asked, ["ask", "allow"]);
+  assert.deepEqual(ran, ["call_0"]);
+  const shown = (await w.sessions.project(child.id)).messages;
+  assertEncodable(shown);
+  assert.deepEqual(
+    shown.map(({ metadata }) => metadata?.status).filter(Boolean),
+    ["succeeded"],
+  );
+});
+
+test("a call left unstarted that reuses the id of an inherited call the child answered is run by the next loop call", async () => {
+  const w = await world();
+  w.settings.answerInChild = true;
+  await w.run([{ toolCalls: [{ id: "call_0", name: "spawn" }] }, "delegated"]);
+  const child = w.children[0]!;
+  // The child's first turn, journaled up to the assistant message: the
+  // process died before the call started.
+  await w.storage.journal.append(
+    child.id,
+    messageEvent(
+      {
+        id: "own-turn",
+        role: "assistant",
+        createdAt: NOW,
+        content: [
+          { type: "tool_call", id: "call_0", name: "lookup", input: {} },
+        ],
+      },
+      "turn-own",
+    ),
+  );
+  const events = await w.storage.journal.read(child.id);
+  assert.deepEqual(
+    inspectActionState(events).unstartedCalls.map(({ call }) => call.name),
+    ["lookup"],
+  );
+  assert.deepEqual(
+    projectToolCalls(events).map(({ callId, status }) => [callId, status]),
+    [["call_0", "unstarted"]],
+  );
+  const ran: string[] = [];
+  const model = scriptedModel(["done"], { runtime: w.runtime });
+  const outcome = await runAgentLoop({
+    sessionId: child.id,
+    config,
+    journal: w.storage.journal,
+    model,
+    runtime: w.runtime,
+    project: () => w.sessions.project(child.id),
+    actions: {
+      async execute(invocation) {
+        ran.push(invocation.call.name);
+        return {
+          invocationId: invocation.invocationId,
+          status: "succeeded",
+          content: [{ type: "text", text: "looked up" }],
+        };
+      },
+    },
+  });
+  assert.deepEqual(outcome, { status: "completed", turns: 1 });
+  assert.deepEqual(ran, ["lookup"]);
+  // The model is called with both calls answered, each by its own result.
+  assertEncodable(model.seen[0]!);
+  assert.deepEqual(w.texts(model.seen[0]!).slice(-4), [
+    "assistant:call(call_0)",
+    "tool:result(call_0)",
+    "assistant:call(call_0)",
+    "tool:result(call_0)",
+  ]);
 });
 
 test("a child's own compaction decides what answers an inherited call", async () => {

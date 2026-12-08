@@ -1084,13 +1084,13 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
           ) {
             const ordinal = (counts.get(block.id) ?? 0) + 1;
             counts.set(block.id, ordinal);
-            let issuance = issuanceOf(block.id);
-            if (issuance.call !== null) {
-              // The id was issued before: this is a new call, and nothing
-              // recorded for the earlier one applies to it.
-              latest.delete(block.id);
-              issuance = issuanceOf(block.id);
-            }
+            // A call block is always a new call. Nothing journaled for its
+            // id before it applies to it: not what an earlier call of the
+            // same id got, and not a result or decision that names the id
+            // before any call of this journal carried it, such as a child's
+            // own answer to a call it inherited from its parent.
+            latest.delete(block.id);
+            const issuance = issuanceOf(block.id);
             issuance.call = block as unknown as ToolCallBlock;
             issuance.messageEventId = event.id;
             issuance.messageSequence = event.sequence;
