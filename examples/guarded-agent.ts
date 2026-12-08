@@ -1,13 +1,15 @@
 // Run with:
 //   npm install && npm run build && node dist/examples/guarded-agent.js
 //
-// One session, two invocations of the loop. The model asks for three tools in
-// one turn. The host's gate allows the first, denies the second, and holds
+// One session, three invocations of the loop. The model asks for three tools
+// in one turn. The host's gate allows the first, denies the second, and holds
 // the third until someone approves it. The first invocation checkpoints; the
 // second, after the approval, runs the held call and finishes. A budget
-// bounds the whole session. Afterwards the host records what the run started
-// from and what was thought of it, folds the verdicts, and exports the
-// session as an ATIF trajectory.
+// bounds the whole session, and the third invocation runs into it: the host
+// tells a run that stopped at a bound from one that finished by the outcome's
+// status. Afterwards the host records what the run started from and what was
+// thought of it, folds the verdicts, and exports the session as an ATIF
+// trajectory.
 import {
   EVENT_TYPES,
   MemoryJournalStore,
@@ -30,6 +32,7 @@ import {
   type AgentLoopOptions,
   type ImmutableRunConfig,
   type LoopBudget,
+  type LoopOutcome,
   type ModelInvoker,
   type RuntimeServices,
 } from "@sagapranav/harness-kernel";
@@ -53,7 +56,9 @@ const noInput = { type: "object", properties: {} };
 const config: ImmutableRunConfig = {
   id: "release-config",
   version: 1,
-  createdAt: runtime.nowIso(),
+  // A literal, not the clock: a config is stored once under its id and
+  // compared whole, so a new timestamp on restart would be a conflict.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "example", model: "deterministic-demo" },
   systemPrompt: "You ship releases. Use the tools.",
   tools: [
@@ -167,20 +172,29 @@ const actions: ActionExecutor = {
 };
 
 // Host policy. The kernel journals each decision; the rules, and the place
-// approvals are stored, belong to the host. Approvals are keyed on the tool
-// call ID, which is stable across invocations (the invocation ID is not).
+// approvals are stored, belong to the host. Approvals are keyed on the
+// invocation's idempotency key: it names one call of one session, it is the
+// same every time the gate is asked about that call, and the checkpoint
+// reports it. The call ID alone is not enough, because providers reuse call
+// IDs from turn to turn, and the invocation ID changes on every invocation.
 const approvals = new Map<string, "approved" | "rejected">();
 async function authorizeAction(
   invocation: ActionInvocation,
 ): Promise<ActionAuthorization> {
-  const { id, name } = invocation.call;
+  const { name } = invocation.call;
   if (name === "read_changelog") return { decision: "allow" };
   if (name === "delete_backups") {
     return { decision: "deny", reason: "agents never delete backups" };
   }
-  const answer = approvals.get(id);
+  // The loop always sets the key; the type leaves it optional for hosts
+  // that build invocations by hand. No key, no approval to look up.
+  const key = invocation.idempotencyKey;
+  if (key === undefined) {
+    return { decision: "deny", reason: "the call has no idempotency key" };
+  }
+  const answer = approvals.get(key);
   if (answer === "approved") {
-    return { decision: "allow", grant: `approval:${id}` };
+    return { decision: "allow", grant: `approval:${key}` };
   }
   if (answer === "rejected") {
     return { decision: "deny", reason: "the release manager declined" };
@@ -213,8 +227,27 @@ const options: AgentLoopOptions = {
   budget,
 };
 
+// Every way a run can end is a status, and each needs a different next step
+// from the host. `limited` is not `completed`: the work is not done, a bound
+// stopped it, and `kind` says which one.
+function nextStep(outcome: LoopOutcome): string {
+  switch (outcome.status) {
+    case "completed":
+      return "done: deliver the answer";
+    case "limited":
+      return `stopped at the ${outcome.kind ?? "turns"} bound of ${outcome.limit}: raise the bound or hand the task to a person`;
+    case "checkpointed":
+      return `paused (${outcome.reason}): resume when the host is ready`;
+    case "cancelled":
+      return "cancelled: nothing more to do";
+    case "failed":
+      return `failed (${outcome.error}): inspect and retry`;
+  }
+}
+
 const first = await runAgentLoop(options);
 console.log("First invocation:", first);
+console.log("  next step:", nextStep(first));
 let events = await journal.read(session.id);
 for (const event of events) {
   if (event.type !== EVENT_TYPES.authorizationDecided) continue;
@@ -223,18 +256,42 @@ for (const event of events) {
 }
 console.log("  executed so far:", executed);
 
-// The checkpoint names the calls it is holding, so the host does not parse
-// `reason`. Someone approves out of band; the host stores each answer and
-// calls the loop again with the same options. The gate is consulted again
-// for the held call, and only then does it run.
+// The checkpoint names the calls it is holding and the key each approval
+// goes under, so the host does not parse `reason` or rebuild the key.
+// Someone approves out of band; the host stores each answer and calls the
+// loop again with the same options. The gate is consulted again for the
+// held call, with the same key, and only then does it run.
 if (first.status !== "checkpointed" || first.awaiting !== "authorization") {
   throw new Error("expected the first invocation to await authorization");
 }
-for (const callId of first.heldCallIds ?? []) {
-  approvals.set(callId, "approved");
+for (const held of first.heldCalls ?? []) {
+  approvals.set(held.idempotencyKey, "approved");
 }
-console.log("Second invocation:", await runAgentLoop(options));
+const second = await runAgentLoop(options);
+console.log("Second invocation:", second);
+console.log("  next step:", nextStep(second));
 console.log("  executed so far:", executed);
+
+// The user asks for more. The budget covers the whole session, and the two
+// model calls so far have used the allowance of the bound added here, so
+// the loop stops before calling the model a third time.
+await journal.append(
+  session.id,
+  messageEvent({
+    id: runtime.createId("msg"),
+    role: "user",
+    createdAt: runtime.nowIso(),
+    content: [{ type: "text", text: "Now ship build 43 as well." }],
+  }),
+);
+const callsBefore = modelCalls;
+const third = await runAgentLoop({
+  ...options,
+  budget: { ...budget, maxModelCalls: 2 },
+});
+console.log("Third invocation:", third);
+console.log("  next step:", nextStep(third));
+console.log("  model calls made by it:", modelCalls - callsBefore);
 
 events = await journal.read(session.id);
 const {

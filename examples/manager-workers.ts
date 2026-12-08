@@ -21,6 +21,7 @@ import {
   nowIso,
   runAgentLoop,
   type ActionExecutor,
+  type CanonicalMessage,
   type ContentBlock,
   type ImmutableRunConfig,
   type ModelInvoker,
@@ -32,11 +33,17 @@ const queue = new MemoryWorkQueue();
 const dispatcher = new SessionWorkDispatcher(sessions, queue);
 
 // A deterministic stand-in for a provider adapter: each invocation returns
-// the next scripted turn; tool calls imply a tool_use stop.
-function scripted(provider: string, turns: ContentBlock[][]): ModelInvoker {
+// the next scripted turn; tool calls imply a tool_use stop. It keeps the
+// context of its first call so the example can print what the model saw.
+function scripted(
+  provider: string,
+  turns: ContentBlock[][],
+): ModelInvoker & { firstContext: CanonicalMessage[] | null } {
   let turn = 0;
   return {
-    async invoke() {
+    firstContext: null,
+    async invoke(request) {
+      this.firstContext ??= request.context.messages;
       const content = turns[Math.min(turn, turns.length - 1)]!;
       turn += 1;
       const hasCalls = content.some((block) => block.type === "tool_call");
@@ -64,7 +71,9 @@ function scripted(provider: string, turns: ContentBlock[][]): ModelInvoker {
 const workerConfig: ImmutableRunConfig = {
   id: "browser-worker-v1",
   version: 1,
-  createdAt: nowIso(),
+  // A literal, not the clock: a config is stored once under its id and
+  // compared whole, so a new timestamp on restart would be a conflict.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "openai", model: "your-browser-model" },
   tools: [
     {
@@ -116,7 +125,7 @@ const workerActions: ActionExecutor = {
 const managerConfig: ImmutableRunConfig = {
   id: "manager-v1",
   version: 1,
-  createdAt: nowIso(),
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "anthropic", model: "your-manager-model" },
   tools: [
     {
@@ -171,13 +180,23 @@ const managerActions: ActionExecutor = {
       purpose?: string;
       capability?: string;
     };
-    // A stable child id derived from the tool call keeps a retried spawn
-    // idempotent: forkAndDispatch recovers instead of duplicating the child.
+    // Forking from inside the tool call is the supported way to spawn. The
+    // fork point defaults to the manager's last event, which at this moment
+    // is this call's own action.started: the middle of the turn. The child
+    // therefore does not inherit the assistant message that made this call
+    // (a call with no result is not a transcript a provider accepts); it
+    // starts from the context the manager's model was last shown, and the
+    // task arrives as the child's own first message below.
+    //
+    // A stable child id derived from the call's idempotency key keeps a
+    // retried spawn idempotent: forkAndDispatch recovers instead of
+    // duplicating the child. The key, unlike the call id, is not reused by
+    // the provider on a later turn.
     const dispatched = await dispatcher.forkAndDispatch(
       invocation.sessionId,
       workerConfig,
       {
-        id: `child_${invocation.call.id}`,
+        id: `child_${invocation.idempotencyKey ?? invocation.call.id}`,
         purpose: input.purpose,
         // The manager loop owns the manager journal for this turn, so the
         // spawn tool must not write child.started to it — the loop records
@@ -283,6 +302,15 @@ console.log(
   }),
 );
 console.log("worker delivery:", await browserWorker.runOne());
+// What the worker's model was shown on its first call: the manager's context
+// up to the spawning turn, then the task. Every tool call in it has a result.
+console.log("worker's first context:");
+for (const message of workerModel.firstContext ?? []) {
+  const text = message.content
+    .map((block) => (block.type === "text" ? block.text : `[${block.type}]`))
+    .join(" ");
+  console.log(`  ${message.role}: ${text}`);
+}
 console.log(
   "manager run 2:",
   await runAgentLoop({

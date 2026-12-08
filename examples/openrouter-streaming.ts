@@ -35,7 +35,9 @@ if (key === undefined || key.length === 0) {
 const config: ImmutableRunConfig = {
   id: "openrouter-streaming-v1",
   version: 1,
-  createdAt: nowIso(),
+  // A literal, not the clock: a config is stored once under its id and
+  // compared whole, so a new timestamp on restart would be a conflict.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: {
     provider: "openai-chat",
     model: process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini",
