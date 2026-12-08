@@ -29,6 +29,10 @@
       "types": "./dist/src/conformance.d.ts",
       "import": "./dist/src/conformance.js"
     },
+    "./events": {
+      "types": "./dist/src/events.d.ts",
+      "import": "./dist/src/events.js"
+    },
     "./execution": {
       "types": "./dist/src/execution.d.ts",
       "import": "./dist/src/execution.js"
