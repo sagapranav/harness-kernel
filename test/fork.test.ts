@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   SessionManager,
+  compactionBoundaryError,
   compactionEvent,
   createMemoryStorage,
   messageEvent,
@@ -855,6 +856,413 @@ test("a call is judged against the session that projects, not against its ancest
   assert.deepEqual(await w.seenBy(early.id), withPair);
 });
 
+test("a session forked from a worker inherits what the worker's model was shown", async () => {
+  const w = await world();
+  w.settings.answerInChild = true;
+  // The manager delegates twice in one turn; each worker is forked inside
+  // its call and is handed its task as the result of that call.
+  await w.run([
+    {
+      text: "delegating",
+      toolCalls: [
+        { id: "spawn-a", name: "spawn" },
+        { id: "spawn-b", name: "spawn" },
+      ],
+    },
+    "manager done",
+  ]);
+  const worker = w.children.find(({ id }) => id === "child-of-spawn-a")!;
+  await w.run([{ toolCalls: [{ id: "look-1", name: "lookup" }] }, "answer"], {
+    sessionId: worker.id,
+    project: () => w.sessions.project(worker.id),
+  });
+  // A reviewer is forked from the worker once the worker has finished.
+  const reviewer = await w.sessions.fork(worker.id, config, {
+    id: "reviewer",
+    linkInParent: false,
+  });
+  await w.storage.journal.append(
+    reviewer.id,
+    userMessage("review the worker", { runtime: w.runtime }),
+  );
+
+  const shownToWorker = await w.sessions.project(worker.id);
+  assert.deepEqual(w.texts(shownToWorker.messages), [
+    "user:the task",
+    "assistant:delegating+call(spawn-a)",
+    "tool:result(spawn-a)",
+    "assistant:call(look-1)",
+    "tool:result(look-1)",
+    "assistant:answer",
+  ]);
+  // The reviewer starts from exactly that: the delegating turn as the
+  // worker saw it, the worker's task, and the worker's own turns.
+  const shownToReviewer = await w.sessions.project(reviewer.id);
+  assert.deepEqual(shownToReviewer.messages.slice(0, -1), [
+    ...shownToWorker.messages,
+  ]);
+  assert.deepEqual(w.texts(shownToReviewer.messages.slice(-1)), [
+    "user:review the worker",
+  ]);
+  assertEncodable(shownToReviewer.messages);
+  // What was left out is named against the whole lineage: the delegating
+  // message is a copy without the sibling call, for both.
+  assert.equal(shownToReviewer.omittedMessageIds, undefined);
+  assert.deepEqual(
+    shownToReviewer.trimmedMessageIds,
+    shownToWorker.trimmedMessageIds,
+  );
+  assert.equal(shownToReviewer.trimmedMessageIds?.length, 1);
+  assert.deepEqual(
+    await w.sessions.inheritedMessages(reviewer.id),
+    shownToWorker.messages,
+  );
+});
+
+test("three levels: every session below inherits each answer an ancestor wrote in its own journal", async () => {
+  const w = await world();
+  w.settings.answerInChild = true;
+  await w.run([
+    {
+      text: "delegating",
+      toolCalls: [
+        { id: "spawn-a", name: "spawn" },
+        { id: "spawn-b", name: "spawn" },
+      ],
+    },
+    "manager done",
+  ]);
+  const worker = w.children.find(({ id }) => id === "child-of-spawn-a")!;
+  // The worker delegates in turn, beside a call that is still running when
+  // its own child is forked.
+  await w.run(
+    [
+      {
+        text: "sub-delegating",
+        toolCalls: [
+          { id: "spawn-c", name: "spawn" },
+          { id: "look-2", name: "lookup" },
+        ],
+      },
+      "worker done",
+    ],
+    { sessionId: worker.id, project: () => w.sessions.project(worker.id) },
+  );
+  const sub = w.children.find(({ id }) => id === "child-of-spawn-c")!;
+  assert.equal(sub.parentSessionId, worker.id);
+  await w.run(["sub answer"], {
+    sessionId: sub.id,
+    project: () => w.sessions.project(sub.id),
+  });
+  const reviewer = await w.sessions.fork(sub.id, config, {
+    id: "reviewer",
+    linkInParent: false,
+  });
+  await w.storage.journal.append(
+    reviewer.id,
+    userMessage("review", { runtime: w.runtime }),
+  );
+
+  const shownToSub = await w.sessions.project(sub.id);
+  assert.deepEqual(w.texts(shownToSub.messages), [
+    "user:the task",
+    "assistant:delegating+call(spawn-a)",
+    "tool:result(spawn-a)",
+    "assistant:sub-delegating+call(spawn-c)",
+    "tool:result(spawn-c)",
+    "assistant:sub answer",
+  ]);
+  assertEncodable(shownToSub.messages);
+  assert.equal(shownToSub.trimmedMessageIds?.length, 2);
+  const shownToReviewer = await w.sessions.project(reviewer.id);
+  assert.deepEqual(shownToReviewer.messages.slice(0, -1), [
+    ...shownToSub.messages,
+  ]);
+  assert.deepEqual(
+    shownToReviewer.trimmedMessageIds,
+    shownToSub.trimmedMessageIds,
+  );
+  assertEncodable(shownToReviewer.messages);
+  // The worker itself, whose turn has settled, sees its own turn whole.
+  assert.deepEqual(await w.seenBy(worker.id), [
+    "user:the task",
+    "assistant:delegating+call(spawn-a)",
+    "tool:result(spawn-a)",
+    "assistant:sub-delegating+call(spawn-c)+call(look-2)",
+    "tool:result(spawn-c)",
+    "tool:result(look-2)",
+    "assistant:worker done",
+  ]);
+});
+
+test("inheritedMessages() is the inherited part of project(), also when the session's answer replaces a placeholder", async () => {
+  const w = await world();
+  const held = await w.run(
+    [
+      {
+        toolCalls: [
+          { id: "look-1", name: "lookup" },
+          { id: "look-2", name: "lookup" },
+        ],
+      },
+    ],
+    {
+      authorizeAction: async (invocation) =>
+        invocation.call.id === "look-1"
+          ? { decision: "ask", reason: "wait" }
+          : { decision: "allow" },
+    },
+  );
+  assert.equal(held.status, "checkpointed");
+  const child = await w.sessions.fork("parent", config, { id: "answers" });
+  await w.storage.journal.append(
+    child.id,
+    messageEvent({
+      id: "own-answer",
+      role: "tool",
+      createdAt: NOW,
+      content: [
+        {
+          type: "tool_result",
+          toolCallId: "look-1",
+          isError: false,
+          content: [{ type: "text", text: "the child's answer" }],
+        },
+      ],
+    }),
+  );
+  // The child's answer stands where the placeholder stood, ahead of the
+  // sibling's result, so the inherited part is not a prefix.
+  const shown = (await w.sessions.project(child.id)).messages;
+  assert.deepEqual(
+    shown.map(({ id, metadata }) => [id === "own-answer", metadata?.status]),
+    [
+      [false, undefined],
+      [false, undefined],
+      [true, undefined],
+      [false, "succeeded"],
+    ],
+  );
+  assertEncodable(shown);
+  const inherited = await w.sessions.inheritedMessages(child.id);
+  assert.deepEqual(
+    inherited,
+    shown.filter(({ id }) => id !== "own-answer"),
+  );
+  assert.ok(
+    inherited.every(
+      ({ metadata }) => metadata?.status !== "awaiting_authorization",
+    ),
+  );
+});
+
+test("seeded fork trees: no call without a result, and inheritedMessages() is project() without the session's own", async () => {
+  let checkedChildren = 0;
+  let grandchildren = 0;
+  let trimmedCopies = 0;
+  for (let seed = 1; seed <= 150; seed += 1) {
+    // A small deterministic generator (mulberry32).
+    let state = seed;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T>(items: T[]): T =>
+      items[Math.floor(rand() * items.length)]!;
+    const runtime = fixedRuntime();
+    const storage = createMemoryStorage(runtime);
+    const sessions = new SessionManager(
+      storage.journal,
+      storage.sessions,
+      runtime,
+    );
+    const journal = storage.journal;
+    await sessions.create(config, { id: "root" });
+    const say = (
+      role: CanonicalMessage["role"],
+      content: ContentBlock[],
+      metadata?: CanonicalMessage["metadata"],
+    ) =>
+      messageEvent({
+        id: runtime.createId("msg"),
+        role,
+        createdAt: NOW,
+        content,
+        ...(metadata === undefined ? {} : { metadata }),
+      });
+    const result = (toolCallId: string): ContentBlock => ({
+      type: "tool_result",
+      toolCallId,
+      isError: false,
+      content: [{ type: "text", text: "ok" }],
+    });
+    const reasoning: ContentBlock = { type: "reasoning", text: "thinking" };
+    const all = ["root"];
+    const depth = new Map([["root", 0]]);
+    // Per session, the calls of its open turn: open, held or started.
+    const turns = new Map<string, Array<{ id: string; state: string }>>();
+    const openTurn = async (sessionId: string) => {
+      const ids = ["call_0", "call_1", "call_2"].slice(
+        0,
+        1 + Math.floor(rand() * 3),
+      );
+      const content: ContentBlock[] = [];
+      if (rand() < 0.3) content.push(reasoning);
+      if (rand() < 0.5) content.push({ type: "text", text: "doing" });
+      for (const id of ids) {
+        content.push({ type: "tool_call", id, name: "lookup", input: {} });
+        if (rand() < 0.2) content.push(reasoning);
+      }
+      await journal.append(sessionId, say("assistant", content));
+      turns.set(
+        sessionId,
+        ids.map((id) => ({ id, state: "open" })),
+      );
+    };
+    const stepTurn = async (sessionId: string) => {
+      const calls = turns.get(sessionId)!;
+      const call = pick(calls.filter(({ state }) => state !== "done"));
+      const roll = rand();
+      if (call.state === "open" && roll < 0.2) {
+        await journal.append(
+          sessionId,
+          say("tool", [result(call.id)], { status: "awaiting_authorization" }),
+        );
+        call.state = "held";
+      } else if (call.state !== "started" && roll < 0.55) {
+        await journal.append(sessionId, {
+          category: "trace",
+          type: "action.started",
+          data: {
+            invocation: {
+              invocationId: runtime.createId("invocation"),
+              sessionId,
+              turnId: "",
+              call: {
+                type: "tool_call",
+                id: call.id,
+                name: "lookup",
+                input: {},
+              },
+              idempotencyKey: `${sessionId}:${call.id}`,
+            },
+          },
+        });
+        call.state = "started";
+      } else {
+        await journal.append(
+          sessionId,
+          say("tool", [result(call.id)], { status: "succeeded" }),
+        );
+        call.state = "done";
+      }
+      if (calls.every(({ state }) => state === "done")) turns.delete(sessionId);
+    };
+    const fork = async (sessionId: string) => {
+      if (all.length >= 6) return;
+      const events = await journal.read(sessionId);
+      const at = rand() < 0.6 ? events.at(-1)! : pick(events);
+      const id = `s${all.length}`;
+      await sessions.fork(sessionId, config, {
+        id,
+        atEventId: at.id,
+        linkInParent: false,
+      });
+      all.push(id);
+      depth.set(id, depth.get(sessionId)! + 1);
+      // The child answers some of the calls that are open in what it
+      // inherits, as a worker handed its task does.
+      const inherited = (await sessions.project(sessionId)).messages;
+      const last = [...inherited]
+        .reverse()
+        .find(({ role }) => role === "assistant");
+      const open =
+        at.id === events.at(-1)!.id && turns.has(sessionId)
+          ? (last?.content ?? []).flatMap((block) =>
+              block.type === "tool_call" &&
+              turns
+                .get(sessionId)!
+                .some(
+                  ({ id: callId, state }) =>
+                    callId === block.id && state !== "done",
+                )
+                ? [block.id]
+                : [],
+            )
+          : [];
+      for (const callId of open) {
+        if (rand() < 0.5)
+          await journal.append(id, say("tool", [result(callId)]));
+      }
+      if (rand() < 0.6) {
+        await journal.append(id, userMessage("child task", { runtime }));
+      }
+    };
+    const steps = 10 + Math.floor(rand() * 25);
+    for (let step = 0; step < steps; step += 1) {
+      const sessionId = pick(all);
+      const roll = rand();
+      if (turns.has(sessionId)) {
+        if (roll < 0.75) await stepTurn(sessionId);
+        else await fork(sessionId);
+      } else if (roll < 0.25) {
+        await journal.append(sessionId, userMessage("u", { runtime }));
+      } else if (roll < 0.75) await openTurn(sessionId);
+      else await fork(sessionId);
+    }
+    for (const [sessionId, calls] of turns) {
+      for (const call of calls) {
+        if (call.state === "done") continue;
+        await journal.append(
+          sessionId,
+          say("tool", [result(call.id)], { status: "succeeded" }),
+        );
+      }
+    }
+
+    for (const sessionId of all) {
+      const events = await journal.read(sessionId);
+      const projection = await sessions.project(sessionId);
+      const label = `seed ${seed} ${sessionId}`;
+      if (sessionId === "root") {
+        assert.deepEqual(projection, projectContext("root", events), label);
+        assert.deepEqual(await sessions.inheritedMessages("root"), []);
+        continue;
+      }
+      checkedChildren += 1;
+      if (depth.get(sessionId)! > 1) grandchildren += 1;
+      // A provider accepts it: no call without a result, no result
+      // without its call.
+      assertEncodable(projection.messages);
+      const own = new Set(
+        events.flatMap((event) => {
+          const message = (event.data as { message?: CanonicalMessage })
+            .message;
+          return event.affectsContext && message !== undefined
+            ? [message.id]
+            : [];
+        }),
+      );
+      assert.deepEqual(
+        await sessions.inheritedMessages(sessionId),
+        projection.messages.filter(({ id }) => !own.has(id)),
+        label,
+      );
+      for (const id of projection.trimmedMessageIds ?? []) {
+        const copy = projection.messages.find((message) => message.id === id)!;
+        trimmedCopies += 1;
+        assert.notEqual(copy.content.at(-1)?.type, "reasoning", label);
+      }
+    }
+  }
+  // The generator reaches the shapes the assertions are about.
+  assert.ok(checkedChildren > 300, `children: ${checkedChildren}`);
+  assert.ok(grandchildren > 100, `grandchildren: ${grandchildren}`);
+  assert.ok(trimmedCopies > 20, `trimmed copies: ${trimmedCopies}`);
+});
+
 test("a child's own compaction decides what answers an inherited call", async () => {
   for (const scope of ["local", "including_inherited"] as const) {
     const w = await world();
@@ -910,6 +1318,98 @@ test("a child's own compaction decides what answers an inherited call", async ()
       "user:the task",
       "assistant:delegating+call(spawn-1)",
     ]);
+  }
+});
+
+test("known limitation: a compaction boundary before the child's own answer to an inherited call separates the two", async () => {
+  for (const scope of ["local", "including_inherited"] as const) {
+    const w = await world();
+    w.settings.answerInChild = true;
+    await w.run([
+      { text: "delegating", toolCalls: [{ id: "spawn-1", name: "spawn" }] },
+      "delegated",
+    ]);
+    const child = w.children[0]!;
+    const events = await w.storage.journal.read(child.id);
+    // The child's journal: its start, then its answer to the spawn call.
+    const start = events[0]!;
+    assert.equal(start.type, "session.started");
+    // The check reads the child's journal alone and calls the boundary safe.
+    assert.equal(compactionBoundaryError(child.id, events, start.id), null);
+    await w.storage.journal.append(
+      child.id,
+      compactionEvent({
+        summarizesThroughEventId: start.id,
+        summary: {
+          id: "summary",
+          role: "user",
+          createdAt: NOW,
+          content: [{ type: "text", text: "SUMMARY" }],
+        },
+        evidenceRefs: [],
+        scope,
+        projectorVersion: 1,
+      }),
+    );
+    const projection = await w.sessions.project(child.id);
+    assert.deepEqual(
+      w.texts(projection.messages),
+      scope === "local"
+        ? // The summary stands between the inherited call and its result.
+          [
+            "user:the task",
+            "assistant:delegating+call(spawn-1)",
+            "user:SUMMARY",
+            "tool:result(spawn-1)",
+          ]
+        : // The result is left without its call.
+          ["user:SUMMARY", "tool:result(spawn-1)"],
+    );
+    // As 0.3.1 projected it.
+    assert.deepEqual(projection, await w.projectedBefore(child));
+    // A boundary at the child's own answer is safe in both scopes.
+    const later = await w.sessions.fork("parent", config, {
+      id: `later-${scope}`,
+      atEventId: child.forkEventId!,
+      linkInParent: false,
+    });
+    const answer = await w.storage.journal.append(
+      later.id,
+      messageEvent({
+        id: "task",
+        role: "tool",
+        createdAt: NOW,
+        content: [
+          {
+            type: "tool_result",
+            toolCallId: "spawn-1",
+            isError: false,
+            content: [{ type: "text", text: "you are the child" }],
+          },
+        ],
+      }),
+    );
+    await w.storage.journal.append(
+      later.id,
+      compactionEvent({
+        summarizesThroughEventId: answer.id,
+        summary: {
+          id: "summary-2",
+          role: "user",
+          createdAt: NOW,
+          content: [{ type: "text", text: "SUMMARY" }],
+        },
+        evidenceRefs: [],
+        scope,
+        projectorVersion: 1,
+      }),
+    );
+    const safe = (await w.sessions.project(later.id)).messages;
+    assertEncodable(safe);
+    assert.deepEqual(
+      w.texts(safe),
+      scope === "local" ? ["user:the task", "user:SUMMARY"] : ["user:SUMMARY"],
+    );
   }
 });
 
@@ -1054,6 +1554,43 @@ test("omitUnansweredToolCalls drops a message with an open call and that message
     ],
   );
   assert.equal(three.content.length, 4);
+  // Reasoning that the removal leaves at the end of the copy goes with the
+  // call it was issued with; reasoning before or between the calls that
+  // stay is kept as it was.
+  const thinking: ContentBlock = { type: "reasoning", text: "hm" };
+  const reasoned = message("a7", "assistant", [
+    thinking,
+    call("x"),
+    thinking,
+    call("y"),
+    thinking,
+    call("z"),
+    thinking,
+  ]);
+  assert.deepEqual(
+    omitUnansweredToolCalls([user, reasoned, xResult], {
+      followedBy: [yResult],
+    }),
+    [
+      user,
+      { ...reasoned, content: [thinking, call("x"), thinking, call("y")] },
+      xResult,
+    ],
+  );
+  assert.deepEqual(
+    omitUnansweredToolCalls([user, reasoned, yResult], {
+      followedBy: [message("t10", "tool", [result("z")])],
+    }),
+    [
+      user,
+      {
+        ...reasoned,
+        content: [thinking, thinking, call("y"), thinking, call("z")],
+      },
+      yResult,
+    ],
+  );
+  assert.equal(reasoned.content.length, 7);
   // A call the following messages issue themselves is theirs, and so is
   // its result: the id says nothing about the earlier call.
   const reissued = message("a5", "assistant", [call("y")]);

@@ -499,6 +499,41 @@ function difference(
 }
 
 /**
+ * The same question as `difference()` for two lists that were projected
+ * separately, so that an unchanged message need not be the same object: the
+ * messages of `before` that `after` does not hold, and the ones it holds as
+ * a copy with other content. Messages are matched by id and compared as
+ * JSON.
+ */
+function differenceByValue(
+  before: CanonicalMessage[],
+  after: CanonicalMessage[],
+): { omitted: CanonicalMessage[]; trimmed: CanonicalMessage[] } {
+  const texts = (messages: CanonicalMessage[]) => {
+    const byId = new Map<string, Set<string>>();
+    for (const message of messages) {
+      const seen = byId.get(message.id) ?? new Set<string>();
+      seen.add(JSON.stringify(message));
+      byId.set(message.id, seen);
+    }
+    return byId;
+  };
+  const had = texts(before);
+  const has = texts(after);
+  const omitted: CanonicalMessage[] = [];
+  const trimmed: CanonicalMessage[] = [];
+  for (const message of before) {
+    const now = has.get(message.id);
+    if (now?.has(JSON.stringify(message)) === true) continue;
+    const copied =
+      now !== undefined &&
+      [...now].some((text) => had.get(message.id)?.has(text) !== true);
+    (copied ? trimmed : omitted).push(message);
+  }
+  return { omitted, trimmed };
+}
+
+/**
  * The lineage with the evidence refs of the given messages removed from the
  * events that carry them. The messages themselves stay, so every level
  * projects exactly as before apart from its evidence refs.
@@ -535,6 +570,126 @@ function withoutEvidenceOf(
       return { ...event, data };
     }),
   }));
+}
+
+/** A session's context, resolved through its lineage one level at a time. */
+interface ResolvedContext {
+  /** The context `SessionManager.project()` returns, without the id lists. */
+  projection: ContextProjection;
+  /**
+   * The inherited messages the projection was built on, after
+   * `omitUnansweredToolCalls()`. Empty for a root session, and for a session
+   * whose own compaction covers what it inherited.
+   */
+  inherited: CanonicalMessage[];
+  /** Whether the session's own compaction covers what it inherited. */
+  inheritedCompacted: boolean;
+  /** What the last level left out of, and trimmed in, its parent's context. */
+  omitted: CanonicalMessage[];
+  trimmed: CanonicalMessage[];
+  /** Whether a level above the last left anything out of its own parent. */
+  changedAbove: boolean;
+  /** Every message some level left out of what it inherited. */
+  omittedAtAnyLevel: CanonicalMessage[];
+}
+
+/**
+ * Resolves a lineage, root first, one level at a time. Each session inherits
+ * the context resolved for its parent, whose journal stops at the fork
+ * event, and leaves out of it the tool calls nothing answers
+ * (`omitUnansweredToolCalls()`). What follows a level, and can answer a call
+ * it inherits, is its own messages and those of every level below it, down
+ * to the session being projected. So an answer an ancestor wrote in its own
+ * journal stays with its call for the sessions below, and a call that only
+ * the projecting session answers is kept all the way down to it.
+ */
+function resolveLevels(levels: LineageLevel[]): ResolvedContext {
+  let resolved: ResolvedContext | undefined;
+  const omittedAtAnyLevel: CanonicalMessage[] = [];
+  // Each level's own messages, as its own compaction leaves them.
+  const own = levels.map(
+    ({ session, events }) => projectContext(session.id, events).messages,
+  );
+  levels.forEach(({ session, events }, index) => {
+    if (resolved === undefined) {
+      resolved = {
+        projection: projectContext(session.id, events),
+        inherited: [],
+        inheritedCompacted: false,
+        omitted: [],
+        trimmed: [],
+        changedAbove: false,
+        omittedAtAnyLevel,
+      };
+      return;
+    }
+    const parent = resolved.projection;
+    const changedAbove =
+      resolved.changedAbove ||
+      resolved.omitted.length > 0 ||
+      resolved.trimmed.length > 0;
+    const whole = projectContext(session.id, events, {
+      inheritedMessages: parent.messages,
+      inheritedEvidenceRefs: parent.evidenceRefs,
+    });
+    // A compaction of the session's own that covers what it inherited shows
+    // none of it, so there is nothing to leave out.
+    const compaction = events.find(
+      (event) => event.id === whole.compactionEventId,
+    );
+    if (record(compaction?.data).scope === "including_inherited") {
+      resolved = {
+        projection: whole,
+        inherited: [],
+        inheritedCompacted: true,
+        omitted: [],
+        trimmed: [],
+        changedAbove: false,
+        omittedAtAnyLevel,
+      };
+      return;
+    }
+    const inherited = omitUnansweredToolCalls(parent.messages, {
+      followedBy: own.slice(index).flat(),
+      startedPlaceholderIds: levels
+        .slice(0, index)
+        .flatMap((level) => startedPlaceholderIds(level.events)),
+    });
+    const { omitted, trimmed } = difference(parent.messages, inherited);
+    omittedAtAnyLevel.push(...omitted);
+    resolved = {
+      projection:
+        omitted.length === 0 && trimmed.length === 0
+          ? whole
+          : projectContext(session.id, events, {
+              inheritedMessages: inherited,
+              inheritedEvidenceRefs: parent.evidenceRefs,
+            }),
+      inherited,
+      inheritedCompacted: false,
+      omitted,
+      trimmed,
+      changedAbove,
+      omittedAtAnyLevel,
+    };
+  });
+  return resolved!;
+}
+
+/**
+ * `resolveLevels()` with the evidence refs right: a message a level left out
+ * takes its evidence refs with it for every session below. The messages do
+ * not depend on the refs, so a second pass over the lineage without the refs
+ * of what the first pass left out gives them.
+ */
+function resolveLineage(levels: LineageLevel[]): ResolvedContext {
+  const resolved = resolveLevels(levels);
+  if (resolved.omittedAtAnyLevel.length === 0) return resolved;
+  const { evidenceRefs } = resolveLevels([
+    ...withoutEvidenceOf(levels.slice(0, -1), resolved.omittedAtAnyLevel),
+    levels.at(-1)!,
+  ]).projection;
+  return { ...resolved, projection: { ...resolved.projection, evidenceRefs } };
 }
 
 export interface CreateSessionOptions {
@@ -768,69 +923,63 @@ export class SessionManager {
 
   /**
    * The model-facing context of a session. For a root session this is
-   * `projectContext()` over its journal. For a child it is the parent's
-   * context through the child's fork event, followed by the child's own
-   * messages; a grandchild inherits through each ancestor's fork event in
-   * turn. Pass it to the loop as `project: () => sessions.project(id)`.
+   * `projectContext()` over its journal. For a child it is the context its
+   * parent's model would be shown at the child's fork event, followed by the
+   * child's own messages. The rule is applied level by level: a grandchild
+   * inherits what its parent was shown, which includes the answers the
+   * parent wrote in its own journal and what the parent in turn inherited.
+   * Pass it to the loop as `project: () => sessions.project(id)`.
    *
-   * A tool call never appears without its result because of where the fork
-   * point lies. If the fork event is between a tool call and its result, as
+   * A tool call never appears without its result because of where a fork
+   * point lies. If a fork event is between a tool call and its result, as
    * it is for a child forked from inside a tool executor, one of two things
-   * holds:
+   * holds for every session below that fork:
    *
-   * - The session's own journal holds the result of that call (the host
-   *   wrote it there, usually to hand the child its task). The call and the
-   *   result are shown, paired, exactly as before 0.3.2. If the same message
-   *   issued other calls that have no result, it is shown as a copy without
-   *   them.
+   * - A result of the call follows it on the way down: in the journal of
+   *   the forked child up to the next fork event, in that of a session
+   *   between, or in the projecting session's own journal (the host wrote it
+   *   there, usually to hand the child its task). The call and the result
+   *   are shown, paired, exactly as before 0.3.2. If the same message issued
+   *   other calls that have no result, it is shown as a copy without them,
+   *   and without reasoning that would be left at the end of the copy.
    * - Nothing answers the call. The message that issued it is left out of
    *   what the session inherits, with the results its other calls already
    *   had, and with the evidence refs those messages carried. The session
-   *   then starts from the context the parent's model was last called with.
+   *   then starts from the context the model of the session that issued the
+   *   call was last called with, followed by what the sessions below wrote.
    *
    * A placeholder left by the authorization gate stands for a call's result
    * while the call is held, but not once the call has started. What was left
-   * out is named in `omittedMessageIds` and `trimmedMessageIds`; both are
-   * absent when everything inherited is shown, and the projection is then
-   * the one earlier versions returned. A session's own messages are never
-   * left out, the parent's own projection is not affected, and nothing in
-   * any journal changes. See `omitUnansweredToolCalls()` for the rule.
+   * out is named in `omittedMessageIds` and `trimmedMessageIds`, counted
+   * against the whole lineage, so a grandchild also names what its parent
+   * left out; both are absent when everything inherited is shown, and the
+   * projection is then the one earlier versions returned. A session's own
+   * messages are never left out, the parent's own projection is not
+   * affected, and nothing in any journal changes. See
+   * `omitUnansweredToolCalls()` for the rule.
+   *
+   * Known limitation, as in earlier versions: a compaction of the session's
+   * own whose boundary lies before the session's own answer to an inherited
+   * call separates the two. `compactionBoundaryError()` reads one journal
+   * and cannot see it; see there.
    */
   async project(sessionId: string): Promise<ContextProjection> {
     const levels = await this.lineage(sessionId);
-    const self = levels.at(-1)!;
-    if (levels.length === 1) {
-      return projectContext(self.session.id, self.events);
+    const resolved = resolveLineage(levels);
+    if (levels.length === 1 || resolved.inheritedCompacted) {
+      return resolved.projection;
     }
-    const ancestors = levels.slice(0, -1);
-    const inherited = projectLevels(ancestors);
-    const whole = projectContext(self.session.id, self.events, {
-      inheritedMessages: inherited.messages,
-      inheritedEvidenceRefs: inherited.evidenceRefs,
-    });
-    // A compaction of the session's own that covers what it inherited shows
-    // none of it, so there is nothing to leave out.
-    const compaction = self.events.find(
-      (event) => event.id === whole.compactionEventId,
-    );
-    if (record(compaction?.data).scope === "including_inherited") return whole;
-
-    const shown = omitUnansweredToolCalls(inherited.messages, {
-      followedBy: projectContext(self.session.id, self.events).messages,
-      startedPlaceholderIds: ancestors.flatMap((level) =>
-        startedPlaceholderIds(level.events),
-      ),
-    });
-    const { omitted, trimmed } = difference(inherited.messages, shown);
-    if (omitted.length === 0 && trimmed.length === 0) return whole;
+    // What was left out is named against the whole lineage, so a level
+    // above that left something out needs the lineage as it reads without
+    // any omission.
+    const { omitted, trimmed } = resolved.changedAbove
+      ? differenceByValue(
+          projectLevels(levels.slice(0, -1)).messages,
+          resolved.inherited,
+        )
+      : resolved;
     return {
-      ...projectContext(self.session.id, self.events, {
-        inheritedMessages: shown,
-        inheritedEvidenceRefs:
-          omitted.length === 0
-            ? inherited.evidenceRefs
-            : projectLevels(withoutEvidenceOf(ancestors, omitted)).evidenceRefs,
-      }),
+      ...resolved.projection,
       ...(omitted.length === 0
         ? {}
         : { omittedMessageIds: omitted.map((message) => message.id) }),
@@ -841,11 +990,14 @@ export class SessionManager {
   }
 
   /**
-   * The messages a child session's context starts with: its ancestors'
-   * context through each fork event, as `project()` shows it before any
-   * compaction of the session's own. A tool call that has no result at the
-   * fork point is in it only when the session's own journal answers it (see
-   * `project()`). Empty for a root session.
+   * The messages a child session's context starts with: the inherited part
+   * of what `project()` shows, taken before any compaction of the session's
+   * own. For a session that has not compacted, these are exactly the
+   * messages of `project()` that are not the session's own, in order. A
+   * tool call that has no result at the fork point is in it only when the
+   * session's own journal answers it (see `project()`), and an
+   * awaiting-authorization placeholder is not in it when the session's own
+   * answer stands in its place. Empty for a root session.
    *
    * This is the `inherited` input of `toAtifTrajectory()`: the copied steps
    * of the export are then the ones the session's model was shown.
@@ -853,16 +1005,20 @@ export class SessionManager {
   async inheritedMessages(sessionId: string): Promise<CanonicalMessage[]> {
     const levels = await this.lineage(sessionId);
     if (levels.length === 1) return [];
-    const ancestors = levels.slice(0, -1);
-    return omitUnansweredToolCalls(projectLevels(ancestors).messages, {
-      followedBy: levels.at(-1)!.events.flatMap((event) => {
-        const message = contextMessage(event);
-        return message === null ? [] : [message];
-      }),
-      startedPlaceholderIds: ancestors.flatMap((level) =>
-        startedPlaceholderIds(level.events),
-      ),
-    });
+    const self = levels.at(-1)!;
+    // A compaction without its data is one `projectContext()` ignores.
+    const events = self.events.map((event) =>
+      event.type === EVENT_TYPES.contextCompacted
+        ? { ...event, data: {} }
+        : event,
+    );
+    const own = new Set(
+      events.flatMap((event) => contextMessage(event)?.id ?? []),
+    );
+    return resolveLevels([
+      ...levels.slice(0, -1),
+      { session: self.session, events },
+    ]).projection.messages.filter((message) => !own.has(message.id));
   }
 
   /**

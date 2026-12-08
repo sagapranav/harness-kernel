@@ -203,6 +203,15 @@ function unpairedToolCallError(
  * them). Returns null when the boundary is safe. Check
  * before appending a compaction event; projectContext() ignores compactions
  * with unsafe boundaries.
+ *
+ * Known limitation: the check reads this one journal, so it knows nothing of
+ * a call the session inherited from its parent. In a child that answers an
+ * inherited call itself (the result of the call that spawned it, written
+ * into the child's journal), a boundary that lies before that result is
+ * reported safe and is not: an `including_inherited` compaction then leaves
+ * the result without its call, and a `local` one puts the summary between
+ * the inherited call and its result. Choose a boundary at or after the
+ * child's own answer; from there on both scopes are safe.
  */
 export function compactionBoundaryError(
   sessionId: string,
@@ -324,7 +333,8 @@ export interface OmitUnansweredToolCallsOptions {
  * slice of another session's context can be: a child forked while its parent
  * was inside a tool call inherits the parent's transcript up to a point where
  * the call is still running. `SessionManager.project()` applies this to the
- * messages a child inherits, with the child's own messages as `followedBy`;
+ * messages a session inherits, at each level of its lineage, with the
+ * session's own messages and those of the sessions below it as `followedBy`;
  * call it yourself on inherited messages you build by hand.
  *
  * For each message of `messages` that issued tool calls:
@@ -341,6 +351,14 @@ export interface OmitUnansweredToolCallsOptions {
  *   child that wrote the result of the call that spawned it, while that
  *   call's siblings were still running): the message is kept as a copy
  *   without the unanswered calls, so the answered call keeps its result.
+ *
+ * Such a copy keeps every other block of the message in order: its text,
+ * the calls that have a result, and the reasoning that stands before or
+ * between them, which stays as the provider sent it. The one exception is
+ * reasoning that the removal leaves at the end of the copy, with no block of
+ * the message after it: it is dropped, because a provider refuses an
+ * assistant message that ends in reasoning. A copy therefore never ends in a
+ * reasoning block, also when the message itself did.
  *
  * So the output never holds a call of `messages` without a result, and never
  * a result whose call this function removed.
@@ -429,8 +447,16 @@ export function omitUnansweredToolCalls(
         !(block.type === "tool_result" && gone.has(block.toolCallId))
       );
     });
-    if (content.length === message.content.length) kept.push(message);
-    else if (content.length > 0) kept.push({ ...message, content });
+    if (content.length === message.content.length) {
+      kept.push(message);
+      return;
+    }
+    // Reasoning left at the end of a message that lost calls was issued
+    // with a call that is gone; a provider refuses it there.
+    if (own !== undefined) {
+      while (content.at(-1)?.type === "reasoning") content.pop();
+    }
+    if (content.length > 0) kept.push({ ...message, content });
   });
   return kept;
 }
