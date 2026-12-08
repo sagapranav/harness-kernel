@@ -48,6 +48,47 @@ export interface MalformedToolCallRecovery {
    * error results and ends the run without asking the model again.
    */
   maxConsecutive?: number;
+  /**
+   * Words the error tool result of one malformed call, in place of the
+   * default text, so a host can name its own tools or give its own advice.
+   * It is a function because the text is about one call: the default names
+   * the tool, the parse error, and the stop reason, and a fixed string
+   * could not.
+   *
+   * Called once for each malformed call, live and in crash repair, before
+   * any call of that turn is authorized or executed. It receives a copy and
+   * must return a non-empty string synchronously. If it throws or returns
+   * anything else the run ends `failed` with the problem in the journaled
+   * outcome and no call of the turn is run; the next invocation finds the
+   * calls unanswered and asks again. Only the text changes: the result is
+   * still an error result with `metadata.status: "malformed_call"`,
+   * `metadata.parseError` and `metadata.stopReason`.
+   *
+   * Unset, the text is: `Tool "<name>" was not run: its arguments were
+   * incomplete or not valid JSON (<parse error>).`, then ` The model output
+   * stopped with reason "<stop reason>".` when the journal says, then
+   * ` Send the call again with complete arguments. If the output limit cut
+   * it off, do the work in smaller steps.`
+   */
+  message?: (call: MalformedToolCallDescription) => string;
+}
+
+/** What `MalformedToolCallRecovery.message` is asked to word a result for. */
+export interface MalformedToolCallDescription {
+  /**
+   * A copy of the call as it was journaled. `call.name` is the tool, and
+   * `call.input` is whatever the normalizer kept of the unparsed arguments
+   * (`{ raw: "<text>" }` from the kernel's normalizers).
+   */
+  call: ToolCallBlock;
+  /** The call's `inputParseError`. */
+  parseError: string;
+  /**
+   * Stop reason of the model response that issued the call, for example
+   * `length`. Null when the journal does not say, which crash repair can
+   * meet in a journal it did not write; it is never guessed.
+   */
+  stopReason: string | null;
 }
 
 /** Opt-in continuation of plain text that stopped at the output limit. */
@@ -238,7 +279,7 @@ export interface AgentLoopOptions {
    * parse error and the stop reason, so the model can send the call again.
    * The other calls of the turn run as usual. `maxConsecutive` bounds how
    * many cut-off turns in a row are answered this way; `true` uses the
-   * default of 3.
+   * default of 3. `message` lets the host word the error result.
    */
   recoverMalformedToolCalls?: boolean | MalformedToolCallRecovery;
   /**
@@ -1322,6 +1363,8 @@ interface CutOffRecovery {
   maxConsecutive: number;
   /** Text of the continuation message; unused for malformed calls. */
   message: string;
+  /** The host's wording of a malformed call's result; null for the default. */
+  describe: ((call: MalformedToolCallDescription) => string) | null;
 }
 
 function cutOffRecovery(
@@ -1337,10 +1380,7 @@ function cutOffRecovery(
   ) {
     throw new TypeError(`${name} must be a boolean or a plain object`);
   }
-  const known =
-    name === "continueAfterOutputLimit"
-      ? ["maxConsecutive", "message"]
-      : ["maxConsecutive"];
+  const known = ["maxConsecutive", "message"];
   for (const key of Object.keys(settings)) {
     if (!known.includes(key)) {
       throw new TypeError(`${name}.${key} is not an option`);
@@ -1354,18 +1394,30 @@ function cutOffRecovery(
       `${name}.maxConsecutive must be a non-negative safe integer`,
     );
   }
-  if (
-    settings.message !== undefined &&
-    (typeof settings.message !== "string" || settings.message.length === 0)
-  ) {
-    throw new TypeError(`${name}.message must be a non-empty string`);
+  // The continuation is one fixed text; a malformed call's result is about
+  // one call, so its wording is a function of that call.
+  const describes = name === "recoverMalformedToolCalls";
+  if (settings.message !== undefined) {
+    if (describes && typeof settings.message !== "function") {
+      throw new TypeError(`${name}.message must be a function`);
+    }
+    if (
+      !describes &&
+      (typeof settings.message !== "string" || settings.message.length === 0)
+    ) {
+      throw new TypeError(`${name}.message must be a non-empty string`);
+    }
   }
   return {
     maxConsecutive:
       (settings.maxConsecutive as number | undefined) ??
       DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS,
-    message:
-      (settings.message as string | undefined) ?? DEFAULT_CONTINUATION_TEXT,
+    message: describes
+      ? DEFAULT_CONTINUATION_TEXT
+      : ((settings.message as string | undefined) ?? DEFAULT_CONTINUATION_TEXT),
+    describe: describes
+      ? ((settings.message as CutOffRecovery["describe"] | undefined) ?? null)
+      : null,
   };
 }
 
@@ -1374,23 +1426,61 @@ function isMalformedCall(call: ToolCallBlock): boolean {
 }
 
 /**
+ * The text of a malformed call's error result: the host's wording when
+ * `recoverMalformedToolCalls.message` is set, otherwise the default. A hook
+ * that throws or returns anything but a non-empty string is a guard failure;
+ * the loop never falls back to the default behind the host's back.
+ */
+function malformedCallText(
+  recovery: CutOffRecovery,
+  call: ToolCallBlock,
+  stopReason: string | null,
+): string {
+  if (recovery.describe === null) {
+    return (
+      `Tool "${call.name}" was not run: its arguments were incomplete or not valid JSON (${call.inputParseError}).` +
+      (stopReason === null
+        ? ""
+        : ` The model output stopped with reason "${stopReason}".`) +
+      " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps."
+    );
+  }
+  const label = `tool call ${call.id} (${call.name})`;
+  let text: unknown;
+  try {
+    text = recovery.describe({
+      call: cloneJson(call),
+      parseError: call.inputParseError as string,
+      stopReason,
+    });
+  } catch (error) {
+    throw new GuardFailure(
+      `recoverMalformedToolCalls.message failed for ${label}: ${errorText(error)}`,
+    );
+  }
+  if (typeof text !== "string" || text.length === 0) {
+    throw new GuardFailure(
+      `recoverMalformedToolCalls.message returned an invalid text for ${label}: it must be a non-empty string`,
+    );
+  }
+  return text;
+}
+
+/**
  * The model-visible result of a call whose arguments did not parse: an error
  * that says the call was not run and why, so the model can send it again.
  * `stopReason` is the issuing response's, or null when the journal does not
- * say; it is never guessed.
+ * say; it is never guessed. `text` comes from `malformedCallText()`.
  */
 function malformedCallMessage(
   call: ToolCallBlock,
   stopReason: string | null,
+  text: string,
   runtime: RuntimeServices,
 ): CanonicalMessage {
   return gateMessage(
     call,
-    `Tool "${call.name}" was not run: its arguments were incomplete or not valid JSON (${call.inputParseError}).` +
-      (stopReason === null
-        ? ""
-        : ` The model output stopped with reason "${stopReason}".`) +
-      " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps.",
+    text,
     {
       status: MALFORMED_CALL_STATUS,
       parseError: call.inputParseError,
@@ -2408,6 +2498,27 @@ async function recoverCrashBoundary(
   // first, all of them before any runs: an allow that never reached
   // action.started is not carried across the crash, while a journaled denial
   // is terminal and only needs its model-visible result.
+  // The wording of every malformed call's result is settled first, so a
+  // wording hook that fails leaves no call of the turn half-run.
+  const malformedTexts = new Map<GatePendingCall, string>();
+  try {
+    for (const unstarted of actionState.neverStarted) {
+      if (unstarted.denied !== null || !repairsAsMalformed(unstarted.call)) {
+        continue;
+      }
+      malformedTexts.set(
+        unstarted,
+        malformedCallText(malformed!, unstarted.call, unstarted.stopReason),
+      );
+    }
+  } catch (error) {
+    if (!(error instanceof GuardFailure)) throw error;
+    return appendOutcome(appender, {
+      status: "failed",
+      turns: 0,
+      error: error.message,
+    });
+  }
   const gates = new Map<GatePendingCall, GateOutcome>();
   if (options.authorizeAction !== undefined) {
     for (const unstarted of actionState.neverStarted) {
@@ -2452,7 +2563,12 @@ async function recoverCrashBoundary(
     if (repairsAsMalformed(call)) {
       await appender.append(
         messageEvent(
-          malformedCallMessage(call, unstarted.stopReason, runtime),
+          malformedCallMessage(
+            call,
+            unstarted.stopReason,
+            malformedTexts.get(unstarted)!,
+            runtime,
+          ),
           turnId,
         ),
       );
@@ -2986,9 +3102,36 @@ export async function runAgentLoop(
     const malformedCalls = calls.filter(
       (call) => malformedRecovery !== null && isMalformedCall(call),
     );
+    // Worded before any call of the turn is authorized or executed, so a
+    // wording hook that fails leaves nothing half-run.
+    const malformedTexts = new Map<ToolCallBlock, string>();
+    try {
+      for (const call of malformedCalls) {
+        malformedTexts.set(
+          call,
+          malformedCallText(
+            malformedRecovery!,
+            call,
+            response.telemetry.stopReason,
+          ),
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof GuardFailure)) throw error;
+      return appendOutcome(appender, {
+        status: "failed",
+        turns,
+        error: error.message,
+      });
+    }
     const malformedResult = (call: ToolCallBlock): CanonicalMessage | null =>
       malformedCalls.includes(call)
-        ? malformedCallMessage(call, response.telemetry.stopReason, runtime)
+        ? malformedCallMessage(
+            call,
+            response.telemetry.stopReason,
+            malformedTexts.get(call)!,
+            runtime,
+          )
         : null;
     if (options.authorizeAction === undefined) {
       const settled = await Promise.all(
