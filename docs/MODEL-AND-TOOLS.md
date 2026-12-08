@@ -130,21 +130,23 @@ record what is known about the failure, throw a `ModelCallError`:
 // Fragment: assumes `response` (a fetch Response) and `started` (a Date.now() reading)
 // inside ModelInvoker.invoke.
 if (!response.ok) {
-  const requestId = response.headers.get("x-request-id");
   throw new ModelCallError(`provider answered ${response.status}`, {
-    detail: { status: response.status, body: await response.text() },
+    detail: {
+      status: response.status,
+      requestId: response.headers.get("x-request-id"),
+      body: await response.text(),
+    },
     latencyMs: Date.now() - started,
-    telemetry: requestId === null ? {} : { requestId },
   });
 }
 ```
 
-| Option      | Contents                                                                             |
-| ----------- | ------------------------------------------------------------------------------------ |
-| `detail`    | Any JSON the host knows about the failure: a status, an error code, a response body  |
-| `latencyMs` | How long the call ran before it failed                                               |
-| `telemetry` | What the provider reported before the failure: any `ModelTelemetry` field, any usage |
-| `cause`     | The underlying error, kept as `Error.cause`. Not journaled                           |
+| Option      | Contents                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------ |
+| `detail`    | Any JSON the host knows about the failure: a status, an error code, a response body                    |
+| `latencyMs` | How long the call ran before it failed                                                                 |
+| `telemetry` | What the call used before it failed: any `ModelTelemetry` field, any usage. Read "What it costs" first |
+| `cause`     | The underlying error, kept as `Error.cause`. Not journaled                                             |
 
 **What is journaled.** The `model.call.completed` event of any thrown call
 has `error` and the placeholder telemetry. For a `ModelCallError` it also
