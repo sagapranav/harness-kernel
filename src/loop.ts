@@ -270,10 +270,24 @@ export interface ActionExecutor {
 }
 
 /**
- * Spend bounds checked before every new model call. Usage is measured from
- * the journal, never from process memory, so it survives crashes and
+ * Spend bounds checked before every new model call: before each turn, and
+ * before each retry of a model call that threw. Usage is measured from the
+ * journal, never from process memory, so it survives crashes and
  * continuations. A limit is the amount that may be used: once measured usage
  * reaches it, no further model call starts.
+ *
+ * The bounds stop model calls, not the work a model call already asked for.
+ * A tool call the model has issued is completed: the calls of the turn under
+ * way are executed, and so is a call that a crash left unstarted, even when
+ * the journal already shows a bound reached (`maxActions` included). The
+ * run then stops before the next model call. So usage can pass a bound by
+ * what one model call and its tool calls consume.
+ *
+ * A stop before a turn returns `limited` with the turns completed so far; a
+ * stop before a retry returns `limited` with the turn under way counted.
+ * Under `maxCostUsd`, a call whose cost is unknown ends the run `failed`
+ * instead (`budget.maxCostUsd cannot be enforced: ...`) at the same two
+ * points.
  */
 export interface LoopBudget {
   /** Total model cost in USD. Requires every call to be priceable. */
@@ -379,9 +393,10 @@ export interface AgentLoopOptions {
     invocation: ActionInvocation,
   ) => Promise<ActionAuthorization>;
   /**
-   * Stop before a new model call once journaled cost, tokens, started
-   * actions, or started model calls reach a bound. Appends budget.exceeded
-   * and returns a `limited` outcome naming the bound in `kind`.
+   * Stop before a new model call, a retry included, once journaled cost,
+   * tokens, started actions, or started model calls reach a bound. Appends
+   * budget.exceeded and returns a `limited` outcome naming the bound in
+   * `kind`. See `LoopBudget` for when the bounds are read.
    */
   budget?: LoopBudget;
   /**
@@ -3822,6 +3837,13 @@ export async function runAgentLoop(
           throw new TypeError(
             "model retry delay must be a non-negative safe integer or null",
           );
+        }
+        // A retry is a new model call, so the bounds are read again: the
+        // attempt that just failed counts as a call begun, and a
+        // ModelCallError may have said what it cost.
+        if (budget !== null) {
+          const stopped = await budgetStop(options, budget, appender, turns);
+          if (stopped !== null) return stopped;
         }
         if (retryDelay > 0) await delay(retryDelay, options.signal);
         if (isAborted(options.signal)) {

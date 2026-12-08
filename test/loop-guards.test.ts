@@ -1091,7 +1091,7 @@ test("maxTurns restarts with every invocation; maxModelCalls is counted from the
 });
 
 test("maxModelCalls counts every attempt, including a throw and a call lost to a crash", async () => {
-  // Three attempts of one turn: two throw and are retried, the third answers.
+  // Attempts of one turn: two throw, and the host would retry each.
   const retried = await harness("model-calls-retries", [
     { throws: "transient" },
     { throws: "transient" },
@@ -1102,22 +1102,22 @@ test("maxModelCalls counts every attempt, including a throw and a call lost to a
     budget: { maxModelCalls: 2 },
     modelRetryDelayMs: () => 0,
   });
-  // One turn, three calls. The bound is consulted between turns, so the
-  // retries of a turn can carry the count past it; nothing starts after.
+  // The bound is read before each retry as well as before each turn, so
+  // the third attempt is never made. The turn under way is counted.
   assert.deepEqual(outcome, {
     status: "limited",
     turns: 1,
     limit: 2,
     kind: "model_calls",
   });
-  assert.equal(retried.model.seen.length, 3);
+  assert.equal(retried.model.seen.length, 2);
   let events = await retried.events();
   assert.equal(
     dataOf(ofType(events, EVENT_TYPES.budgetExceeded)[0]).measured,
-    3,
+    2,
   );
-  assert.equal(measureBudgetUsage(events).modelCallsStarted, 3);
-  assert.equal(measureBudgetUsage(events).modelCalls, 3);
+  assert.equal(measureBudgetUsage(events).modelCallsStarted, 2);
+  assert.equal(measureBudgetUsage(events).modelCalls, 2);
 
   // A process that dies after model.call.started made the call, whatever
   // became of the response: it is counted, though it has no completion.

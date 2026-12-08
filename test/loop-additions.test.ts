@@ -1130,21 +1130,163 @@ test("a thrown call is free unless its ModelCallError says what it consumed, and
   assert.equal(freeSummary.state.unpricedModelCalls, 0);
   assert.equal(freeSummary.state.thrownModelCalls, 4);
 
-  // Reported tokens count toward a token budget.
+  // Reported tokens count toward a token budget, and the retry that would
+  // follow is not made once the bound is reached.
   const tokens = await harness("thrown-tokens", [
     { throws: billed(undefined, 500) },
-    { text: "done", costUsd: 0 },
     "never reached",
   ]);
   assert.deepEqual(
     await tokens.run({ ...retry, budget: { maxTokens: 1500 } }),
+    { status: "limited", turns: 1, limit: 1500, kind: "tokens" },
+  );
+  assert.equal(tokens.model.seen.length, 1);
+  agree("thrown-tokens", await tokens.events());
+});
+
+test("the budget is checked before each retry of a model call", async () => {
+  const billed = () =>
+    new ModelCallError("stream cut", {
+      telemetry: {
+        costUsd: 2,
+        usage: { inputTokens: 1000, outputTokens: 4096 },
+      },
+    });
+  const exceeded = async (h: Harness) =>
+    (await h.events())
+      .filter((event) => event.type === EVENT_TYPES.budgetExceeded)
+      .map((event) => event.data);
+
+  // Every attempt fails and is billed; the host would retry five times.
+  const attempts: number[] = [];
+  const waits: number[] = [];
+  const cost = await harness("retry-cost", [
+    { throws: billed() },
+    { throws: billed() },
+    { throws: billed() },
+  ]);
+  assert.deepEqual(
+    await cost.run({
+      budget: { maxCostUsd: 1, maxTokens: 100, maxModelCalls: 2 },
+      modelRetryDelayMs: (_error, attempt) => {
+        attempts.push(attempt);
+        return attempt < 6 ? 0 : null;
+      },
+    }),
+    // The turn that was under way is counted.
+    { status: "limited", turns: 1, limit: 1, kind: "cost" },
+  );
+  // One call was made: its cost reached the bound, so no retry started.
+  assert.equal(cost.model.seen.length, 1);
+  assert.deepEqual(attempts, [1]);
+  assert.deepEqual(await exceeded(cost), [
+    {
+      kind: "cost",
+      limit: 1,
+      measured: 2,
+      scope: "session",
+      usage: {
+        costUsd: 2,
+        tokens: 5096,
+        actions: 0,
+        modelCalls: 1,
+        modelCallsStarted: 1,
+      },
+    },
+  ]);
+  assert.deepEqual(
+    (await cost.events()).slice(-3).map((event) => event.type),
+    ["model.call.completed", "budget.exceeded", "run.completed"],
+  );
+
+  // A bound on model calls counts each attempt.
+  const calls = await harness("retry-calls", [
+    { throws: new Error("down") },
+    { throws: new Error("down") },
+    { throws: new Error("down") },
+  ]);
+  assert.deepEqual(
+    await calls.run({
+      budget: { maxModelCalls: 2 },
+      modelRetryDelayMs: () => 0,
+    }),
+    { status: "limited", turns: 1, limit: 2, kind: "model_calls" },
+  );
+  assert.equal(calls.model.seen.length, 2);
+
+  // A retry that the budget stops is not waited for.
+  const waited = await harness("retry-wait", [
+    { throws: billed() },
+    "never reached",
+  ]);
+  const before = Date.now();
+  assert.equal(
+    (
+      await waited.run({
+        budget: { maxCostUsd: 1 },
+        modelRetryDelayMs: () => {
+          waits.push(60_000);
+          return 60_000;
+        },
+      })
+    ).status,
+    "limited",
+  );
+  assert.deepEqual(waits, [60_000]);
+  assert.ok(Date.now() - before < 5_000);
+
+  // A failed attempt whose cost is unknown stops a cost budget the same
+  // way a turn boundary does: it cannot be enforced.
+  const unknown = await harness("retry-unpriced", [
+    {
+      throws: new ModelCallError("stream cut", {
+        telemetry: { usage: { outputTokens: 4096 } },
+      }),
+    },
+    "never reached",
+  ]);
+  const stopped = await unknown.run({
+    budget: { maxCostUsd: 1 },
+    modelRetryDelayMs: () => 0,
+  });
+  assert.equal(stopped.status, "failed");
+  assert.equal(stopped.turns, 1);
+  assert.match(
+    (stopped as { error: string }).error,
+    /^budget\.maxCostUsd cannot be enforced: the cost of model call \S+ is unknown/,
+  );
+  assert.equal(unknown.model.seen.length, 1);
+
+  // The host that does not retry gets the failure, not a limit.
+  const noRetry = await harness("retry-none", [{ throws: billed() }]);
+  assert.deepEqual(await noRetry.run({ budget: { maxCostUsd: 1 } }), {
+    status: "failed",
+    turns: 1,
+    error: "stream cut",
+  });
+  assert.deepEqual(await exceeded(noRetry), []);
+});
+
+test("a thrown call that reports nothing is retried under a budget exactly as without one", async () => {
+  // What 0.3.1 could bound (cost, tokens, actions) a plain thrown call
+  // never adds to, so the check before a retry cannot fire for it: the
+  // journal is the one written with no budget at all.
+  const script = (): ScriptedReplyInput[] => [
+    { throws: new Error("down") },
+    { throws: "still down" },
+    { text: "up", costUsd: 0.25, usage: { inputTokens: 40, outputTokens: 2 } },
+  ];
+  const plain = await harness("retry-same", script());
+  const bounded = await harness("retry-same", script());
+  const retry = { modelRetryDelayMs: () => 0 };
+  assert.deepEqual(await plain.run(retry), { status: "completed", turns: 1 });
+  assert.deepEqual(
+    await bounded.run({
+      ...retry,
+      budget: { maxCostUsd: 0.25, maxTokens: 42, maxActions: 1 },
+    }),
     { status: "completed", turns: 1 },
   );
-  assert.deepEqual(await tokens.run({ budget: { maxTokens: 1500 } }), {
-    status: "limited",
-    turns: 0,
-    limit: 1500,
-    kind: "tokens",
-  });
-  agree("thrown-tokens", await tokens.events());
+  assert.deepEqual(await bounded.events(), await plain.events());
+  assert.equal(bounded.model.seen.length, 3);
 });
