@@ -10,9 +10,11 @@ permissions:
 jobs:
   verify:
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest]
         node: [20, 22, 24]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,5 +22,8 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      # Type check, tests (including the ones that spawn real processes
+      # against the file adapters), every example that needs no network or
+      # key, and formatting.
       - run: npm run check
       - run: npm run pack:check
