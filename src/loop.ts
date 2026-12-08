@@ -51,26 +51,27 @@ export interface MalformedToolCallRecovery {
    */
   maxConsecutive?: number;
   /**
-   * Words the error tool result of one malformed call, in place of the
-   * default text, so a host can name its own tools or give its own advice.
-   * It is a function because the text is about one call: the default names
-   * the tool, the parse error, and the stop reason, and a fixed string
-   * could not.
+   * Words the error tool result of a malformed call, in place of the default
+   * text, so a host can name its own tools or give its own advice. Either a
+   * non-empty string, used as it is for every malformed call, or a function
+   * that words the result of one call: the default names the tool, the
+   * parse error, and the stop reason, and a fixed string cannot.
    *
-   * Called once for each malformed call, live and in crash repair, before
-   * any call of that turn is authorized or executed. It receives a copy and
-   * must return a non-empty string synchronously. Only the text changes: the
-   * result is still an error result with `metadata.status:
-   * "malformed_call"`, `metadata.parseError` and `metadata.stopReason`.
+   * A function is called once for each malformed call, live and in crash
+   * repair, before any call of that turn is authorized or executed. It
+   * receives a copy and must return a non-empty string synchronously. Only
+   * the text changes, for a string as for a function: the result is still
+   * an error result with `metadata.status: "malformed_call"`,
+   * `metadata.parseError` and `metadata.stopReason`.
    *
-   * If it throws or returns anything else, the loop call ends `failed` with
-   * the problem in the journaled outcome, and every malformed call of that
-   * turn is answered with the default text below instead. A malformed call
-   * is never left without its result, because a later loop call that does
-   * not set this option would execute it. No other call of the turn is
-   * authorized or run: they stay never-started, and crash repair runs them
-   * at the start of the next loop call, which does not ask this function
-   * about the calls already answered.
+   * If the function throws or returns anything else, the loop call ends
+   * `failed` with the problem in the journaled outcome, and every malformed
+   * call of that turn is answered with the default text below instead. A
+   * malformed call is never left without its result, because a later loop
+   * call that does not set this option would execute it. No other call of
+   * the turn is authorized or run: they stay never-started, and crash
+   * repair runs them at the start of the next loop call, which does not ask
+   * this function about the calls already answered.
    *
    * Unset, the text is: `Tool "<name>" was not run: its arguments were
    * incomplete or not valid JSON (<parse error>).`, then ` The model output
@@ -78,7 +79,7 @@ export interface MalformedToolCallRecovery {
    * ` Send the call again with complete arguments. If the output limit cut
    * it off, do the work in smaller steps.`
    */
-  message?: (call: MalformedToolCallDescription) => string;
+  message?: string | ((call: MalformedToolCallDescription) => string);
 }
 
 /** What `MalformedToolCallRecovery.message` is asked to word a result for. */
@@ -107,8 +108,41 @@ export interface OutputLimitContinuation {
    * `kind: "output_limit"`. Default 3.
    */
   maxConsecutive?: number;
-  /** Text of the user message that asks the model to go on. */
-  message?: string;
+  /**
+   * Text of the user message that asks the model to go on, in place of the
+   * default. Either a non-empty string, used as it is every time, or a
+   * function that words one request, so the text can depend on the answer
+   * that was cut off or on how many times in a row the model has been
+   * asked.
+   *
+   * A function is called once for each continuation message, live and when
+   * a loop call continues an answer an earlier one left cut off. It
+   * receives a copy and must return a non-empty string synchronously. If it
+   * throws or returns anything else, the loop call ends `failed` with the
+   * problem in the journaled outcome and no continuation message is
+   * appended. The answer is still the end of the context, so the next loop
+   * call that sets this option asks the function again.
+   *
+   * Unset, the text is: `Your previous message reached the output limit and
+   * was cut off. Continue exactly where it stopped.`
+   */
+  message?: string | ((cutOff: OutputLimitContinuationDescription) => string);
+}
+
+/** What `OutputLimitContinuation.message` is asked to word a request for. */
+export interface OutputLimitContinuationDescription {
+  /**
+   * A copy of the assistant message that stopped at the output limit, as it
+   * was journaled.
+   */
+  message: CanonicalMessage;
+  /**
+   * How many cut-off turns in a row this one makes, counting it: 1 for the
+   * first. It is the count `maxConsecutive` bounds, read from the journal,
+   * and it counts turns answered under `recoverMalformedToolCalls` as well
+   * as continued answers.
+   */
+  consecutive: number;
 }
 
 export interface ModelRequest {
@@ -494,6 +528,8 @@ export interface AgentLoopOptions {
    * limit reached". Set, the loop appends a user message asking the model
    * to continue and takes another turn, at most `maxConsecutive` cut-off
    * turns in a row; `true` uses the default of 3 and the default text.
+   * `message` lets the host word the request, with a fixed text or a
+   * function.
    */
   continueAfterOutputLimit?: boolean | OutputLimitContinuation;
 }
@@ -2201,10 +2237,12 @@ const DEFAULT_CONTINUATION_TEXT =
 /** The validated form of either cut-off option; null when it is not set. */
 interface CutOffRecovery {
   maxConsecutive: number;
-  /** Text of the continuation message; unused for malformed calls. */
-  message: string;
-  /** The host's wording of a malformed call's result; null for the default. */
-  describe: ((call: MalformedToolCallDescription) => string) | null;
+  /**
+   * The host's wording: a fixed text, or a function of what is being worded
+   * (`MalformedToolCallDescription` or `OutputLimitContinuationDescription`).
+   * Null for the default text.
+   */
+  message: string | ((subject: never) => unknown) | null;
 }
 
 function cutOffRecovery(
@@ -2234,31 +2272,51 @@ function cutOffRecovery(
       `${name}.maxConsecutive must be a non-negative safe integer`,
     );
   }
-  // The continuation is one fixed text; a malformed call's result is about
-  // one call, so its wording is a function of that call.
-  const describes = name === "recoverMalformedToolCalls";
-  if (settings.message !== undefined) {
-    if (describes && typeof settings.message !== "function") {
-      throw new TypeError(`${name}.message must be a function`);
-    }
-    if (
-      !describes &&
-      (typeof settings.message !== "string" || settings.message.length === 0)
-    ) {
-      throw new TypeError(`${name}.message must be a non-empty string`);
-    }
+  const message = settings.message;
+  if (
+    message !== undefined &&
+    typeof message !== "function" &&
+    (typeof message !== "string" || message.length === 0)
+  ) {
+    throw new TypeError(
+      `${name}.message must be a non-empty string or a function`,
+    );
   }
   return {
     maxConsecutive:
       (settings.maxConsecutive as number | undefined) ??
       DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS,
-    message: describes
-      ? DEFAULT_CONTINUATION_TEXT
-      : ((settings.message as string | undefined) ?? DEFAULT_CONTINUATION_TEXT),
-    describe: describes
-      ? ((settings.message as CutOffRecovery["describe"] | undefined) ?? null)
-      : null,
+    message: (message as CutOffRecovery["message"] | undefined) ?? null,
   };
+}
+
+/**
+ * The host's wording of one thing: its fixed text, or what its function
+ * returns for `subject`. A function that throws or returns anything but a
+ * non-empty string is a guard failure, never a silent default. `about` ends
+ * the error's subject, for example ` for tool call call_1 (write_file)`.
+ */
+function hostWording(
+  option: "recoverMalformedToolCalls" | "continueAfterOutputLimit",
+  message: string | ((subject: never) => unknown),
+  subject: unknown,
+  about: string,
+): string {
+  if (typeof message === "string") return message;
+  let text: unknown;
+  try {
+    text = message(subject as never);
+  } catch (error) {
+    throw new GuardFailure(
+      `${option}.message failed${about}: ${errorText(error)}`,
+    );
+  }
+  if (typeof text !== "string" || text.length === 0) {
+    throw new GuardFailure(
+      `${option}.message returned an invalid text${about}: it must be a non-empty string`,
+    );
+  }
+  return text;
 }
 
 function isMalformedCall(call: ToolCallBlock): boolean {
@@ -2289,28 +2347,20 @@ function malformedCallText(
   call: ToolCallBlock,
   stopReason: string | null,
 ): string {
-  if (recovery.describe === null) {
+  if (recovery.message === null) {
     return defaultMalformedCallText(call, stopReason);
   }
-  const label = `tool call ${call.id} (${call.name})`;
-  let text: unknown;
-  try {
-    text = recovery.describe({
-      call: cloneJson(call),
-      parseError: call.inputParseError as string,
-      stopReason,
-    });
-  } catch (error) {
-    throw new GuardFailure(
-      `recoverMalformedToolCalls.message failed for ${label}: ${errorText(error)}`,
-    );
-  }
-  if (typeof text !== "string" || text.length === 0) {
-    throw new GuardFailure(
-      `recoverMalformedToolCalls.message returned an invalid text for ${label}: it must be a non-empty string`,
-    );
-  }
-  return text;
+  const description: MalformedToolCallDescription = {
+    call: cloneJson(call),
+    parseError: call.inputParseError as string,
+    stopReason,
+  };
+  return hostWording(
+    "recoverMalformedToolCalls",
+    recovery.message,
+    description,
+    ` for tool call ${call.id} (${call.name})`,
+  );
 }
 
 /**
@@ -2364,12 +2414,31 @@ function malformedCallMessage(
   );
 }
 
-/** The user message that asks the model to go on after a cut-off answer. */
+/**
+ * The user message that asks the model to go on after a cut-off answer:
+ * the host's wording when `continueAfterOutputLimit.message` is set,
+ * otherwise the default. `consecutive` counts this cut-off turn. Throws a
+ * `GuardFailure` when the host's function fails.
+ */
 function continuationMessage(
   cutOff: CanonicalMessage,
-  text: string,
+  recovery: CutOffRecovery,
+  consecutive: number,
   runtime: RuntimeServices,
 ): CanonicalMessage {
+  let text = DEFAULT_CONTINUATION_TEXT;
+  if (recovery.message !== null) {
+    const description: OutputLimitContinuationDescription = {
+      message: cloneJson(cutOff),
+      consecutive,
+    };
+    text = hostWording(
+      "continueAfterOutputLimit",
+      recovery.message,
+      description,
+      "",
+    );
+  }
   return {
     id: runtime.createId("msg"),
     role: "user",
@@ -2608,12 +2677,26 @@ async function settleCutOffTurn(
       streak,
     };
   }
-  await appender.append(
-    messageEvent(
-      continuationMessage(last.message, continuation.message, runtime),
-      last.turnId,
-    ),
-  );
+  let request: CanonicalMessage;
+  try {
+    request = continuationMessage(
+      last.message,
+      continuation,
+      prior + 1,
+      runtime,
+    );
+  } catch (error) {
+    if (!(error instanceof GuardFailure)) throw error;
+    return {
+      outcome: await appendOutcome(appender, {
+        status: "failed",
+        turns: 0,
+        error: error.message,
+      }),
+      streak,
+    };
+  }
+  await appender.append(messageEvent(request, last.turnId));
   return proceed;
 }
 
@@ -4077,17 +4160,26 @@ export async function runAgentLoop(
             cutOffLimit("output_limit", outputContinuation, turns),
           );
         }
+        let request: CanonicalMessage;
+        try {
+          request = continuationMessage(
+            response.message,
+            outputContinuation,
+            cutOffStreak + 1,
+            runtime,
+          );
+        } catch (error) {
+          if (!(error instanceof GuardFailure)) throw error;
+          // The answer stays the end of the context; the next loop call
+          // under the option asks for its continuation again.
+          return appendOutcome(appender, {
+            status: "failed",
+            turns,
+            error: error.message,
+          });
+        }
         cutOffStreak += 1;
-        await appender.append(
-          messageEvent(
-            continuationMessage(
-              response.message,
-              outputContinuation.message,
-              runtime,
-            ),
-            turnId,
-          ),
-        );
+        await appender.append(messageEvent(request, turnId));
         continue;
       }
       return appendOutcome(

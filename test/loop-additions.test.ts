@@ -22,6 +22,7 @@ import {
   type LoopMessageStatus,
   type LoopOutcome,
   type MalformedToolCallDescription,
+  type OutputLimitContinuationDescription,
   type RuntimeServices,
 } from "../src/index.js";
 import {
@@ -34,8 +35,8 @@ import {
 } from "../src/testing.js";
 
 // Contract tests for the small additions of 0.3.2 that are not guards of
-// their own: the exported status strings, the wording hook of
-// recoverMalformedToolCalls, the detail a thrown model call can carry, and
+// their own: the exported status strings, the `message` option of
+// recoverMalformedToolCalls and continueAfterOutputLimit, the detail a thrown model call can carry, and
 // the approval key on authorization events and outcomes.
 
 const config: ImmutableRunConfig = {
@@ -398,29 +399,20 @@ test("a wording function that fails ends the run failed with the malformed call 
 test("a message option of the wrong kind is rejected before anything is journaled", async () => {
   const h = await harness("malformed-option", [CUT_CALL]);
   const before = await h.events();
-  await assert.rejects(
-    h.run({
-      recoverMalformedToolCalls: {
-        message: "fixed text",
-      } as unknown as AgentLoopOptions["recoverMalformedToolCalls"],
-    }),
-    {
-      name: "TypeError",
-      message: "recoverMalformedToolCalls.message must be a function",
-    },
-  );
-  // The continuation's message is a fixed text, as before.
-  await assert.rejects(
-    h.run({
-      continueAfterOutputLimit: {
-        message: () => "go on",
-      } as unknown as AgentLoopOptions["continueAfterOutputLimit"],
-    }),
-    {
-      name: "TypeError",
-      message: "continueAfterOutputLimit.message must be a non-empty string",
-    },
-  );
+  for (const option of [
+    "recoverMalformedToolCalls",
+    "continueAfterOutputLimit",
+  ] as const) {
+    for (const message of ["", 7, null, { text: "x" }]) {
+      await assert.rejects(
+        h.run({ [option]: { message } } as unknown as AgentLoopOptions),
+        {
+          name: "TypeError",
+          message: `${option}.message must be a non-empty string or a function`,
+        },
+      );
+    }
+  }
   await assert.rejects(
     h.run({
       recoverMalformedToolCalls: {
@@ -434,6 +426,178 @@ test("a message option of the wrong kind is rejected before anything is journale
   );
   assert.deepEqual(await h.events(), before);
   assert.equal(h.model.seen.length, 0);
+});
+
+test("a fixed text words the result of every malformed call", async () => {
+  const turn = {
+    toolCalls: [
+      ...CUT_CALL.toolCalls,
+      { ...CUT_CALL.toolCalls[0]!, id: "call-cut-2", name: "beta" },
+    ],
+    stopReason: "length" as const,
+  };
+  const fixed = "That call was cut off. Send it again in smaller parts.";
+  const h = await harness("malformed-fixed", [turn, "done"]);
+  assert.deepEqual(
+    await h.run({ recoverMalformedToolCalls: { message: fixed } }),
+    { status: "completed", turns: 2 },
+  );
+  const results = (await h.messages()).filter(
+    (message) => message.role === "tool",
+  );
+  assert.deepEqual(results.map(textOf), [fixed, fixed]);
+  // Only the text is the host's: the result is the same error result.
+  assert.deepEqual(results[1]!.metadata, {
+    status: "malformed_call",
+    parseError: PARSE_ERROR,
+    stopReason: "length",
+  });
+  assert.equal(h.ran.length, 0);
+});
+
+const CUT_ANSWER = { text: "a long answer", stopReason: "length" as const };
+
+test("a function words the continuation request from the cut-off answer and the count", async () => {
+  const asked: OutputLimitContinuationDescription[] = [];
+  const message = (cutOff: OutputLimitContinuationDescription): string => {
+    asked.push(structuredClone(cutOff));
+    // The function gets a copy: editing it changes nothing journaled.
+    cutOff.message.content = [];
+    return `Continue (request ${cutOff.consecutive}).`;
+  };
+  const h = await harness("continuation-function", [
+    CUT_CALL,
+    CUT_ANSWER,
+    { text: "and more", stopReason: "length" },
+    "the end",
+  ]);
+  assert.deepEqual(
+    await h.run({
+      recoverMalformedToolCalls: true,
+      continueAfterOutputLimit: { message },
+    }),
+    { status: "completed", turns: 4 },
+  );
+  const messages = await h.messages();
+  const requests = messages.filter(
+    (candidate) =>
+      candidate.metadata?.status === OUTPUT_LIMIT_CONTINUATION_STATUS,
+  );
+  // The count is the one `maxConsecutive` bounds: the malformed turn before
+  // the first cut-off answer is part of the same streak.
+  assert.deepEqual(requests.map(textOf), [
+    "Continue (request 2).",
+    "Continue (request 3).",
+  ]);
+  assert.deepEqual(
+    asked.map((description) => [
+      description.consecutive,
+      description.message.role,
+      textOf(description.message),
+    ]),
+    [
+      [2, "assistant", "a long answer"],
+      [3, "assistant", "and more"],
+    ],
+  );
+  const cutOff = messages.find(
+    (candidate) => candidate.id === asked[0]!.message.id,
+  );
+  assert.deepEqual(asked[0]!.message, cutOff);
+  assert.equal(requests[0]!.metadata?.continuesMessageId, cutOff!.id);
+
+  // An answer an earlier run left cut off is worded the same way, by the
+  // run that continues it.
+  const later = await harness("continuation-function-later", [
+    CUT_ANSWER,
+    "the end",
+  ]);
+  assert.equal((await later.run()).status, "checkpointed");
+  asked.length = 0;
+  assert.deepEqual(await later.run({ continueAfterOutputLimit: { message } }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.deepEqual(
+    asked.map((description) => [
+      description.consecutive,
+      textOf(description.message),
+    ]),
+    [[1, "a long answer"]],
+  );
+  assert.equal(
+    textOf(
+      (await later.messages()).find(
+        (candidate) =>
+          candidate.metadata?.status === OUTPUT_LIMIT_CONTINUATION_STATUS,
+      ),
+    ),
+    "Continue (request 1).",
+  );
+});
+
+test("a continuation function that fails ends the run failed with no request appended, and the next run asks again", async () => {
+  for (const [label, message, problem] of [
+    [
+      "throws",
+      () => {
+        throw new Error("template missing");
+      },
+      "continueAfterOutputLimit.message failed: template missing",
+    ],
+    [
+      "empty",
+      () => "",
+      "continueAfterOutputLimit.message returned an invalid text: it must be a non-empty string",
+    ],
+    [
+      "not-a-string",
+      () => 7 as unknown as string,
+      "continueAfterOutputLimit.message returned an invalid text: it must be a non-empty string",
+    ],
+  ] as const) {
+    const h = await harness(`continuation-fails-${label}`, [
+      CUT_ANSWER,
+      "the end",
+    ]);
+    assert.deepEqual(await h.run({ continueAfterOutputLimit: { message } }), {
+      status: "failed",
+      turns: 1,
+      error: problem,
+    });
+    const types = async () => (await h.events()).map((event) => event.type);
+    assert.deepEqual((await types()).slice(-3), [
+      "model.call.completed",
+      "message.appended",
+      "run.completed",
+    ]);
+    // A function that still fails does so again, before any model call.
+    assert.deepEqual(await h.run({ continueAfterOutputLimit: { message } }), {
+      status: "failed",
+      turns: 0,
+      error: problem,
+    });
+    assert.equal(h.model.seen.length, 1);
+    assert.deepEqual((await types()).slice(-2), [
+      "run.completed",
+      "run.completed",
+    ]);
+    // One that works is asked about the same answer, as the first request.
+    const asked: number[] = [];
+    assert.deepEqual(
+      await h.run({
+        continueAfterOutputLimit: {
+          message: ({ consecutive }) => {
+            asked.push(consecutive);
+            return "Go on.";
+          },
+        },
+      }),
+      { status: "completed", turns: 1 },
+    );
+    assert.deepEqual(asked, [1]);
+    assert.equal(textOf(h.model.seen[1]!.at(-1)), "Go on.");
+  }
 });
 
 // ---------------------------------------------------------------------------
