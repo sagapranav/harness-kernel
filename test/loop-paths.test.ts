@@ -6,8 +6,12 @@ import {
   foldProjection,
   measureBudgetUsage,
   messageEvent,
+  projectContext,
   runAgentLoop,
   telemetryProjection,
+  toAnthropicInput,
+  toOpenAIChatInput,
+  toOpenAIInput,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
@@ -488,6 +492,83 @@ test("the `aborted` and `content_filter` stop reasons end the run cancelled and 
       error: "provider refused or filtered the response",
     },
   );
+});
+
+test("a reply with no content leaves a session that every encoder can still send", async () => {
+  // What an invoker returns for a call aborted before any output, and what
+  // some providers return for an `end` with nothing in it.
+  const h = await harness();
+  assert.deepEqual(await h.run([{ content: [], stopReason: "aborted" }]), {
+    status: "cancelled",
+    turns: 1,
+  });
+  await h.journal.append(
+    h.sessionId,
+    userMessage("again", { runtime: h.runtime }),
+  );
+  assert.deepEqual(
+    await h.run([
+      { toolCalls: [{ id: "call-a", name: "alpha" }] },
+      { content: [], stopReason: "end" },
+    ]),
+    { status: "completed", turns: 2 },
+  );
+  await h.journal.append(
+    h.sessionId,
+    userMessage("and again", { runtime: h.runtime }),
+  );
+  // The journal and the projection keep both empty messages as they came.
+  const context = projectContext(h.sessionId, await h.events());
+  assert.deepEqual(
+    context.messages.map((message) => [message.role, message.content.length]),
+    [
+      ["user", 1],
+      ["assistant", 0],
+      ["user", 1],
+      ["assistant", 1],
+      ["tool", 1],
+      ["assistant", 0],
+      ["user", 1],
+    ],
+  );
+  // The next model call's context encodes for all three providers, with no
+  // empty assistant message and the one tool result still after its call.
+  let encoded = 0;
+  const model: ModelInvoker = {
+    async invoke(request) {
+      const anthropic = toAnthropicInput(request.context.messages).messages;
+      assert.deepEqual(
+        anthropic.map((message) => message.role),
+        ["user", "user", "assistant", "user", "user"],
+      );
+      const chat = toOpenAIChatInput(request.context.messages);
+      assert.deepEqual(
+        chat.map((message) => [message.role, message.content]),
+        [
+          ["user", "begin"],
+          ["user", "again"],
+          ["assistant", null],
+          ["tool", "ran call-a"],
+          ["user", "and again"],
+        ],
+      );
+      const responses = toOpenAIInput(request.context.messages);
+      assert.deepEqual(
+        responses.map((item) => item.type),
+        [
+          "message",
+          "message",
+          "function_call",
+          "function_call_output",
+          "message",
+        ],
+      );
+      encoded += 1;
+      return scriptedModel(["done"], { runtime: h.runtime }).invoke(request);
+    },
+  };
+  assert.deepEqual(await h.run(model), { status: "completed", turns: 1 });
+  assert.equal(encoded, 1);
 });
 
 test("a lost outcome is replayed from an `aborted` or `content_filter` stop reason", async () => {

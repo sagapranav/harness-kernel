@@ -17,6 +17,7 @@ import {
   toOpenAIChatInput,
   toOpenAIChatTools,
   toOpenAIInput,
+  type CanonicalMessage,
 } from "../src/index.js";
 
 test("OpenAI Responses normalization retains tools, usage, and unknown blocks", () => {
@@ -2002,4 +2003,175 @@ test("without provider metadata, reasoning cannot be sent back and is left out",
     responses(false).map((item) => (item as { type: string }).type),
     ["message", "function_call"],
   );
+});
+
+// ---------------------------------------------------------------------------
+// An assistant message that encodes to nothing
+// ---------------------------------------------------------------------------
+
+const EMPTY_AT = "2026-01-01T00:00:00.000Z";
+
+/**
+ * A context in which the model once replied with no content at all (an
+ * aborted call, or an `end` with nothing in it), and once with reasoning
+ * that no encoder sends back, between two ordinary tool turns.
+ */
+function contextWithEmptyReplies(): CanonicalMessage[] {
+  const message = (
+    id: string,
+    role: CanonicalMessage["role"],
+    content: CanonicalMessage["content"],
+  ): CanonicalMessage => ({ id, role, createdAt: EMPTY_AT, content });
+  return [
+    message("m1", "user", [{ type: "text", text: "task" }]),
+    message("m2", "assistant", [
+      { type: "tool_call", id: "call_1", name: "read", input: {} },
+    ]),
+    message("m3", "tool", [
+      {
+        type: "tool_result",
+        toolCallId: "call_1",
+        name: "read",
+        isError: false,
+        content: [{ type: "text", text: "one" }],
+      },
+    ]),
+    message("m4", "assistant", []),
+    message("m5", "user", [{ type: "text", text: "go on" }]),
+    message("m6", "assistant", [{ type: "reasoning", text: "thinking" }]),
+    message("m7", "user", [{ type: "text", text: "still there?" }]),
+    message("m8", "assistant", [
+      { type: "text", text: "reading again" },
+      { type: "tool_call", id: "call_2", name: "read", input: {} },
+    ]),
+    message("m9", "tool", [
+      {
+        type: "tool_result",
+        toolCallId: "call_2",
+        name: "read",
+        isError: false,
+        content: [{ type: "text", text: "two" }],
+      },
+    ]),
+  ];
+}
+
+type Wire = Array<Record<string, unknown>>;
+
+test("toAnthropicInput leaves out an assistant message that encodes to nothing", () => {
+  const { messages } = toAnthropicInput(contextWithEmptyReplies()) as {
+    messages: Array<{ role: string; content: Wire }>;
+  };
+  assert.deepEqual(
+    messages.map((message) => [
+      message.role,
+      message.content.map((block) => block.type),
+    ]),
+    [
+      ["user", ["text"]],
+      ["assistant", ["tool_use"]],
+      ["user", ["tool_result"]],
+      ["user", ["text"]],
+      ["user", ["text"]],
+      ["assistant", ["text", "tool_use"]],
+      ["user", ["tool_result"]],
+    ],
+  );
+  // No result lost its call: each follows the message that issued it.
+  for (const [index, message] of messages.entries()) {
+    for (const block of message.content) {
+      if (block.type !== "tool_result") continue;
+      const issued = messages[index - 1]!.content.filter(
+        (candidate) => candidate.type === "tool_use",
+      ).map((candidate) => candidate.id);
+      assert.ok(issued.includes(block.tool_use_id), String(block.tool_use_id));
+    }
+  }
+  // Only an assistant message is left out. An empty message of another
+  // role is the host's to fix, and still fails loudly.
+  assert.throws(
+    () =>
+      toAnthropicInput([
+        { id: "u", role: "user", createdAt: EMPTY_AT, content: [] },
+      ]),
+    /Anthropic messages cannot be empty/,
+  );
+});
+
+test("toOpenAIChatInput leaves out an assistant message that has no content blocks", () => {
+  const wire = toOpenAIChatInput(contextWithEmptyReplies()) as Wire;
+  assert.deepEqual(
+    wire.map((message) => [
+      message.role,
+      message.content,
+      ((message.tool_calls as Wire | undefined) ?? []).map((call) => call.id),
+    ]),
+    [
+      ["user", "task", []],
+      ["assistant", null, ["call_1"]],
+      ["tool", "one", []],
+      ["user", "go on", []],
+      // Unchanged from 0.3.1: a message with blocks and nothing to send is
+      // still encoded, here the one whose only block is plain reasoning.
+      ["assistant", null, []],
+      ["user", "still there?", []],
+      ["assistant", "reading again", ["call_2"]],
+      ["tool", "two", []],
+    ],
+  );
+  // No result lost its call.
+  const issued = new Set<unknown>();
+  for (const message of wire) {
+    for (const call of (message.tool_calls as Wire | undefined) ?? []) {
+      issued.add(call.id);
+    }
+    if (message.role === "tool") assert.ok(issued.has(message.tool_call_id));
+  }
+  // Reasoning a provider must get back is sent with its message.
+  const kept = toOpenAIChatInput([
+    {
+      id: "r",
+      role: "assistant",
+      createdAt: EMPTY_AT,
+      content: [
+        {
+          type: "reasoning",
+          redacted: true,
+          details: [{ type: "reasoning.encrypted", data: "opaque" }],
+        },
+      ],
+    },
+  ]) as Wire;
+  assert.deepEqual(kept, [
+    {
+      role: "assistant",
+      content: null,
+      reasoning_details: [{ type: "reasoning.encrypted", data: "opaque" }],
+    },
+  ]);
+});
+
+test("toOpenAIInput leaves out an assistant message that encodes to nothing", () => {
+  const items = toOpenAIInput(contextWithEmptyReplies()) as Wire;
+  assert.deepEqual(
+    items.map((item) => [item.type, item.role ?? item.call_id]),
+    [
+      ["message", "user"],
+      ["function_call", "call_1"],
+      ["function_call_output", "call_1"],
+      ["message", "user"],
+      ["message", "user"],
+      ["message", "assistant"],
+      ["function_call", "call_2"],
+      ["function_call_output", "call_2"],
+    ],
+  );
+  // No result lost its call.
+  const issued = new Set<unknown>();
+  for (const item of items) {
+    if (item.type === "function_call") issued.add(item.call_id);
+    if (item.type === "function_call_output") {
+      assert.ok(issued.has(item.call_id));
+    }
+  }
 });
