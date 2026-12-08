@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   compactionBoundaryError,
   foldProjection,
+  ImmutableConfigConflictError,
   MemoryJournalStore,
   MemorySessionCatalog,
   SessionManager,
@@ -476,7 +477,34 @@ test("a config conflict names the top-level fields that differ", async () => {
           version: 2,
           provider: { provider: "test", model: "other" },
         }),
-        /^Error: immutable config conflict: fixed-id: version, provider, systemPrompt differ from the config already stored under this id\./,
+        (error: unknown) => {
+          // A class a host can test for, with the facts as fields.
+          assert.ok(error instanceof ImmutableConfigConflictError);
+          assert.ok(error instanceof Error);
+          assert.equal(error.name, "ImmutableConfigConflictError");
+          assert.equal(error.configId, "fixed-id");
+          assert.deepEqual(error.fields, [
+            "version",
+            "provider",
+            "systemPrompt",
+          ]);
+          assert.match(
+            error.message,
+            /^immutable config conflict: fixed-id: version, provider, systemPrompt differ from the config already stored under this id\./,
+          );
+          return true;
+        },
+      );
+      // A field that is null in one config and absent from the other is a
+      // difference, and is named.
+      await assert.rejects(
+        catalog.putConfig({ ...stored, metadata: null } as never),
+        (error: unknown) =>
+          error instanceof ImmutableConfigConflictError &&
+          error.fields.join() === "metadata" &&
+          error.message.startsWith(
+            "immutable config conflict: fixed-id: metadata differs from",
+          ),
       );
       // The comparison is as strict as it was, and the stored value stands.
       assert.deepEqual(await catalog.getConfig("fixed-id"), stored);

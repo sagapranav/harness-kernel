@@ -308,7 +308,7 @@ export class MemorySessionCatalog implements SessionCatalog {
     assertRunConfig(config);
     const existing = this.configs.get(config.id);
     if (existing !== undefined && !jsonEqual(existing, config)) {
-      throw immutableConfigConflict(existing, config);
+      throw new ImmutableConfigConflictError(existing, config);
     }
     this.configs.set(config.id, cloneJson(config));
   }
@@ -322,27 +322,49 @@ export class MemorySessionCatalog implements SessionCatalog {
 /**
  * The error a `SessionCatalog` throws when a config is put under an id that
  * already holds a different one. A config is stored once under its `id` and
- * compared whole, so the message names the top-level fields that differ: a
+ * compared whole, so the error names the top-level fields that differ: a
  * `createdAt` taken from the clock at every start is the usual cause, and
  * the fix is a literal `createdAt`, or a new `id` when the config did change.
+ *
  * The message starts with `immutable config conflict: <id>`, as it always
- * has. Exported so that other catalog adapters report the conflict the same
- * way.
+ * has. Test for the class with `instanceof`, and read `configId` and
+ * `fields` instead of parsing the message. Exported so that other catalog
+ * adapters report the conflict the same way:
+ * `throw new ImmutableConfigConflictError(stored, given)`.
  */
-export function immutableConfigConflict(
-  existing: ImmutableRunConfig,
-  incoming: ImmutableRunConfig,
-): Error {
-  const stored = existing as unknown as Record<string, unknown>;
-  const given = incoming as unknown as Record<string, unknown>;
-  const fields = [
-    ...new Set([...Object.keys(stored), ...Object.keys(given)]),
-  ].filter((key) => !jsonEqual(stored[key] ?? null, given[key] ?? null));
-  return new Error(
-    `immutable config conflict: ${incoming.id}: ${fields.join(", ")} ` +
-      `${fields.length === 1 ? "differs" : "differ"} from the config already stored under this id. ` +
-      "A config is stored once per id; keep its fields constant or give the changed config a new id.",
-  );
+export class ImmutableConfigConflictError extends Error {
+  /** The id both configs share. */
+  readonly configId: string;
+  /**
+   * The top-level fields whose values differ, the stored config's fields
+   * first, each in its config's own key order. A field one config has and
+   * the other lacks is named, also when the one that has it holds `null`.
+   * Never empty for two configs that are not equal as JSON.
+   */
+  readonly fields: string[];
+
+  constructor(existing: ImmutableRunConfig, incoming: ImmutableRunConfig) {
+    const stored = existing as unknown as Record<string, unknown>;
+    const given = incoming as unknown as Record<string, unknown>;
+    // As JSON a key holding `undefined` is absent; one holding `null` is not.
+    const has = (config: Record<string, unknown>, key: string) =>
+      config[key] !== undefined;
+    const fields = [
+      ...new Set([...Object.keys(stored), ...Object.keys(given)]),
+    ].filter((key) =>
+      has(stored, key) && has(given, key)
+        ? !jsonEqual(stored[key], given[key])
+        : has(stored, key) !== has(given, key),
+    );
+    super(
+      `immutable config conflict: ${incoming.id}: ${fields.join(", ")} ` +
+        `${fields.length === 1 ? "differs" : "differ"} from the config already stored under this id. ` +
+        "A config is stored once per id; keep its fields constant or give the changed config a new id.",
+    );
+    this.name = "ImmutableConfigConflictError";
+    this.configId = incoming.id;
+    this.fields = fields;
+  }
 }
 
 interface LineageLevel {

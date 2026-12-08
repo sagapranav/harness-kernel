@@ -12,7 +12,7 @@ import { defaultRuntime, type RuntimeServices } from "../runtime.js";
 import {
   assertRunConfig,
   assertSessionDescriptor,
-  immutableConfigConflict,
+  ImmutableConfigConflictError,
   selectSessionPage,
   type SessionCatalog,
   type SessionListOptions,
@@ -96,7 +96,7 @@ export class FileSessionCatalog implements SessionCatalog {
     const existing = await this.getConfig(stableConfig.id);
     if (existing !== null) {
       if (!jsonEqual(existing, stableConfig)) {
-        throw immutableConfigConflict(existing, stableConfig);
+        throw new ImmutableConfigConflictError(existing, stableConfig);
       }
       return;
     }
