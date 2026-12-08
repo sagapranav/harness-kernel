@@ -1,0 +1,671 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  EVENT_TYPES,
+  MemoryJournalStore,
+  fixedRuntime,
+  messageEvent,
+  runAgentLoop,
+  scriptedModel,
+  userMessage,
+  type ActionExecutor,
+  type AgentLoopOptions,
+  type ImmutableRunConfig,
+  type JournalEvent,
+  type ModelInvoker,
+  type ScriptedReplyInput,
+} from "../src/index.js";
+
+// Paths of the loop that were implemented and had no test: cancellation by
+// the abort signal, the `content_filter` and `aborted` stop reasons, and
+// four crash windows. Each test pins what the loop does.
+
+const NOW = "2026-01-01T00:00:00.000Z";
+
+const config: ImmutableRunConfig = {
+  id: "paths-config",
+  version: 1,
+  createdAt: NOW,
+  provider: { provider: "test", model: "test-model" },
+  tools: [{ name: "alpha", description: "a", inputSchema: { type: "object" } }],
+};
+
+async function harness(sessionId = "paths") {
+  const runtime = fixedRuntime();
+  const journal = new MemoryJournalStore(runtime);
+  await journal.append(sessionId, userMessage("begin", runtime));
+  const executed: string[] = [];
+  const actions: ActionExecutor = {
+    async execute(invocation) {
+      executed.push(invocation.call.id);
+      return {
+        invocationId: invocation.invocationId,
+        status: "succeeded",
+        content: [{ type: "text", text: `ran ${invocation.call.id}` }],
+      };
+    },
+  };
+  const run = (
+    script: ScriptedReplyInput[] | ModelInvoker,
+    extra: Partial<AgentLoopOptions> = {},
+  ) => {
+    const model = Array.isArray(script)
+      ? scriptedModel(script, { runtime })
+      : script;
+    return runAgentLoop({
+      sessionId,
+      config,
+      journal,
+      model,
+      actions,
+      runtime,
+      ...extra,
+    });
+  };
+  const events = () => journal.read(sessionId);
+  const types = async (from = 0) =>
+    (await events()).slice(from).map((event) => event.type);
+  return { runtime, journal, sessionId, executed, run, events, types };
+}
+
+const aborted = (): AbortSignal => {
+  const controller = new AbortController();
+  controller.abort();
+  return controller.signal;
+};
+
+const outcomes = (events: JournalEvent[]) =>
+  events
+    .filter((event) => event.type === EVENT_TYPES.runCompleted)
+    .map((event) => (event.data as { outcome: unknown }).outcome);
+
+/** An assistant message as a crashed run left it, in turn `turn-crashed`. */
+function crashedAssistant(content: unknown[], id = "assistant-crashed") {
+  return messageEvent(
+    {
+      id,
+      role: "assistant",
+      createdAt: NOW,
+      content: content as never,
+    },
+    "turn-crashed",
+  );
+}
+
+test("a run that starts aborted ends cancelled before any model call", async () => {
+  const h = await harness();
+  const model = scriptedModel(["never asked"], { runtime: h.runtime });
+  const outcome = await h.run(model, { signal: aborted() });
+  assert.deepEqual(outcome, { status: "cancelled", turns: 0 });
+  assert.equal(model.seen.length, 0);
+  assert.deepEqual(await h.types(), ["message.appended", "run.completed"]);
+  assert.deepEqual(outcomes(await h.events()), [
+    { status: "cancelled", turns: 0 },
+  ]);
+  // The cut-off options change nothing when there is no cut-off turn.
+  const again = await h.run(model, {
+    signal: aborted(),
+    recoverMalformedToolCalls: true,
+    continueAfterOutputLimit: true,
+  });
+  assert.deepEqual(again, { status: "cancelled", turns: 0 });
+  assert.deepEqual(await h.types(2), ["run.completed"]);
+  // Nothing sticks: the same session runs normally without the signal.
+  assert.deepEqual(await h.run(["done"]), { status: "completed", turns: 1 });
+});
+
+test("crash repair runs before the abort signal is looked at", async () => {
+  // The signal is read at each turn boundary. Repair of what an earlier run
+  // left comes before the first boundary, so a run that starts aborted
+  // still executes a call that was journaled and never started.
+  const h = await harness();
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-left", name: "alpha", input: {} },
+    ]),
+  );
+  let seenSignal: AbortSignal | undefined;
+  const outcome = await h.run([], {
+    signal: aborted(),
+    actions: {
+      async execute(invocation, signal) {
+        seenSignal = signal;
+        return {
+          invocationId: invocation.invocationId,
+          status: "succeeded",
+          content: [{ type: "text", text: "ran" }],
+        };
+      },
+    },
+  });
+  assert.deepEqual(outcome, { status: "cancelled", turns: 0 });
+  // The executor was called, and was handed the aborted signal to act on.
+  assert.equal(seenSignal?.aborted, true);
+  assert.deepEqual(await h.types(2), [
+    "action.started",
+    "action.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+});
+
+test("a run that starts aborted still settles a cut-off turn when the options are set", async () => {
+  // An answer cut off at the output limit, left by a run without the option.
+  const h = await harness();
+  const first = await h.run([{ text: "a long answer", stopReason: "length" }]);
+  assert.equal(first.status, "checkpointed");
+  const before = (await h.events()).length;
+
+  // Without the option an aborted run only records the cancellation.
+  assert.deepEqual(await h.run([], { signal: aborted() }), {
+    status: "cancelled",
+    turns: 0,
+  });
+  assert.deepEqual(await h.types(before), ["run.completed"]);
+
+  // With it, the continuation request is journaled first, then the
+  // cancellation: the settlement is part of repair, not of a turn.
+  const mid = (await h.events()).length;
+  const model = scriptedModel(["never asked"], { runtime: h.runtime });
+  assert.deepEqual(
+    await h.run(model, { signal: aborted(), continueAfterOutputLimit: true }),
+    { status: "cancelled", turns: 0 },
+  );
+  assert.equal(model.seen.length, 0);
+  const added = (await h.events()).slice(mid);
+  assert.deepEqual(
+    added.map((event) => event.type),
+    ["message.appended", "run.completed"],
+  );
+  const continuation = (
+    added[0]!.data as {
+      message: { role: string; metadata?: { status?: string } };
+    }
+  ).message;
+  assert.equal(continuation.role, "user");
+  assert.equal(continuation.metadata?.status, "output_limit_continuation");
+  // The next run does not ask for the continuation a second time.
+  const last = (await h.events()).length;
+  assert.deepEqual(
+    await h.run(["the rest"], { continueAfterOutputLimit: true }),
+    { status: "completed", turns: 1 },
+  );
+  assert.deepEqual(await h.types(last), [
+    "model.call.started",
+    "model.call.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+});
+
+test("a run that starts aborted answers a malformed call left by a crash, without running it", async () => {
+  const h = await harness();
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      {
+        type: "tool_call",
+        id: "call-cut",
+        name: "alpha",
+        input: { raw: '{"a":' },
+        inputParseError: "Unexpected end of JSON input",
+      },
+    ]),
+  );
+  const outcome = await h.run([], {
+    signal: aborted(),
+    recoverMalformedToolCalls: true,
+  });
+  assert.deepEqual(outcome, { status: "cancelled", turns: 0 });
+  assert.deepEqual(h.executed, []);
+  const added = (await h.events()).slice(2);
+  assert.deepEqual(
+    added.map((event) => event.type),
+    ["message.appended", "run.completed"],
+  );
+  assert.equal(
+    (added[0]!.data as { message: { metadata: { status: string } } }).message
+      .metadata.status,
+    "malformed_call",
+  );
+});
+
+test("an abort during a tool turn lets the turn finish and cancels at the next boundary", async () => {
+  const h = await harness();
+  const controller = new AbortController();
+  const model = scriptedModel(
+    [{ toolCalls: [{ id: "call-a", name: "alpha" }] }, "never asked"],
+    { runtime: h.runtime },
+  );
+  const outcome = await h.run(model, {
+    signal: controller.signal,
+    actions: {
+      async execute(invocation, signal) {
+        assert.equal(signal, controller.signal);
+        controller.abort();
+        return {
+          invocationId: invocation.invocationId,
+          status: "succeeded",
+          content: [{ type: "text", text: "ran" }],
+        };
+      },
+    },
+  });
+  assert.deepEqual(outcome, { status: "cancelled", turns: 1 });
+  assert.equal(model.seen.length, 1);
+  // The call has its receipt and its result: the transcript is whole.
+  assert.deepEqual(await h.types(1), [
+    "model.call.started",
+    "model.call.completed",
+    "message.appended",
+    "action.started",
+    "action.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+});
+
+test("a model call that throws because of the abort ends the run failed, not cancelled", async () => {
+  // The loop does not turn a throw into a cancellation: it journals the
+  // failed call and, because the signal is aborted, does not consult the
+  // retry hook. Only a boundary, or a response whose stop reason is
+  // `aborted`, gives `cancelled`.
+  const h = await harness();
+  const controller = new AbortController();
+  let retries = 0;
+  let passed: AbortSignal | undefined;
+  const model: ModelInvoker = {
+    async invoke(_request, signal) {
+      passed = signal;
+      controller.abort();
+      throw new Error("This operation was aborted");
+    },
+  };
+  const outcome = await h.run(model, {
+    signal: controller.signal,
+    modelRetryDelayMs: () => {
+      retries += 1;
+      return 0;
+    },
+  });
+  assert.equal(passed, controller.signal);
+  assert.deepEqual(outcome, {
+    status: "failed",
+    turns: 1,
+    error: "This operation was aborted",
+  });
+  assert.equal(retries, 0);
+  assert.deepEqual(await h.types(1), [
+    "model.call.started",
+    "model.call.completed",
+    "run.completed",
+  ]);
+});
+
+test("an abort while waiting to retry a model call ends the run cancelled", async () => {
+  const h = await harness();
+  const controller = new AbortController();
+  const model = scriptedModel([{ throws: "overloaded" }, "never asked"], {
+    runtime: h.runtime,
+  });
+  const started = Date.now();
+  const outcome = await h.run(model, {
+    signal: controller.signal,
+    modelRetryDelayMs: () => {
+      // The abort arrives during the wait, which ends at once.
+      setTimeout(() => controller.abort(), 5);
+      return 60_000;
+    },
+  });
+  assert.ok(Date.now() - started < 30_000);
+  assert.deepEqual(outcome, { status: "cancelled", turns: 1 });
+  assert.equal(model.seen.length, 1);
+  assert.deepEqual(await h.types(1), [
+    "model.call.started",
+    "model.call.completed",
+    "run.completed",
+  ]);
+});
+
+test("the `aborted` and `content_filter` stop reasons end the run cancelled and failed", async () => {
+  const h = await harness();
+  const cancelled = await h.run([{ text: "partial", stopReason: "aborted" }]);
+  assert.deepEqual(cancelled, { status: "cancelled", turns: 1 });
+  // The partial message is journaled like any other.
+  assert.deepEqual(await h.types(1), [
+    "model.call.started",
+    "model.call.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+
+  await h.journal.append(h.sessionId, userMessage("again", h.runtime));
+  const refused = await h.run([{ stopReason: "content_filter" }]);
+  assert.deepEqual(refused, {
+    status: "failed",
+    turns: 1,
+    error: "provider refused or filtered the response",
+  });
+  const completed = (await h.events()).filter(
+    (event) => event.type === EVENT_TYPES.modelCallCompleted,
+  );
+  assert.deepEqual(
+    completed.map(
+      (event) =>
+        (event.data as { telemetry: { stopReason: string }; error?: string })
+          .telemetry.stopReason,
+    ),
+    ["aborted", "content_filter"],
+  );
+  // Neither is a thrown call: the completions carry no `error`.
+  assert.ok(completed.every((event) => !("error" in (event.data as object))));
+
+  // The cut-off options do not touch either stop reason.
+  await h.journal.append(h.sessionId, userMessage("and again", h.runtime));
+  assert.deepEqual(
+    await h.run([{ text: "partial", stopReason: "content_filter" }], {
+      continueAfterOutputLimit: true,
+      recoverMalformedToolCalls: true,
+    }),
+    {
+      status: "failed",
+      turns: 1,
+      error: "provider refused or filtered the response",
+    },
+  );
+});
+
+test("a lost outcome is replayed from an `aborted` or `content_filter` stop reason", async () => {
+  for (const [stopReason, expected] of [
+    ["aborted", { status: "cancelled", turns: 0 }],
+    [
+      "content_filter",
+      {
+        status: "failed",
+        turns: 0,
+        error: "provider refused or filtered the response",
+      },
+    ],
+  ] as const) {
+    const h = await harness(`replay-${stopReason}`);
+    await h.run([{ text: "partial", stopReason }]);
+    // Drop the run.completed, as a crash just before it would.
+    const kept = (await h.events()).slice(0, -1);
+    const journal = new MemoryJournalStore(h.runtime);
+    for (const event of kept) {
+      await journal.append(h.sessionId, {
+        category: event.category,
+        type: event.type,
+        turnId: event.turnId,
+        affectsContext: event.affectsContext,
+        data: event.data,
+      });
+    }
+    const model = scriptedModel(["never asked"], { runtime: h.runtime });
+    const outcome = await runAgentLoop({
+      sessionId: h.sessionId,
+      config,
+      journal,
+      model,
+      actions: { execute: async () => assert.fail("no action") },
+      runtime: h.runtime,
+    });
+    assert.deepEqual(outcome, expected);
+    assert.equal(model.seen.length, 0);
+    assert.equal(
+      (await journal.read(h.sessionId)).at(-1)!.type,
+      "run.completed",
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Crash windows
+// ---------------------------------------------------------------------------
+
+test("crash after a failed model call was journaled: the next run calls the model again", async () => {
+  const h = await harness();
+  // model.call.started and a model.call.completed carrying `error`, and
+  // then nothing: the process died before the retry or the outcome.
+  await h.journal.append(h.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.modelCallStarted,
+    turnId: "turn-crashed",
+    data: {
+      configId: config.id,
+      configVersion: 1,
+      provider: config.provider,
+      contextThroughEventId: null,
+    },
+  });
+  await h.journal.append(h.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.modelCallCompleted,
+    turnId: "turn-crashed",
+    data: {
+      error: "connection reset",
+      telemetry: {
+        provider: "test",
+        model: "test-model",
+        latencyMs: 0,
+        usage: { inputTokens: 0, outputTokens: 0 },
+        stopReason: "error",
+      },
+    },
+  });
+  const model = scriptedModel(["recovered"], { runtime: h.runtime });
+  const outcome = await h.run(model);
+  // No marker and no replayed failure: the failed call is complete as it
+  // stands, and the run simply goes on with a fresh call in a new turn.
+  assert.deepEqual(outcome, { status: "completed", turns: 1 });
+  assert.equal(model.seen.length, 1);
+  const added = (await h.events()).slice(3);
+  assert.deepEqual(
+    added.map((event) => event.type),
+    [
+      "model.call.started",
+      "model.call.completed",
+      "message.appended",
+      "run.completed",
+    ],
+  );
+  assert.notEqual(added[0]!.turnId, "turn-crashed");
+  // The same holds when the journaled failure was a rejected response whose
+  // model.protocol.error was lost with the crash: it is not written later.
+  assert.ok(
+    (await h.events()).every(
+      (event) =>
+        event.type !== EVENT_TYPES.modelProtocolError &&
+        event.type !== EVENT_TYPES.modelCallInterrupted,
+    ),
+  );
+});
+
+test("crash between budget.exceeded and run.completed: the stop is journaled again", async () => {
+  const h = await harness();
+  const budget = { maxModelCalls: 1 };
+  assert.deepEqual(await h.run(["one"], { budget }), {
+    status: "completed",
+    turns: 1,
+  });
+  await h.journal.append(h.sessionId, userMessage("more", h.runtime));
+  const stopped = await h.run([], { budget });
+  assert.equal(stopped.status, "limited");
+  const whole = await h.events();
+  assert.deepEqual(
+    whole.slice(-2).map((event) => event.type),
+    ["budget.exceeded", "run.completed"],
+  );
+
+  // The same journal with the final run.completed lost.
+  const journal = new MemoryJournalStore(h.runtime);
+  for (const event of whole.slice(0, -1)) {
+    await journal.append(h.sessionId, {
+      category: event.category,
+      type: event.type,
+      turnId: event.turnId,
+      affectsContext: event.affectsContext,
+      data: event.data,
+    });
+  }
+  const model = scriptedModel(["never asked"], { runtime: h.runtime });
+  const rerun = (extra: Partial<AgentLoopOptions>) =>
+    runAgentLoop({
+      sessionId: h.sessionId,
+      config,
+      journal,
+      model,
+      actions: { execute: async () => assert.fail("no action") },
+      runtime: h.runtime,
+      ...extra,
+    });
+  // Nothing is replayed from the orphaned budget.exceeded. The budget is
+  // measured again, is still spent, and the stop is journaled a second
+  // time, followed by the outcome.
+  assert.deepEqual(await rerun({ budget }), stopped);
+  assert.equal(model.seen.length, 0);
+  const after = await journal.read(h.sessionId);
+  assert.deepEqual(
+    after.slice(-3).map((event) => event.type),
+    ["budget.exceeded", "budget.exceeded", "run.completed"],
+  );
+  assert.deepEqual(after.at(-2)!.data, after.at(-3)!.data);
+  // A run without the budget is not held by the orphaned event at all.
+  assert.deepEqual(await rerun({}), { status: "completed", turns: 1 });
+  assert.equal(model.seen.length, 1);
+});
+
+test("a call left unstarted is still executed when the budget is already spent", async () => {
+  // Repair finishes the turn the model already issued. The budget is read
+  // at turn boundaries, and repair comes before the first one, so even the
+  // bound on actions does not hold back a call that was left unstarted.
+  const h = await harness();
+  const budget = { maxActions: 1 };
+  const first = await h.run(
+    [{ toolCalls: [{ id: "call-first", name: "alpha" }] }, "never asked"],
+    { budget },
+  );
+  assert.equal(first.status, "limited");
+  assert.deepEqual(h.executed, ["call-first"]);
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-left", name: "alpha", input: {} },
+    ]),
+  );
+  const before = (await h.events()).length;
+  const model = scriptedModel(["never asked"], { runtime: h.runtime });
+  const outcome = await h.run(model, { budget });
+  assert.deepEqual(h.executed, ["call-first", "call-left"]);
+  assert.equal(model.seen.length, 0);
+  assert.deepEqual(await h.types(before), [
+    "action.started",
+    "action.completed",
+    "message.appended",
+    "budget.exceeded",
+    "run.completed",
+  ]);
+  // The stop that follows counts the action repair ran: two against a
+  // bound of one.
+  const exceeded = (await h.events()).at(-2)!.data as {
+    kind: string;
+    limit: number;
+    measured: number;
+  };
+  assert.deepEqual(
+    [exceeded.kind, exceeded.limit, exceeded.measured],
+    ["actions", 1, 2],
+  );
+  assert.deepEqual(outcome, {
+    status: "limited",
+    turns: 0,
+    limit: 1,
+    kind: "actions",
+  });
+});
+
+test("a gate that throws on a turn with a malformed call leaves both calls unanswered", async () => {
+  const h = await harness();
+  let gateWorks = false;
+  const gate: AgentLoopOptions["authorizeAction"] = async () => {
+    if (!gateWorks) throw new Error("policy service down");
+    return { decision: "allow" };
+  };
+  const turn = {
+    toolCalls: [
+      {
+        id: "call-cut",
+        name: "alpha",
+        input: { raw: '{"a":' },
+        inputParseError: "Unexpected end of JSON input",
+      },
+      { id: "call-ok", name: "alpha" },
+    ],
+    stopReason: "length" as const,
+  };
+  const failed = await h.run([turn], {
+    authorizeAction: gate,
+    recoverMalformedToolCalls: true,
+  });
+  assert.equal(failed.status, "failed");
+  assert.match(
+    failed.status === "failed" ? failed.error : "",
+    /policy service down/,
+  );
+  // Nothing ran, and neither call has a result: not even the malformed
+  // one, whose result needs no gate. The turn is left whole for repair.
+  assert.deepEqual(h.executed, []);
+  assert.deepEqual(await h.types(1), [
+    "model.call.started",
+    "model.call.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+
+  // While the gate keeps failing, so does every run, before any model call.
+  const before = (await h.events()).length;
+  const model = scriptedModel(["done"], { runtime: h.runtime });
+  const again = await h.run(model, {
+    authorizeAction: gate,
+    recoverMalformedToolCalls: true,
+  });
+  assert.equal(again.status, "failed");
+  assert.equal(again.turns, 0);
+  assert.equal(model.seen.length, 0);
+  assert.deepEqual(await h.types(before), ["run.completed"]);
+
+  // Once it answers, repair settles both calls in source order and the
+  // run goes on.
+  gateWorks = true;
+  const mid = (await h.events()).length;
+  const outcome = await h.run(model, {
+    authorizeAction: gate,
+    recoverMalformedToolCalls: true,
+  });
+  assert.deepEqual(outcome, { status: "completed", turns: 1 });
+  assert.deepEqual(h.executed, ["call-ok"]);
+  const repaired = (await h.events()).slice(mid);
+  assert.deepEqual(
+    repaired.map((event) => event.type),
+    [
+      "authorization.decided",
+      "message.appended",
+      "action.started",
+      "action.completed",
+      "message.appended",
+      "model.call.started",
+      "model.call.completed",
+      "message.appended",
+      "run.completed",
+    ],
+  );
+  const statuses = repaired
+    .filter((event) => event.type === "message.appended")
+    .map(
+      (event) =>
+        (event.data as { message: { metadata?: { status?: string } } }).message
+          .metadata?.status,
+    );
+  assert.deepEqual(statuses, ["malformed_call", "succeeded", undefined]);
+});

@@ -1771,3 +1771,235 @@ test("toolResultImages: relay moves tool-result images into a following user mes
   );
   assert.equal(toAnthropicInput(resolved).messages.length > 0, true);
 });
+
+const ANTHROPIC_RAW = {
+  id: "msg_1",
+  model: "served",
+  stop_reason: "tool_use",
+  content: [
+    { type: "thinking", thinking: "hmm", signature: "sig" },
+    { type: "text", text: "hello" },
+    { type: "tool_use", id: "tu_1", name: "search", input: { q: 1 } },
+    { type: "future_block", payload: 1 },
+  ],
+  usage: { input_tokens: 3, output_tokens: 4 },
+};
+const RESPONSES_RAW = {
+  id: "resp_1",
+  model: "served",
+  status: "completed",
+  output: [
+    {
+      type: "reasoning",
+      id: "rs_1",
+      summary: [{ type: "summary_text", text: "why" }],
+      encrypted_content: "enc",
+    },
+    {
+      type: "message",
+      id: "m1",
+      content: [{ type: "output_text", text: "hello" }],
+    },
+    {
+      type: "function_call",
+      call_id: "call_1",
+      name: "search",
+      arguments: "{}",
+    },
+  ],
+  usage: { input_tokens: 1, output_tokens: 1 },
+};
+const CHAT_RAW = {
+  id: "chat_1",
+  model: "served",
+  choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+  usage: { prompt_tokens: 1, completion_tokens: 1 },
+};
+
+test("rawArtifact replaces the inline raw response in every normalizer", async () => {
+  const artifacts = new MemoryArtifactStore();
+  const ref = await artifacts.put(JSON.stringify(ANTHROPIC_RAW), {
+    mediaType: "application/json",
+  });
+  const cases = [
+    ["anthropic", fromAnthropicMessage, ANTHROPIC_RAW],
+    ["openai", fromOpenAIResponse, RESPONSES_RAW],
+    ["openai-chat", fromOpenAIChatCompletion, CHAT_RAW],
+  ] as const;
+  for (const [provider, normalize, raw] of cases) {
+    // The default keeps the whole response inline.
+    assert.deepEqual(normalize(raw, { model: "m" }).providerSnapshot, {
+      provider,
+      raw,
+    });
+    // With an artifact the snapshot is the reference and nothing else.
+    assert.deepEqual(
+      normalize(raw, { model: "m", rawArtifact: ref }).providerSnapshot,
+      { provider, rawArtifact: ref },
+    );
+    // The artifact wins over an explicit request for the inline copy, and
+    // is kept when the inline copy is turned off.
+    for (const preserveRawResponse of [true, false]) {
+      assert.deepEqual(
+        normalize(raw, { model: "m", rawArtifact: ref, preserveRawResponse })
+          .providerSnapshot,
+        { provider, rawArtifact: ref },
+      );
+    }
+    // Without an artifact, turning the inline copy off leaves no snapshot.
+    assert.equal(
+      "providerSnapshot" in
+        normalize(raw, { model: "m", preserveRawResponse: false }),
+      false,
+    );
+    // The reference is checked, not trusted.
+    assert.throws(
+      () =>
+        normalize(raw, {
+          model: "m",
+          rawArtifact: { ...ref, sha256: "not-a-digest" },
+        }),
+      /artifact sha256 must be 64 lowercase hexadecimal characters/,
+    );
+  }
+  // Only the snapshot changes: the message and telemetry are the same.
+  const inline = fromAnthropicMessage(ANTHROPIC_RAW, { model: "m" });
+  const referenced = fromAnthropicMessage(ANTHROPIC_RAW, {
+    model: "m",
+    rawArtifact: ref,
+  });
+  assert.deepEqual(
+    { ...referenced.message, createdAt: "" },
+    { ...inline.message, createdAt: "" },
+  );
+  assert.deepEqual(referenced.telemetry, inline.telemetry);
+
+  // The loop journals the reference as the call's provider snapshot.
+  const journal = new MemoryJournalStore();
+  await journal.append("s", {
+    category: "context",
+    type: "message.appended",
+    affectsContext: true,
+    data: {
+      message: {
+        id: "u1",
+        role: "user",
+        createdAt: nowIso(),
+        content: [{ type: "text", text: "hi" }],
+      },
+    },
+  });
+  await runAgentLoop({
+    sessionId: "s",
+    config: {
+      id: "c",
+      version: 1,
+      createdAt: nowIso(),
+      provider: { provider: "openai-chat", model: "m" },
+      tools: [],
+    },
+    journal,
+    model: {
+      invoke: async () =>
+        fromOpenAIChatCompletion(CHAT_RAW, { model: "m", rawArtifact: ref }),
+    },
+    actions: { execute: async () => assert.fail("no action") },
+  });
+  const completed = (await journal.read("s")).find(
+    (event) => event.type === "model.call.completed",
+  )!;
+  assert.deepEqual(
+    (completed.data as { providerSnapshot: unknown }).providerSnapshot,
+    { provider: "openai-chat", rawArtifact: ref },
+  );
+});
+
+test("preserveProviderMetadata: false drops each block's raw copy and nothing else", () => {
+  const withRaw = fromAnthropicMessage(ANTHROPIC_RAW, { model: "m" });
+  const without = fromAnthropicMessage(ANTHROPIC_RAW, {
+    model: "m",
+    preserveProviderMetadata: false,
+  });
+  // By default every recognized block carries the provider's own block.
+  assert.deepEqual(
+    withRaw.message.content.map((block) =>
+      block.type === "provider"
+        ? null
+        : (block as { providerMetadata?: { raw: unknown } }).providerMetadata
+            ?.raw,
+    ),
+    [
+      ANTHROPIC_RAW.content[0],
+      ANTHROPIC_RAW.content[1],
+      ANTHROPIC_RAW.content[2],
+      null,
+    ],
+  );
+  // Turned off, the canonical fields remain and the raw copies are gone.
+  assert.deepEqual(without.message.content, [
+    { type: "reasoning", text: "hmm", signature: "sig" },
+    { type: "text", text: "hello" },
+    { type: "tool_call", id: "tu_1", name: "search", input: { q: 1 } },
+    // A block the kernel does not model is kept whole either way: it is
+    // content, not metadata.
+    {
+      type: "provider",
+      provider: "anthropic",
+      providerType: "future_block",
+      placement: "content",
+      raw: { type: "future_block", payload: 1 },
+    },
+  ]);
+  // Telemetry and the response snapshot are separate options' business.
+  assert.deepEqual(without.telemetry, withRaw.telemetry);
+  assert.deepEqual(without.providerSnapshot, withRaw.providerSnapshot);
+
+  const responses = fromOpenAIResponse(RESPONSES_RAW, {
+    model: "m",
+    preserveProviderMetadata: false,
+  });
+  assert.deepEqual(responses.message.content, [
+    { type: "reasoning", text: "why" },
+    { type: "text", text: "hello" },
+    { type: "tool_call", id: "call_1", name: "search", input: {} },
+  ]);
+  assert.throws(
+    () =>
+      fromAnthropicMessage(ANTHROPIC_RAW, {
+        model: "m",
+        preserveProviderMetadata: "no" as unknown as boolean,
+      }),
+    /preserveProviderMetadata must be a boolean/,
+  );
+});
+
+test("without provider metadata, reasoning cannot be sent back and is left out", () => {
+  // Reasoning is replayed from the raw copy only. With the copy dropped the
+  // encoders omit the block, with no error and no placeholder, and the rest
+  // of the message is encoded as before.
+  const anthropic = (preserveProviderMetadata: boolean) =>
+    toAnthropicInput([
+      fromAnthropicMessage(ANTHROPIC_RAW, {
+        model: "m",
+        preserveProviderMetadata,
+      }).message,
+    ]).messages[0]!.content;
+  assert.deepEqual(anthropic(true), ANTHROPIC_RAW.content);
+  assert.deepEqual(anthropic(false), ANTHROPIC_RAW.content.slice(1));
+
+  const responses = (preserveProviderMetadata: boolean) =>
+    toOpenAIInput([
+      fromOpenAIResponse(RESPONSES_RAW, {
+        model: "m",
+        preserveProviderMetadata,
+      }).message,
+    ]);
+  assert.deepEqual(
+    responses(true).map((item) => (item as { type: string }).type),
+    ["reasoning", "message", "function_call"],
+  );
+  assert.deepEqual(
+    responses(false).map((item) => (item as { type: string }).type),
+    ["message", "function_call"],
+  );
+});
