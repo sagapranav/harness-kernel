@@ -296,6 +296,23 @@ function isShape(value: unknown): boolean {
   return shape(value) !== null;
 }
 
+/** A finite number that is not negative. */
+function amount(value: unknown): value is number {
+  return number(value) && value >= 0;
+}
+
+function flag(value: unknown): value is boolean {
+  return typeof value === "boolean";
+}
+
+function texts(value: unknown): boolean {
+  return Array.isArray(value) && value.every(text);
+}
+
+function shapes(value: unknown): boolean {
+  return Array.isArray(value) && value.every(isShape);
+}
+
 function message(value: unknown): boolean {
   const candidate = shape(value);
   return (
@@ -305,7 +322,9 @@ function message(value: unknown): boolean {
       candidate.role as string,
     ) &&
     Array.isArray(candidate.content) &&
-    text(candidate.createdAt)
+    text(candidate.createdAt) &&
+    optional(candidate.provider, text) &&
+    optional(candidate.metadata, isShape)
   );
 }
 
@@ -318,8 +337,13 @@ function invocation(value: unknown): boolean {
     text(candidate.sessionId) &&
     text(candidate.turnId) &&
     call !== null &&
+    call.type === "tool_call" &&
     text(call.id) &&
-    text(call.name)
+    text(call.name) &&
+    optional(call.inputParseError, text) &&
+    optional(candidate.idempotencyKey, text) &&
+    optional(candidate.authorityGrant, text) &&
+    optional(candidate.expectedPostcondition, text)
   );
 }
 
@@ -331,7 +355,12 @@ function receipt(value: unknown): boolean {
     ["succeeded", "failed", "pending", "unknown"].includes(
       candidate.status as string,
     ) &&
-    Array.isArray(candidate.content)
+    Array.isArray(candidate.content) &&
+    optional(candidate.completesRun, flag) &&
+    optional(candidate.evidenceRefs, shapes) &&
+    optional(candidate.externalOperationId, text) &&
+    optional(candidate.observedPostcondition, text) &&
+    optional(candidate.metadata, isShape)
   );
 }
 
@@ -346,23 +375,63 @@ function telemetry(value: unknown): boolean {
     text(candidate.stopReason) &&
     usage !== null &&
     number(usage.inputTokens) &&
-    number(usage.outputTokens)
+    number(usage.outputTokens) &&
+    optional(candidate.costUsd, number) &&
+    optional(candidate.retries, number) &&
+    optional(candidate.requestId, text) &&
+    optional(candidate.servedModel, text) &&
+    optional(candidate.upstreamProvider, text) &&
+    optional(candidate.providerMetadata, isShape)
+  );
+}
+
+/** `ModelCallFailure`: every field is optional, and `detail` is the host's. */
+function failure(value: unknown): boolean {
+  const candidate = shape(value);
+  return (
+    candidate !== null &&
+    optional(candidate.latencyMs, number) &&
+    optional(candidate.telemetry, isShape) &&
+    optional(candidate.invalid, texts) &&
+    optional(candidate.unpriced, text)
+  );
+}
+
+function heldCall(value: unknown): boolean {
+  const candidate = shape(value);
+  return (
+    candidate !== null &&
+    text(candidate.callId) &&
+    text(candidate.idempotencyKey) &&
+    text(candidate.requestEventId)
   );
 }
 
 function outcome(value: unknown): boolean {
   const candidate = shape(value);
-  if (candidate === null || !number(candidate.turns)) return false;
+  if (candidate === null || !Number.isSafeInteger(candidate.turns)) {
+    return false;
+  }
+  if ((candidate.turns as number) < 0) return false;
   switch (candidate.status) {
     case "completed":
+      return optional(candidate.completedByCallIds, texts);
     case "cancelled":
       return true;
     case "checkpointed":
-      return text(candidate.reason);
+      return (
+        text(candidate.reason) &&
+        optional(candidate.awaiting, text) &&
+        optional(candidate.heldCallIds, texts) &&
+        optional(
+          candidate.heldCalls,
+          (calls) => Array.isArray(calls) && calls.every(heldCall),
+        )
+      );
     case "failed":
       return text(candidate.error);
     case "limited":
-      return number(candidate.limit);
+      return number(candidate.limit) && optional(candidate.kind, text);
     default:
       return false;
   }
@@ -374,7 +443,11 @@ function descriptor(value: unknown): boolean {
     candidate !== null &&
     id(candidate.id) &&
     id(candidate.configId) &&
-    text(candidate.createdAt)
+    text(candidate.createdAt) &&
+    optional(candidate.parentSessionId, text) &&
+    optional(candidate.forkEventId, text) &&
+    optional(candidate.purpose, text) &&
+    optional(candidate.metadata, isShape)
   );
 }
 
@@ -384,8 +457,12 @@ function childResult(value: unknown): boolean {
     candidate !== null &&
     id(candidate.childSessionId) &&
     ["completed", "failed", "cancelled"].includes(candidate.status as string) &&
-    Array.isArray(candidate.evidenceRefs) &&
-    Array.isArray(candidate.artifactRefs)
+    shapes(candidate.evidenceRefs) &&
+    shapes(candidate.artifactRefs) &&
+    optional(candidate.conclusion, text) &&
+    optional(candidate.noneFound, flag) &&
+    optional(candidate.confidence, number) &&
+    optional(candidate.metadata, isShape)
   );
 }
 
@@ -415,11 +492,12 @@ function fingerprint(value: unknown): boolean {
 }
 
 /**
- * One shape check per event type: the fields a reader relies on are present
- * and of the right kind, one level into the values that carry identity (a
- * message, an invocation, a receipt, an outcome). It is a guard against a
- * mistyped read, not a validator: it does not check content blocks, artifact
- * references, or values the kernel only passes through.
+ * One shape check per event type: the required fields are present and of
+ * the right kind, and so is every optional field the kernel writes, in the
+ * data and in the values it carries (a message, an invocation, a receipt, an
+ * outcome, telemetry, a failure record, a session descriptor, a child
+ * result). It is a guard against a mistyped read, not a validator: see
+ * `eventData()` for what it leaves unchecked.
  */
 const CHECKS: { [T in KernelEventType]: (data: Shape) => boolean } = {
   "session.started": (data) => descriptor(data.session),
@@ -427,9 +505,10 @@ const CHECKS: { [T in KernelEventType]: (data: Shape) => boolean } = {
   "context.compacted": (data) =>
     id(data.summarizesThroughEventId) &&
     message(data.summary) &&
-    Array.isArray(data.evidenceRefs) &&
+    shapes(data.evidenceRefs) &&
     (data.scope === "local" || data.scope === "including_inherited") &&
-    number(data.projectorVersion),
+    number(data.projectorVersion) &&
+    optional(data.model, isShape),
   "model.call.started": (data) => {
     const change = shape(data.configChange);
     const drift = shape(data.fingerprintChange);
@@ -453,19 +532,25 @@ const CHECKS: { [T in KernelEventType]: (data: Shape) => boolean } = {
         (drift !== null &&
           text(drift.layer) &&
           text(drift.history) &&
-          text(drift.previousEventId))) &&
+          text(drift.previousEventId) &&
+          optional(drift.expectedRebuild, isShape))) &&
       optional(data.fingerprintError, text)
     );
   },
   "model.call.completed": (data) =>
     telemetry(data.telemetry) &&
     optional(data.error, text) &&
-    optional(data.providerSnapshot, (value) => text(shape(value)?.provider)) &&
+    optional(
+      data.providerSnapshot,
+      (value) =>
+        text(shape(value)?.provider) &&
+        optional(shape(value)?.rawArtifact, isShape),
+    ) &&
     optional(
       data.responseTelemetry,
       (value) => value === null || telemetry(value),
     ) &&
-    optional(data.failure, isShape),
+    optional(data.failure, failure),
   "model.call.interrupted": (data) =>
     (data.phase === "invoke" || data.phase === "record") &&
     id(data.interruptedEventId) &&
@@ -473,7 +558,9 @@ const CHECKS: { [T in KernelEventType]: (data: Shape) => boolean } = {
   "model.protocol.error": (data) => text(data.error),
   "action.started": (data) => invocation(data.invocation),
   "action.completed": (data) =>
-    invocation(data.invocation) && receipt(data.receipt),
+    invocation(data.invocation) &&
+    receipt(data.receipt) &&
+    shape(data.receipt)?.invocationId === shape(data.invocation)?.invocationId,
   "authorization.decided": (data) =>
     text(data.callId) &&
     text(data.toolName) &&
@@ -498,15 +585,15 @@ const CHECKS: { [T in KernelEventType]: (data: Shape) => boolean } = {
       ["cost", "tokens", "actions", "model_calls"].includes(
         data.kind as string,
       ) &&
-      number(data.limit) &&
-      number(data.measured) &&
+      amount(data.limit) &&
+      amount(data.measured) &&
       (data.scope === "session" || data.scope === "run") &&
       usage !== null &&
-      number(usage.costUsd) &&
-      number(usage.tokens) &&
-      number(usage.actions) &&
-      number(usage.modelCalls) &&
-      optional(usage.modelCallsStarted, number)
+      amount(usage.costUsd) &&
+      amount(usage.tokens) &&
+      amount(usage.actions) &&
+      amount(usage.modelCalls) &&
+      optional(usage.modelCallsStarted, amount)
     );
   },
   "child.started": (data) =>
@@ -546,7 +633,16 @@ const CHECKS: { [T in KernelEventType]: (data: Shape) => boolean } = {
   "environment.recorded": (data) => isShape(data.environment),
   "workspace.changed": (data) => {
     const change = shape(data.change);
-    return change !== null && text(change.path) && text(change.invocationId);
+    const digest = (value: unknown) => value === null || text(value);
+    return (
+      change !== null &&
+      text(change.path) &&
+      text(change.invocationId) &&
+      optional(change.beforeSha256, digest) &&
+      optional(change.afterSha256, digest) &&
+      optional(change.diff, isShape) &&
+      optional(change.metadata, isShape)
+    );
   },
 };
 
@@ -567,12 +663,28 @@ void COVERS_EVERY_EVENT_TYPE;
  * reuses the name with different data, a damaged event, or data that is not
  * an object.
  *
- * The check is shallow by design. It confirms the required fields and the
- * kind of each (and, for a message, an invocation, a receipt, an outcome,
- * telemetry, a session descriptor, a child result and a mailbox message,
- * their identifying fields), and that an optional field, when present, is of
- * the right kind. It does not validate content blocks or anything the kernel
- * passes through, so it is not a substitute for the `assert…` functions.
+ * What the check covers: every required field is present and of the right
+ * kind (a string, a finite number, an array, an object, one of the allowed
+ * values), and every optional field the kernel writes is of the right kind
+ * when it is present. That holds for the data itself and for the values it
+ * carries: a message, an invocation and its call, a receipt, an outcome
+ * with its `heldCalls`, `heldCallIds`, `completedByCallIds` and `kind`,
+ * telemetry, a `failure` record, a provider snapshot, a session descriptor,
+ * a child result, a mailbox message, a workspace change. A receipt in an
+ * `action.completed` event must name the event's invocation.
+ *
+ * What it does not check: the blocks inside a message's or a receipt's
+ * `content`; the fields of an artifact reference (a list of them is checked
+ * to be a list of objects); `metadata`, `providerMetadata`, `request` and
+ * `failure.detail` beyond being an object where one is required; whether a
+ * string is non-empty (only ids the kernel itself assigns are), a timestamp
+ * parses, or a number is in range or whole (only an outcome's `turns` and
+ * the figures of `budget.exceeded` are checked not to be negative); and
+ * stop reasons and limit kinds beyond being strings, so that a value a
+ * later version adds still reads. Each field is read once for the check; an
+ * accessor that answers differently on a later read is not defended
+ * against. It is a guard against a mistyped read, not a substitute for the
+ * `assert…` functions.
  *
  * The returned value is the event's own `data` object, not a copy. Nothing
  * is thrown for any input: an event or data whose property read throws (a
