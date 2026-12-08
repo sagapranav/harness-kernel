@@ -125,7 +125,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "examples": "npm run build && node dist/examples/run-all.js",
-    "check": "npm run typecheck && npm test && node dist/examples/run-all.js && npm run format:check",
+    "docs:check": "npm run build && node scripts/check-docs.mjs",
+    "check": "npm run typecheck && npm test && node dist/examples/run-all.js && node scripts/check-docs.mjs && npm run format:check",
     "pack:check": "npm pack --dry-run --cache .npm-cache",
     "prepare": "npm run build"
   },

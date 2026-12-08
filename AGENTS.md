@@ -8,8 +8,9 @@ not change.
 
 If you are building on the library, not changing it, read
 [README.md](README.md), then [docs/CONCEPTS.md](docs/CONCEPTS.md),
-[docs/LOOP.md](docs/LOOP.md), and [docs/ADOPTION.md](docs/ADOPTION.md);
-those ship inside the package.
+[docs/LOOP.md](docs/LOOP.md),
+[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), and
+[docs/ADOPTION.md](docs/ADOPTION.md); those ship inside the package.
 
 Where a document and the code disagree, the code and its tests win. Fix the
 document in the same change.
@@ -22,14 +23,15 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 
 | Source file            | Lines | What it owns                                                                   | Tests                                            | Guide                     |
 | ---------------------- | ----- | ------------------------------------------------------------------------------ | ------------------------------------------------ | ------------------------- |
-| `src/protocol.ts`      | 540   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
+| `src/protocol.ts`      | 564   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
+| `src/events.ts`        | 601   | The data type of every kernel event, `eventData()`                             | `events`                                         | EVENTS.md                 |
 | `src/journal.ts`       | 217   | `JournalStore`, the memory journal, chain validation                           | `journal-artifacts`                              | STORAGE.md                |
-| `src/projection.ts`    | 517   | `EVENT_TYPES`, `projectContext()`, compaction, `foldProjection()`              | `projection-sessions`                            | CONCEPTS.md, EVENTS.md    |
-| `src/loop.ts`          | 3,143 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | `loop-telemetry`, `loop-guards`, `loop-cutoff`   | LOOP.md, GUARDS.md        |
+| `src/projection.ts`    | 634   | `EVENT_TYPES`, the status constants, `projectContext()`, compaction, the fold  | `projection-sessions`, `fork`                    | CONCEPTS.md, EVENTS.md    |
+| `src/loop.ts`          | 3,942 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | The eight loop test files listed below           | The loop guides below     |
 | `src/providers.ts`     | 2,414 | Normalizers, encoders, cache hints, the stream accumulator                     | `providers`, `cache`                             | PROVIDERS.md, CACHING.md  |
-| `src/telemetry.ts`     | 383   | `telemetryProjection`, `cacheUsage()`                                          | `cache`, `loop-guards`                           | TELEMETRY.md, CACHING.md  |
+| `src/telemetry.ts`     | 478   | `telemetryProjection`, `cacheUsage()`                                          | `cache`, `loop-guards`                           | TELEMETRY.md, CACHING.md  |
 | `src/fingerprint.ts`   | 164   | The context fingerprint                                                        | `loop-guards`                                    | TELEMETRY.md              |
-| `src/sessions.ts`      | 561   | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`         | STORAGE.md, LOOP.md       |
+| `src/sessions.ts`      | 654   | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`, `fork` | STORAGE.md, LOOP.md       |
 | `src/artifacts.ts`     | 102   | `ArtifactStore` and the memory store                                           | `journal-artifacts`                              | STORAGE.md                |
 | `src/storage.ts`       | 60    | The storage bundle, profiles, `createMemoryStorage()`                          | `storage-runtime`                                | STORAGE.md                |
 | `src/conformance.ts`   | 1,298 | The conformance checks for every port                                          | `storage-runtime`, `orchestration`, `mailbox`    | STORAGE.md                |
@@ -41,36 +43,84 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 | `src/mailbox.ts`       | 561   | `MailboxStore`, `receiveMailbox()`, `waitForMailbox()`                         | `mailbox`                                        | MAILBOX.md                |
 | `src/record.ts`        | 654   | Builders for the four record events, `evaluationProjection`                    | `record`                                         | RECORD.md                 |
 | `src/atif.ts`          | 1,136 | `toAtifTrajectory()`                                                           | `atif`                                           | EXPORT.md                 |
-| `src/node/*.ts`        | 1,243 | Filesystem adapters, `createFileStorage()`, the viewer. The only `node:` users | `journal-artifacts`, `storage-runtime`, `viewer` | STORAGE.md, INSPECTING.md |
+| `src/testing.ts`       | 283   | `scriptedModel()`, `userMessage()`, `fixedRuntime()` for tests and examples    | `testing`                                        | MODEL-AND-TOOLS.md        |
+| `src/version.ts`       | 8     | `KERNEL_VERSION`                                                               | `version`                                        | API.md                    |
+| `src/node/*.ts`        | 1,335 | Filesystem adapters, `createFileStorage()`, the viewer. The only `node:` users | The four file-adapter test files listed below    | STORAGE.md, INSPECTING.md |
 
-`src/index.ts` re-exports the portable core and `src/node.ts` re-exports
-`src/node/`. A test named `x` is `test/x.test.ts`. The loop's tests are the
-largest files in the repository: `loop-guards` has 3,231 lines and
-`loop-cutoff` 1,659. `examples/*.ts` are runnable programs that import the
-package by name.
+`src/index.ts` re-exports the portable core except `src/testing.ts`, and
+`src/node.ts` re-exports `src/node/`. A test named `x` is `test/x.test.ts`.
+
+- **Loop tests.** `loop-guards` (3,229 lines: the gate, the budget, the
+  pinned default journal), `loop-cutoff` (1,659), `loop-additions` (943:
+  `ModelCallError`, the approval key, the wording hook), `loop-telemetry`
+  (935), `loop-paths` (762: the abort signal and crash rows), `tool-calls`
+  (560: `projectToolCalls()`), `default-journal` (385: seven more pinned
+  journals), and `fork` (476: children forked inside a turn).
+- **Loop guides.** `docs/LOOP.md` (options, outcomes, resuming, children),
+  `docs/MODEL-AND-TOOLS.md` (the invoker, the executor, ending a run from a
+  tool), `docs/CUTOFF.md`, `docs/GUARDS.md`, and
+  `docs/internals/CRASH-CASES.md`.
+- **File-adapter tests.** `journal-artifacts`, `storage-runtime`, `viewer`,
+  and `storage-processes`, which starts real processes from
+  `test/support/storage-worker.ts` against one file root.
+- **Shared fixture.** `test/support/kitchen-sink.ts` builds one session that
+  makes the kernel write every event type through every loop option. A test
+  that must hold for anything the kernel writes reads it.
+- **Examples.** `examples/*.ts` are runnable programs that import the package
+  by name; [examples/README.md](examples/README.md) lists them.
+- **Scripts.** `scripts/check-docs.mjs` is the documentation check. It is
+  not part of the package.
 
 ## Commands
 
-| Command                                                 | What it does                                                         | Time      |
-| ------------------------------------------------------- | -------------------------------------------------------------------- | --------- |
-| `npm install`                                           | Installs the three dev dependencies and builds                       | Seconds   |
-| `npm run build`                                         | Compiles `src/`, `test/`, and `examples/` to `dist/`                 | About 2 s |
-| `npm test`                                              | Builds, then runs every test with `node --test`                      | About 2 s |
-| `npm run build && node --test dist/test/<name>.test.js` | Runs one test file                                                   | About 2 s |
-| `npm run format`                                        | Runs Prettier over everything, Markdown included                     | Seconds   |
-| `npm run check`                                         | Typecheck, build, tests, and the format check. Run before you commit | About 5 s |
-| `npm run pack:check`                                    | Lists what the published tarball would contain                       | Seconds   |
+| Command                                                 | What it does                                                                | Time       |
+| ------------------------------------------------------- | --------------------------------------------------------------------------- | ---------- |
+| `npm install`                                           | Installs the three dev dependencies and builds                              | Seconds    |
+| `npm run build`                                         | Compiles `src/`, `test/`, and `examples/` to `dist/`                        | About 2 s  |
+| `npm test`                                              | Builds, then runs every test with `node --test`                             | About 2 s  |
+| `npm run build && node --test dist/test/<name>.test.js` | Runs one test file                                                          | About 2 s  |
+| `npm run format`                                        | Runs Prettier over everything, Markdown included                            | Seconds    |
+| `npm run examples`                                      | Builds, then runs every example that needs no network or key                | About 4 s  |
+| `npm run docs:check`                                    | Builds, then checks the documents against the code (see below)              | About 3 s  |
+| `npm run check`                                         | Typecheck, tests, examples, docs check, format check. Run before you commit | About 10 s |
+| `npm run pack:check`                                    | Lists what the published tarball would contain                              | Seconds    |
 
 Facts that save a failed run:
 
-- `npm test` always rebuilds, and the tests themselves take under a second.
+- `npm test` always rebuilds.
 - The format check covers Markdown and the code inside Markdown, so a
   document edit can fail `npm run check`. Run `npm run format` first.
 - The build compiles `examples/`, so an API change must keep every example
   compiling.
 - `dist/` is not committed. The package builds on install.
-- CI runs `npm run check` and `npm run pack:check` on Node 20, 22, and 24.
+- CI runs `npm run check` and `npm run pack:check` on Ubuntu and macOS, each
+  on Node 20, 22, and 24.
+- An example that passes a fixed config `id` writes `createdAt` as a literal
+  timestamp. A config is stored once and compared whole, so `new Date()`
+  makes the second run of the example fail with a config conflict.
 - Imports use the `.js` suffix, and types are imported with `import type`.
+
+## The docs check
+
+`scripts/check-docs.mjs` runs inside `npm run check` and prints one
+`file:line: message` per problem. It fails when:
+
+- a relative link names a file or a heading that does not exist;
+- an export of any subpath has no row in `docs/API.md`, a row names
+  something that is not exported, a subpath in `package.json` `exports` has
+  no section, or the root re-exports only part of a subpath;
+- an event type in `EVENT_TYPES` has no heading in `docs/EVENTS.md`, or a
+  heading names an event type that does not exist;
+- a field of `AgentLoopOptions` has no row in the options table of
+  `docs/LOOP.md`;
+- a `ts` code block does not typecheck against the built package. A block
+  that is not a whole program starts with
+  `// Fragment: assumes <names> from <where>.` and is not compiled;
+- a document uses an em dash or wording that describes history
+  ("now also", "as before"). Quoted text and `CHANGELOG.md` are exempt;
+- two headings in one document have the same text;
+- the README's install command does not pin `v` plus the `package.json`
+  version.
 
 ## What you may change
 
@@ -117,12 +167,13 @@ changing `src/loop.ts`, read
 - Never leave a tool call without exactly one result in the context, next
   to its call. This binds compaction, placeholders, and recovery alike.
 - Never read a hook failure as permission. A hook that throws or returns a
-  malformed value ends the run `failed`. Hand a hook a copy of anything it
+  malformed value ends the loop call `failed`. Hand a hook a copy of anything it
   must not edit.
 - Never count unknown as zero or "not evaluated" as failed. The telemetry
   projection and the budget must agree on which model calls are unpriced.
 - Never let a guard event or a record event become context-visible.
-- Never let an encoder drop content or a cache hint silently, reorder
+- Never let an encoder drop content or a cache hint silently (reasoning
+  written by another provider is the one exception), reorder
   tools, or change its output when no `cache` option is passed.
 - Never journal a marker that can exist without the event it describes.
   Make it a field on that event.
@@ -138,8 +189,10 @@ changing `src/loop.ts`, read
    state is green.
 3. Write the test first where you can. Tests import from `../src/index.js`.
    Use a fixed runtime (counter IDs, fixed clock) and a scripted model so
-   journals are reproducible: `fixedRuntime()` and `scriptedModel()` in
-   `test/loop-guards.test.ts` are the pattern. For a loop change, write the
+   journals are reproducible: `fixedRuntime()`, `scriptedModel()`, and
+   `userMessage()`, imported from `../src/testing.js`
+   ([docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md#testing-without-a-provider)).
+   For a loop change, write the
    crash table first: what the next loop call does when the journal ends
    after each new event.
 4. Make the change by addition.
@@ -166,9 +219,11 @@ Validate it up front and throw `TypeError` before anything is journaled.
 Journal what the hook decided or measured, as a new event type or as an
 optional field on the event it describes when a crash must not separate
 the two. Fail closed. Keep no state a resume would need, and test every row
-of the crash table. Document it in `docs/LOOP.md` (or `docs/GUARDS.md` for
-the gate and the budget), `docs/EVENTS.md`, `docs/API.md`, and
-`docs/internals/CRASH-CASES.md`.
+of the crash table. Give it a row in the options table of `docs/LOOP.md`
+(the docs check requires one) and document its behavior in the guide for
+its subject (`docs/GUARDS.md`, `docs/CUTOFF.md`, `docs/MODEL-AND-TOOLS.md`,
+or `docs/LOOP.md` itself), with its events in `docs/EVENTS.md`, its exports
+in `docs/API.md`, and its crash rows in `docs/internals/CRASH-CASES.md`.
 
 **A derived view.** Write a `ProjectionDefinition` (`name`, `version`,
 `initial`, `reduce`). The fold is pure: no I/O, no clock, no mutation of
@@ -200,9 +255,13 @@ model.
 ## Release
 
 1. Set the version in `package.json` and `package-lock.json`
-   (`npm version --no-git-tag-version X.Y.Z` does both).
+   (`npm version --no-git-tag-version X.Y.Z` does both), in `KERNEL_VERSION`
+   in `src/version.ts`, and in the README (the status line and the install
+   command, which pins the tag). `test/version.test.ts` and the docs check
+   fail when one of them is behind.
 2. Add the `CHANGELOG.md` entry. History goes there and nowhere else.
-3. Merge, then tag the merge commit `vX.Y.Z` and push the tag.
+3. Merge, then tag the merge commit `vX.Y.Z` and push the tag. The tag name
+   is what `npm install github:sagapranav/harness-kernel#vX.Y.Z` resolves.
 4. Never land a change under a version that is already tagged. Bump first.
 
 ## Commits
