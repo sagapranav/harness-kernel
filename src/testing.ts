@@ -123,14 +123,33 @@ export interface ScriptedReply {
 }
 
 /**
- * A reply, a bare string (the same as `{ text }`), or a function that builds
- * the reply from the request, for a model that has to react to what it is
- * shown. `call` is the zero-based index of the invocation.
+ * What one invocation answers with:
+ *
+ * - a `ScriptedReply`, which the helper completes into a response;
+ * - a bare string, the same as `{ text }`;
+ * - a complete `NormalizedModelResponse`, returned as a copy with nothing
+ *   filled in or changed. Use it for what a `ScriptedReply` cannot say: a
+ *   `servedModel`, an `upstreamProvider`, a `requestId`, a
+ *   `providerSnapshot`, blocks with `providerMetadata`. A value counts as a
+ *   complete response when it has both a `message` and a `telemetry`
+ *   property.
+ */
+export type ScriptedAnswer = string | ScriptedReply | NormalizedModelResponse;
+
+/**
+ * One entry of a script: a `ScriptedAnswer`, or a function that builds one
+ * from the request, for a model that has to react to what it is shown.
+ * `call` is the zero-based index of the invocation. The function may be
+ * async, and may send stream events before it answers by calling
+ * `request.onStream?.(event)`, which is how the loop's `onModelStream` is
+ * exercised.
  */
 export type ScriptedReplyInput =
-  | string
-  | ScriptedReply
-  | ((request: ModelRequest, call: number) => string | ScriptedReply);
+  | ScriptedAnswer
+  | ((
+      request: ModelRequest,
+      call: number,
+    ) => ScriptedAnswer | Promise<ScriptedAnswer>);
 
 /** Options of `scriptedModel()`. */
 export interface ScriptedModelOptions {
@@ -144,6 +163,13 @@ export interface ScriptedModelOptions {
   usage?: TokenUsage;
   /** Latency of a reply that gives none. Default 0. */
   latencyMs?: number;
+  /**
+   * Whether `seen` records the context of each invocation. Default true.
+   * `seen` keeps a copy of every context for as long as the model object
+   * lives, which grows with the square of a long run; set false for a long
+   * script whose contexts no assertion reads. `seen` then stays empty.
+   */
+  recordSeen?: boolean;
 }
 
 /** A `ModelInvoker` that replays a script and records what it was asked. */
@@ -153,7 +179,9 @@ export interface ScriptedModel extends ModelInvoker {
    * at the time of the call. `seen.length` is the number of invocations so
    * far, including ones that threw. Arrays and plain objects are copied at
    * every depth; anything else a test put in a message (a function, a class
-   * instance) is kept as the same value, so recording never throws.
+   * instance) is kept as the same value, so recording never throws. It
+   * holds every context until the model object is dropped; with
+   * `recordSeen: false` it stays empty.
    */
   readonly seen: CanonicalMessage[][];
 }
@@ -204,9 +232,10 @@ function buildResponse(
 }
 
 /**
- * A `ModelInvoker` for tests and examples. `script` is the list of replies,
+ * A `ModelInvoker` for tests and examples. `script` is the list of entries,
  * one per invocation in order, or a single function called for every
- * invocation. Each reply becomes a complete `NormalizedModelResponse`:
+ * invocation. A `ScriptedReply` (or a string) becomes a complete
+ * `NormalizedModelResponse`:
  *
  * - `message.id` is `runtime.createId("msg")` and `message.createdAt` is
  *   `runtime.nowIso()`, taken in that order before any default tool call id;
@@ -215,11 +244,17 @@ function buildResponse(
  * - `stopReason`, `usage`, `latencyMs` and `costUsd` come from the reply or
  *   the defaults described on `ScriptedReply`.
  *
- * An invocation past the end of a list throws
- * `Error("model script exhausted")`, which the loop journals as a failed
- * model call like any other throw. Nothing is validated: a reply may be
- * deliberately malformed to exercise the loop's protocol checks. The abort
- * signal is ignored.
+ * An entry that is already a complete `NormalizedModelResponse`, or a
+ * function that returns one, is answered with a copy of it as it is: the
+ * helper takes no id from the runtime for it and fills nothing in.
+ *
+ * The script must have an entry for every invocation. One past the end of
+ * a list throws `Error("model script exhausted: the script has <n> entries
+ * and this is invocation <n + 1>")`, which the loop journals as a failed
+ * model call like any other throw and, without a retry hook, ends the loop
+ * call `failed`. A function script never runs out. Nothing is validated: a
+ * reply may be deliberately malformed to exercise the loop's protocol
+ * checks. The abort signal is ignored.
  *
  * ```ts
  * const runtime = fixedRuntime();
@@ -232,7 +267,10 @@ function buildResponse(
 export function scriptedModel(
   script:
     | ScriptedReplyInput[]
-    | ((request: ModelRequest, call: number) => string | ScriptedReply),
+    | ((
+        request: ModelRequest,
+        call: number,
+      ) => ScriptedAnswer | Promise<ScriptedAnswer>),
   options: ScriptedModelOptions = {},
 ): ScriptedModel {
   const runtime = options.runtime ?? defaultRuntime;
@@ -240,16 +278,24 @@ export function scriptedModel(
     usage: options.usage ?? { inputTokens: 0, outputTokens: 0 },
     latencyMs: options.latencyMs ?? 0,
   };
+  const recordSeen = options.recordSeen !== false;
   const seen: CanonicalMessage[][] = [];
+  let invocations = 0;
   return {
     seen,
     async invoke(request) {
-      const call = seen.length;
-      seen.push(deepCopy(request.context.messages));
+      const call = invocations;
+      invocations += 1;
+      if (recordSeen) seen.push(deepCopy(request.context.messages));
       const entry = typeof script === "function" ? script : script[call];
-      if (entry === undefined) throw new Error("model script exhausted");
+      if (entry === undefined) {
+        throw new Error(
+          `model script exhausted: the script has ${(script as unknown[]).length} entries and this is invocation ${call + 1}`,
+        );
+      }
       const resolved =
-        typeof entry === "function" ? entry(request, call) : entry;
+        typeof entry === "function" ? await entry(request, call) : entry;
+      if (isCompleteResponse(resolved)) return deepCopy(resolved);
       const reply: ScriptedReply =
         typeof resolved === "string" ? { text: resolved } : resolved;
       if (reply.throws !== undefined) {
@@ -260,6 +306,18 @@ export function scriptedModel(
       return buildResponse(reply, request, runtime, defaults);
     },
   };
+}
+
+/** A script entry that is a whole response and not a terse reply. */
+function isCompleteResponse(
+  value: ScriptedAnswer,
+): value is NormalizedModelResponse {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "message" in value &&
+    "telemetry" in value
+  );
 }
 
 /**

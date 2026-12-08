@@ -9,6 +9,8 @@ import {
   type ImmutableRunConfig,
   type JournalEvent,
   type ModelRequest,
+  type ModelStreamEvent,
+  type NormalizedModelResponse,
 } from "../src/index.js";
 import {
   FIXED_RUNTIME_NOW,
@@ -149,9 +151,118 @@ test("scriptedModel fills ids, timestamps and telemetry around a terse reply", a
   assert.equal((await model.invoke(request())).telemetry.stopReason, "length");
   // An empty reply is an assistant message with no content.
   assert.deepEqual((await model.invoke(request())).message.content, []);
-  await assert.rejects(model.invoke(request()), /model script exhausted/);
+  // A list has to cover every invocation: one past its end throws, and
+  // the error says how long the script was.
+  await assert.rejects(model.invoke(request()), {
+    name: "Error",
+    message:
+      "model script exhausted: the script has 5 entries and this is invocation 6",
+  });
   // Every invocation was recorded, including the one that found no reply.
   assert.equal(model.seen.length, 6);
+});
+
+test("a script entry can be a complete response, a function that returns one, or a function that streams", async () => {
+  const runtime = fixedRuntime();
+  const complete: NormalizedModelResponse = {
+    message: {
+      id: "msg-from-provider",
+      role: "assistant",
+      createdAt: "2026-02-02T00:00:00.000Z",
+      content: [
+        {
+          type: "text",
+          text: "served elsewhere",
+          providerMetadata: { raw: { type: "text", text: "served elsewhere" } },
+        },
+      ],
+    },
+    telemetry: {
+      provider: "openrouter",
+      model: "vendor/model",
+      servedModel: "vendor/model-2026-01",
+      upstreamProvider: "vendor-cloud",
+      requestId: "req_1",
+      latencyMs: 12,
+      stopReason: "end",
+      usage: { inputTokens: 3, outputTokens: 4 },
+      costUsd: 0.001,
+    },
+    providerSnapshot: { provider: "openrouter", raw: { id: "gen-1" } },
+  };
+  const streamed: ModelStreamEvent[] = [];
+  const model = scriptedModel(
+    [
+      complete,
+      async () => ({ ...complete, message: { ...complete.message, id: "b" } }),
+      (incoming) => {
+        incoming.onStream?.({ type: "text_delta", text: "str" });
+        incoming.onStream?.({ type: "text_delta", text: "eamed" });
+        return "streamed";
+      },
+      "terse",
+    ],
+    { runtime },
+  );
+  // A complete response is answered as it is: nothing filled in from the
+  // request's config or the runtime.
+  const first = await model.invoke(request());
+  assert.deepEqual(first, complete);
+  // A copy: editing what the loop got does not change the script entry.
+  assert.notEqual(first, complete);
+  first.message.content.length = 0;
+  assert.equal(complete.message.content.length, 1);
+  assert.equal((await model.invoke(request())).message.id, "b");
+  const third = await model.invoke(
+    request({ onStream: (event) => streamed.push(event) }),
+  );
+  assert.deepEqual(streamed, [
+    { type: "text_delta", text: "str" },
+    { type: "text_delta", text: "eamed" },
+  ]);
+  // The complete responses took no id from the runtime.
+  assert.equal(third.message.id, "msg_1");
+  assert.equal((await model.invoke(request())).message.id, "msg_2");
+
+  // Through the loop: the journal has the served model the script named.
+  const journal = new MemoryJournalStore(runtime);
+  await journal.append("served", userMessage("hi", { runtime }));
+  assert.deepEqual(
+    await runAgentLoop({
+      sessionId: "served",
+      config,
+      journal,
+      runtime,
+      model: scriptedModel([complete], { runtime }),
+      actions: {
+        async execute() {
+          throw new Error("no tools");
+        },
+      },
+    }),
+    { status: "completed", turns: 1 },
+  );
+  const completed = (await journal.read("served")).find(
+    (event) => event.type === "model.call.completed",
+  )!;
+  assert.deepEqual(
+    (completed.data as { telemetry: unknown }).telemetry,
+    complete.telemetry,
+  );
+});
+
+test("recordSeen: false keeps no copy of the contexts", async () => {
+  const model = scriptedModel(["one", "two"], {
+    runtime: fixedRuntime(),
+    recordSeen: false,
+  });
+  const text = async () =>
+    ((await model.invoke(request())).message.content[0] as { text: string })
+      .text;
+  // The script still advances one entry per invocation.
+  assert.deepEqual([await text(), await text()], ["one", "two"]);
+  assert.deepEqual(model.seen, []);
+  await assert.rejects(model.invoke(request()), /model script exhausted/);
 });
 
 test("scriptedModel takes defaults, exact content, a malformed call, and a thrown value", async () => {
