@@ -212,6 +212,92 @@ test("jsonl journal ignores and heals a torn tail line", async () => {
   }
 });
 
+test("jsonl journal keeps a whole last line that lost only its newline", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harness-unterminated-"));
+  try {
+    const store = new JsonlJournalStore(root);
+    const first = await store.append("cut", {
+      category: "trace",
+      type: "cut.one",
+      data: { index: 1 },
+    });
+    const second = await store.append("cut", {
+      category: "trace",
+      type: "cut.two",
+      data: { index: 2 },
+    });
+    const eventPath = join(
+      root,
+      createHash("sha256").update("cut", "utf8").digest("hex"),
+      "events.jsonl",
+    );
+    // A crash that persisted every byte of the last line but its newline.
+    const whole = await readFile(eventPath, "utf8");
+    assert.ok(whole.endsWith("}\n"));
+    await writeFile(eventPath, whole.slice(0, -1));
+
+    // The event is whole, so it is read; from a fresh store and from the
+    // one that wrote it, whose cached tail no longer matches the file.
+    for (const journal of [new JsonlJournalStore(root), store]) {
+      await writeFile(eventPath, whole.slice(0, -1));
+      assert.deepEqual(
+        (await journal.read("cut")).map((event) => event.id),
+        [first.id, second.id],
+      );
+      assert.equal((await journal.head("cut"))?.id, second.id);
+
+      // The next append must not run into the unterminated line: an event
+      // that was readable stays readable.
+      const third = await journal.append(
+        "cut",
+        { category: "trace", type: "cut.three", data: { index: 3 } },
+        { expectedHeadId: second.id },
+      );
+      assert.equal(third.sequence, 3);
+      assert.equal(third.parentId, second.id);
+      assert.deepEqual(
+        (await journal.read("cut")).map((event) => event.id),
+        [first.id, second.id, third.id],
+      );
+      const contents = await readFile(eventPath, "utf8");
+      assert.equal(contents, `${whole}${JSON.stringify(third)}\n`);
+      // The cached tail is right afterwards: one more append lands cleanly.
+      const fourth = await journal.append("cut", {
+        category: "trace",
+        type: "cut.four",
+        data: { index: 4 },
+      });
+      assert.equal(fourth.parentId, third.id);
+      assert.equal((await new JsonlJournalStore(root).read("cut")).length, 4);
+    }
+
+    // A first line with no newline is kept the same way.
+    const lonePath = join(
+      root,
+      createHash("sha256").update("lone", "utf8").digest("hex"),
+      "events.jsonl",
+    );
+    const only = await store.append("lone", {
+      category: "trace",
+      type: "lone.one",
+      data: {},
+    });
+    await writeFile(lonePath, JSON.stringify(only));
+    const next = await new JsonlJournalStore(root).append("lone", {
+      category: "trace",
+      type: "lone.two",
+      data: {},
+    });
+    assert.equal(next.parentId, only.id);
+    assert.deepEqual(
+      (await store.read("lone")).map((event) => event.id),
+      [only.id, next.id],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("jsonl journal still rejects interior corruption", async () => {
   const root = await mkdtemp(join(tmpdir(), "harness-corrupt-"));
   try {
