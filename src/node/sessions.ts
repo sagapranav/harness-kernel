@@ -18,9 +18,15 @@ import {
   type SessionListPage,
 } from "../sessions.js";
 import type { ImmutableRunConfig, SessionDescriptor } from "../protocol.js";
-import { storageKey } from "./storage-key.js";
+import { storageKey, temporaryKey } from "./storage-key.js";
 
-/** Immutable JSON descriptors/configs. Journals remain in the JournalStore. */
+/**
+ * Immutable JSON descriptors/configs. Journals remain in the JournalStore.
+ * Safe for several processes on one root: each value is written to a
+ * temporary file and linked into place, so a reader sees nothing or the
+ * whole value, a second identical write is a no-op, and a different value
+ * under the same id is refused.
+ */
 export class FileSessionCatalog implements SessionCatalog {
   constructor(
     readonly rootDirectory: string,
@@ -115,9 +121,8 @@ export class FileSessionCatalog implements SessionCatalog {
 
   private async writeOnce(path: string, value: unknown): Promise<void> {
     await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${storageKey(
+    const temporary = `${path}.${temporaryKey(
       this.runtime.createId("catalog"),
-      "temporary id",
     )}.tmp`;
     await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, {
       flag: "wx",

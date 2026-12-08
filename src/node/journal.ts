@@ -30,9 +30,31 @@ interface JournalTail {
  * One JSONL file per session. Writes are serialized per store instance and
  * synced before append resolves. A partial final line left by a crash
  * mid-write is ignored by reads and truncated before the next append;
- * corruption anywhere before the final line still fails loudly. Use one
- * instance per directory; distributed or multi-process writers require a
- * transactional JournalStore implementation.
+ * corruption anywhere before the final line still fails loudly.
+ *
+ * What is safe when several instances or processes share one root:
+ *
+ * - Writing different sessions at once. Each session is its own file, and
+ *   nothing is shared between them.
+ * - Reading any session while another process appends to it. `read()` and
+ *   `head()` return a whole, valid prefix; a line still being written is
+ *   left out.
+ * - Writing one session from several processes one after another: a worker
+ *   that picks up where an exited one stopped, or processes that take
+ *   turns. An append re-reads the file when its size is not what this
+ *   instance last left, and a stale `expectedHeadId` is refused with
+ *   `JournalConflictError`.
+ *
+ * What is not safe: two processes (or two instances in one process)
+ * appending to the same session at the same moment. Nothing prevents it,
+ * and `expectedHeadId` does not either, because the head is checked and the
+ * line is written in two steps. Both appends report success and both lines
+ * reach the disk with the same sequence number. From then on every
+ * `read()`, `head()` and `append()` of that session, from any process,
+ * throws `non-contiguous sequence at <event id>` until one of the two lines
+ * is removed by hand; other sessions are unaffected. Give each session one
+ * writer at a time, by a lease or a queue the host owns, or use a
+ * transactional JournalStore.
  */
 export class JsonlJournalStore implements JournalStore {
   private readonly queues = new Map<string, Promise<void>>();

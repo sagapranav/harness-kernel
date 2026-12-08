@@ -7,9 +7,14 @@ import {
   type ProjectionStore,
 } from "../projection.js";
 import { defaultRuntime, type RuntimeServices } from "../runtime.js";
-import { storageKey } from "./storage-key.js";
+import { storageKey, temporaryKey } from "./storage-key.js";
 
-/** Replaceable filesystem materialized views. Raw journals stay authoritative. */
+/**
+ * Replaceable filesystem materialized views. Raw journals stay authoritative.
+ * Safe for several processes on one root: a snapshot is replaced whole by a
+ * rename, so a reader sees the old one or the new one, and when two
+ * processes save the same projection the last replacement wins.
+ */
 export class FileProjectionStore implements ProjectionStore {
   constructor(
     readonly rootDirectory: string,
@@ -42,9 +47,8 @@ export class FileProjectionStore implements ProjectionStore {
       stableSnapshot.version,
     );
     await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${storageKey(
+    const temporary = `${path}.${temporaryKey(
       this.runtime.createId("projection"),
-      "temporary id",
     )}.tmp`;
     await writeFile(temporary, `${JSON.stringify(stableSnapshot, null, 2)}\n`, {
       flag: "wx",
