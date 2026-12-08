@@ -8,17 +8,18 @@ import {
   MemoryMailboxStore,
   canonicalJson,
   defaultRuntime,
-  messageEvent,
+  fixedRuntime,
   runAgentLoop,
+  scriptedModel,
+  userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
   type ImmutableRunConfig,
   type JournalEvent,
   type JournalStore,
   type LoopOutcome,
-  type ModelInvoker,
-  type ModelStopReason,
   type RuntimeServices,
+  type ScriptedReplyInput,
 } from "../src/index.js";
 import { JsonlJournalStore } from "../src/node.js";
 
@@ -35,15 +36,6 @@ import { JsonlJournalStore } from "../src/node.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
-function fixedRuntime(): RuntimeServices {
-  let counter = 0;
-  return {
-    createId: (prefix) => `${prefix ?? "id"}_${(counter += 1)}`,
-    nowIso: () => NOW,
-    sha256: defaultRuntime.sha256,
-  };
-}
-
 function config(version = 1): ImmutableRunConfig {
   return {
     id: "golden-config",
@@ -58,48 +50,8 @@ function config(version = 1): ImmutableRunConfig {
   };
 }
 
-interface Step {
-  calls?: Array<{ id: string; name: string }>;
-  text?: string;
-  stop?: ModelStopReason;
-  throws?: string;
-}
-
-function scriptedModel(runtime: RuntimeServices, steps: Step[]): ModelInvoker {
-  let call = 0;
-  return {
-    async invoke() {
-      const step = steps[call];
-      call += 1;
-      if (step === undefined) throw new Error("model script exhausted");
-      if (step.throws !== undefined) throw new Error(step.throws);
-      return {
-        message: {
-          id: runtime.createId("msg"),
-          role: "assistant",
-          createdAt: runtime.nowIso(),
-          content:
-            step.calls === undefined
-              ? [{ type: "text", text: step.text ?? "done" }]
-              : step.calls.map((entry) => ({
-                  type: "tool_call" as const,
-                  id: entry.id,
-                  name: entry.name,
-                  input: {},
-                })),
-        },
-        telemetry: {
-          provider: "test",
-          model: "test-model",
-          latencyMs: 1,
-          stopReason:
-            step.stop ?? (step.calls === undefined ? "end" : "tool_use"),
-          usage: { inputTokens: 10, outputTokens: 2 },
-        },
-      };
-    },
-  };
-}
+/** Latency and usage every scripted reply reports unless it says otherwise. */
+const TELEMETRY = { latencyMs: 1, usage: { inputTokens: 10, outputTokens: 2 } };
 
 const succeeding: ActionExecutor = {
   async execute(invocation) {
@@ -111,20 +63,14 @@ const succeeding: ActionExecutor = {
   },
 };
 
-function userEvent(runtime: RuntimeServices, text: string) {
-  return messageEvent({
-    id: runtime.createId("msg"),
-    role: "user",
-    createdAt: runtime.nowIso(),
-    content: [{ type: "text", text }],
-  });
-}
-
 interface Scenario {
   runtime: RuntimeServices;
   journal: JournalStore;
   sessionId: string;
-  run(steps: Step[], extra?: Partial<AgentLoopOptions>): Promise<LoopOutcome>;
+  run(
+    steps: ScriptedReplyInput[],
+    extra?: Partial<AgentLoopOptions>,
+  ): Promise<LoopOutcome>;
 }
 
 async function digestOf(
@@ -135,7 +81,7 @@ async function digestOf(
 ): Promise<{ digest: string; outcomes: LoopOutcome[]; types: string[] }> {
   const runtime = fixedRuntime();
   const journal = makeJournal(runtime);
-  await journal.append(sessionId, userEvent(runtime, "begin"));
+  await journal.append(sessionId, userMessage("begin", runtime));
   const outcomes = await body({
     runtime,
     journal,
@@ -145,7 +91,7 @@ async function digestOf(
         sessionId,
         config: config(),
         journal,
-        model: scriptedModel(runtime, steps),
+        model: scriptedModel(steps, { runtime, ...TELEMETRY }),
         actions: succeeding,
         runtime,
         ...extra,
@@ -162,9 +108,12 @@ test("default journal: a thrown model call that is retried", async () => {
   const { digest, outcomes, types } = await digestOf(
     "golden-retry",
     async ({ run }) => [
-      await run([{ throws: "connection reset" }, { throws: "timeout" }, {}], {
-        modelRetryDelayMs: () => 0,
-      }),
+      await run(
+        [{ throws: "connection reset" }, { throws: "timeout" }, "done"],
+        {
+          modelRetryDelayMs: () => 0,
+        },
+      ),
       // Without a retry hook the first throw ends the run.
       await run([{ throws: "connection reset" }]),
     ],
@@ -199,7 +148,7 @@ test("default journal: a response rejected as a protocol error", async () => {
     async ({ run }) => [
       await run([
         {
-          calls: [
+          toolCalls: [
             { id: "same", name: "alpha" },
             { id: "same", name: "beta" },
           ],
@@ -227,9 +176,11 @@ test("default journal: an answer that stops at the output limit", async () => {
   const { digest, outcomes, types } = await digestOf(
     "golden-length",
     async ({ run, journal, runtime, sessionId }) => {
-      const first = await run([{ text: "a long answer that", stop: "length" }]);
+      const first = await run([
+        { text: "a long answer that", stopReason: "length" },
+      ]);
       // The host's own reply after the checkpoint, and a plain end.
-      await journal.append(sessionId, userEvent(runtime, "go on"));
+      await journal.append(sessionId, userMessage("go on", runtime));
       return [first, await run([{ text: "ends here" }])];
     },
   );
@@ -272,7 +223,7 @@ test("default journal: a failed receipt and an executor that throws", async () =
       await run(
         [
           {
-            calls: [
+            toolCalls: [
               { id: "call-a", name: "alpha" },
               { id: "call-b", name: "beta" },
             ],
@@ -311,11 +262,14 @@ test("default journal: a shouldCheckpoint checkpoint and its continuation", asyn
     "golden-checkpoint",
     async ({ run }) => {
       let boundaries = 0;
-      const first = await run([{ calls: [{ id: "call-a", name: "alpha" }] }], {
-        // The first boundary passes; the second asks for a checkpoint.
-        shouldCheckpoint: () =>
-          (boundaries += 1) > 1 ? "host deadline approaching" : null,
-      });
+      const first = await run(
+        [{ toolCalls: [{ id: "call-a", name: "alpha" }] }],
+        {
+          // The first boundary passes; the second asks for a checkpoint.
+          shouldCheckpoint: () =>
+            (boundaries += 1) > 1 ? "host deadline approaching" : null,
+        },
+      );
       return [first, await run([{ text: "done" }])];
     },
   );
@@ -366,7 +320,7 @@ test("default journal: mail delivered at a turn boundary and after a final answe
       };
       return [
         await run(
-          [{ calls: [{ id: "call-a", name: "alpha" }] }, { text: "done" }],
+          [{ toolCalls: [{ id: "call-a", name: "alpha" }] }, { text: "done" }],
           { mailbox, actions },
         ),
       ];
@@ -398,7 +352,7 @@ test("default journal: the file journal writes the events the memory journal doe
   const body = async ({ run }: Scenario): Promise<LoopOutcome[]> => [
     await run([
       {
-        calls: [
+        toolCalls: [
           { id: "call-a", name: "alpha" },
           { id: "call-b", name: "beta" },
         ],

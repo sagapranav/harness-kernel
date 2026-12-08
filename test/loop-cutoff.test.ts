@@ -6,7 +6,7 @@ import {
   MemoryMailboxStore,
   ProviderEncodingError,
   createChatCompletionStreamAccumulator,
-  defaultRuntime,
+  fixedRuntime,
   foldProjection,
   fromOpenAIChatCompletion,
   inspectActionState,
@@ -46,16 +46,6 @@ const PARSE_ERROR = (() => {
   }
   throw new Error("RAW must not parse");
 })();
-
-/** Counter ids and a fixed clock make every journal reproducible. */
-function fixedRuntime(): RuntimeServices {
-  let counter = 0;
-  return {
-    createId: (prefix) => `${prefix ?? "id"}_${(counter += 1)}`,
-    nowIso: () => NOW,
-    sha256: defaultRuntime.sha256,
-  };
-}
 
 function runConfig(): ImmutableRunConfig {
   return {

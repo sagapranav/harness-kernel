@@ -13,6 +13,7 @@ import {
   compareFingerprints,
   defaultRuntime,
   fingerprintContext,
+  fixedRuntime,
   foldProjection,
   inspectActionState,
   measureBudgetUsage,
@@ -20,7 +21,9 @@ import {
   messageEvent,
   projectContext,
   runAgentLoop,
+  scriptedModel as kernelScriptedModel,
   telemetryProjection,
+  userMessage,
   type ActionAuthorization,
   type ActionExecutor,
   type ActionInvocation,
@@ -30,22 +33,16 @@ import {
   type ImmutableRunConfig,
   type JournalEvent,
   type JournalStore,
-  type ModelInvoker,
   type RuntimeServices,
+  type ScriptedModel,
   type ToolResultBlock,
 } from "../src/index.js";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
-/** Counter ids and a fixed clock make every journal reproducible. */
-function fixedRuntime(): RuntimeServices {
-  let counter = 0;
-  return {
-    createId: (prefix) => `${prefix ?? "id"}_${(counter += 1)}`,
-    nowIso: () => NOW,
-    sha256: defaultRuntime.sha256,
-  };
-}
+// `fixedRuntime()` (counter ids, a fixed clock) and the scripted model come
+// from the kernel's own `testing` module, so the helpers adopters are
+// pointed at are the ones these contract tests run on.
 
 function runConfig(
   overrides: Partial<ImmutableRunConfig> = {},
@@ -76,47 +73,26 @@ interface Step {
 }
 
 /** Replays a fixed script and records the context each call was shown. */
-function scriptedModel(
-  runtime: RuntimeServices,
-  steps: Step[],
-): ModelInvoker & { seen: CanonicalMessage[][] } {
-  const seen: CanonicalMessage[][] = [];
-  return {
-    seen,
-    async invoke(request) {
-      const step = steps[seen.length];
-      seen.push(structuredClone(request.context.messages));
-      if (step === undefined) throw new Error("model script exhausted");
-      if (step.throws !== undefined) throw new Error(step.throws);
-      return {
-        message: {
-          id: runtime.createId("msg"),
-          role: "assistant",
-          createdAt: runtime.nowIso(),
-          content:
-            step.calls === undefined
-              ? [{ type: "text", text: step.text ?? "done" }]
-              : step.calls.map((call) => ({
-                  type: "tool_call" as const,
-                  id: call.id,
-                  name: call.name,
-                  input: {},
-                })),
-        },
-        telemetry: {
-          provider: "test",
-          model: "test-model",
-          latencyMs: step.latencyMs ?? 1,
-          stopReason: step.calls === undefined ? "end" : "tool_use",
-          usage: {
-            inputTokens: step.inputTokens ?? 10,
-            outputTokens: step.outputTokens ?? 2,
-          },
-          ...(step.costUsd === undefined ? {} : { costUsd: step.costUsd }),
-        },
-      };
-    },
-  };
+function scriptedModel(runtime: RuntimeServices, steps: Step[]): ScriptedModel {
+  return kernelScriptedModel(
+    steps.map((step) => ({
+      ...(step.calls === undefined
+        ? { text: step.text ?? "done" }
+        : { toolCalls: step.calls }),
+      ...(step.throws === undefined ? {} : { throws: step.throws }),
+      ...(step.costUsd === undefined ? {} : { costUsd: step.costUsd }),
+      ...(step.latencyMs === undefined ? {} : { latencyMs: step.latencyMs }),
+      usage: {
+        ...(step.inputTokens === undefined
+          ? {}
+          : { inputTokens: step.inputTokens }),
+        ...(step.outputTokens === undefined
+          ? {}
+          : { outputTokens: step.outputTokens }),
+      },
+    })),
+    { runtime, latencyMs: 1, usage: { inputTokens: 10, outputTokens: 2 } },
+  );
 }
 
 function recordingExecutor(): ActionExecutor & { ran: ActionInvocation[] } {
@@ -135,12 +111,7 @@ function recordingExecutor(): ActionExecutor & { ran: ActionInvocation[] } {
 }
 
 function userEvent(runtime: RuntimeServices, text: string) {
-  return messageEvent({
-    id: runtime.createId("msg"),
-    role: "user",
-    createdAt: runtime.nowIso(),
-    content: [{ type: "text", text }],
-  });
+  return userMessage(text, runtime);
 }
 
 function ofType(events: JournalEvent[], type: string): JournalEvent[] {
