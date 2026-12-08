@@ -585,6 +585,37 @@ export type LoopOutcome =
        */
       heldCalls?: HeldCall[];
     }
-  | { status: "failed"; turns: number; error: string }
+  | {
+      status: "failed";
+      turns: number;
+      /**
+       * Why the loop call failed. The outcome does not name a model call.
+       * When a model call is what failed, its `model.call.completed` is the
+       * nearest one before this outcome's `run.completed` event, in one of
+       * three arrangements:
+       *
+       * - the invocation threw and was not retried: that event comes
+       *   directly before `run.completed`, and its `error` equals this one;
+       * - the response was rejected: that event, then
+       *   `model.protocol.error`, then `run.completed`; both events carry
+       *   this `error`;
+       * - the response ended with stop reason `error` or `content_filter`:
+       *   that event (no `error`, the stop reason in its `telemetry`), then
+       *   the assistant message, then `run.completed`. `error` is `provider
+       *   returned an error termination` or `provider refused or filtered
+       *   the response`.
+       *
+       * Any other `error` is not a model call's. A guard that failed names
+       * its option first (`authorizeAction ...`,
+       * `recoverMalformedToolCalls.message ...`,
+       * `continueAfterOutputLimit.message ...`), and `budget.maxCostUsd
+       * cannot be enforced: the cost of model call <event id> is unknown
+       * (...)` names the event whose cost is missing. An outcome with
+       * `turns: 0` was reached before this loop call made a model call of
+       * its own: by crash repair, or by a check made before the first
+       * turn.
+       */
+      error: string;
+    }
   | { status: "cancelled"; turns: number }
   | { status: "limited"; turns: number; limit: number; kind?: LoopLimitKind };

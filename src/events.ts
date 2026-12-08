@@ -580,6 +580,11 @@ void COVERS_EVERY_EVENT_TYPE;
  * a later kernel version are ignored, so an event from a newer writer still
  * reads.
  *
+ * It takes one call per type. `JournalEvent` is open on `type` and `data`,
+ * so `switch (event.type)` does not narrow `event.data` in a `case`; call
+ * `eventData(event, <that type>)` inside the case, or instead of the
+ * switch, to get the typed and checked data.
+ *
  * ```ts
  * const done = eventData(event, EVENT_TYPES.runCompleted);
  * if (done !== null && done.outcome.status === "limited") { … }

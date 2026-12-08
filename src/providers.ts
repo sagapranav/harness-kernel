@@ -78,6 +78,13 @@ export interface ProviderEncodeOptions {
    * sees a well-formed call and the tool result that answers it. Use it
    * with the loop's `recoverMalformedToolCalls`, which journals such calls
    * and gives each an error result.
+   *
+   * `"encode"` sends the whole unparsed text, as `{ raw }`, with every
+   * later request for as long as the message is in the context: a call cut
+   * off after thousands of tokens of arguments costs those tokens again on
+   * each turn. The encoders do not shorten it. A host that wants it smaller
+   * rewrites the call's `input` in the messages it passes to the encoder
+   * (a truncated `raw`, or `{}`), leaving the journal as it is.
    */
   malformedToolCalls?: "throw" | "encode";
 }

@@ -494,6 +494,90 @@ test("the `aborted` and `content_filter` stop reasons end the run cancelled and 
   );
 });
 
+test("the model call a failed run ended on is the nearest model.call.completed before its outcome", async () => {
+  // The three arrangements the `failed` outcome documents. The outcome
+  // names no event, so this is how a reader finds the call.
+  const tail = async (h: Awaited<ReturnType<typeof harness>>) =>
+    (await h.events()).slice(-4).map((event) => ({
+      type: event.type,
+      error: (event.data as { error?: string }).error,
+      stopReason: (event.data as { telemetry?: { stopReason?: string } })
+        .telemetry?.stopReason,
+    }));
+
+  // The invocation threw and was not retried.
+  const thrown = await harness("failed-thrown");
+  const first = await thrown.run([{ throws: "socket closed" }]);
+  assert.deepEqual(first, {
+    status: "failed",
+    turns: 1,
+    error: "socket closed",
+  });
+  assert.deepEqual((await tail(thrown)).slice(-2), [
+    {
+      type: "model.call.completed",
+      error: "socket closed",
+      stopReason: "error",
+    },
+    { type: "run.completed", error: undefined, stopReason: undefined },
+  ]);
+
+  // The response was rejected.
+  const rejected = await harness("failed-rejected");
+  const second = await rejected.run([
+    { toolCalls: [{ id: "c", name: "alpha", inputParseError: "bad" }] },
+  ]);
+  assert.equal(second.status, "failed");
+  const problem = second.status === "failed" ? second.error : "";
+  assert.deepEqual((await tail(rejected)).slice(-3), [
+    { type: "model.call.completed", error: problem, stopReason: "error" },
+    { type: "model.protocol.error", error: problem, stopReason: undefined },
+    { type: "run.completed", error: undefined, stopReason: undefined },
+  ]);
+
+  // The response ended with a stop reason that fails the run.
+  const filtered = await harness("failed-filtered");
+  const third = await filtered.run([
+    { text: "partial", stopReason: "content_filter" },
+  ]);
+  assert.deepEqual(third, {
+    status: "failed",
+    turns: 1,
+    error: "provider refused or filtered the response",
+  });
+  assert.deepEqual((await tail(filtered)).slice(-3), [
+    {
+      type: "model.call.completed",
+      error: undefined,
+      stopReason: "content_filter",
+    },
+    { type: "message.appended", error: undefined, stopReason: undefined },
+    { type: "run.completed", error: undefined, stopReason: undefined },
+  ]);
+
+  // A guard that failed is not a model call's failure: the nearest
+  // completion has no error and an ordinary stop reason.
+  const guarded = await harness("failed-guard");
+  const fourth = await guarded.run(
+    [{ toolCalls: [{ id: "c", name: "alpha" }] }],
+    {
+      authorizeAction: async () => {
+        throw new Error("policy service down");
+      },
+    },
+  );
+  assert.equal(fourth.status, "failed");
+  assert.match(
+    fourth.status === "failed" ? fourth.error : "",
+    /^authorizeAction failed for tool call c \(alpha\): policy service down$/,
+  );
+  assert.deepEqual((await tail(guarded)).slice(-3), [
+    { type: "model.call.completed", error: undefined, stopReason: "tool_use" },
+    { type: "message.appended", error: undefined, stopReason: undefined },
+    { type: "run.completed", error: undefined, stopReason: undefined },
+  ]);
+});
+
 test("a reply with no content leaves a session that every encoder can still send", async () => {
   // What an invoker returns for a call aborted before any output, and what
   // some providers return for an `end` with nothing in it.
