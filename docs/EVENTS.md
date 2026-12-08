@@ -40,8 +40,40 @@ Every event is a `JournalEvent`:
 | `data`           | `object`                            | The fields of this event type, as plain JSON                              |
 
 `JournalEvent` is generic over `data` and defaults to
-`Record<string, unknown>`, so a reader narrows `event.data` after checking
-`event.type`.
+`Record<string, unknown>`. To read the data of a kernel event with its type,
+use `eventData()`.
+
+### Reading event data
+
+`eventData(event, type)` returns the event's data typed for that event type,
+or `null` when the event is of another type or its data does not have that
+type's required fields:
+
+```ts
+import {
+  EVENT_TYPES,
+  eventData,
+  type JournalEvent,
+} from "@sagapranav/harness-kernel";
+
+/** The approval key of every tool call the gate has asked about. */
+export function requestedApprovalKeys(events: JournalEvent[]): string[] {
+  const keys: string[] = [];
+  for (const event of events) {
+    const data = eventData(event, EVENT_TYPES.authorizationRequested);
+    if (data?.idempotencyKey !== undefined) keys.push(data.idempotencyKey);
+  }
+  return keys;
+}
+```
+
+The check is shallow: required fields and their kinds, with extra fields
+ignored. It never throws, and it returns the event's own data object, not a
+copy. Each event's data type is exported under the event's name:
+`RunCompletedData` for `run.completed`, `ModelCallStartedData` for
+`model.call.started`, and so on; `KernelEventDataMap` maps every type string
+to its data type ([API.md](API.md#events)). `eventData()` is exported from
+the root and from the `/events` subpath.
 
 ### How events chain
 
@@ -196,10 +228,20 @@ config and is not journaled as a message.
 Every `tool` result in the table except `succeeded` has `isError: true`.
 `stopReason` is omitted when the journal does not record one. The last two
 rows are written only under the loop options `recoverMalformedToolCalls` and
-`continueAfterOutputLimit` ([LOOP.md](LOOP.md)); `denied` and
-`awaiting_authorization` only under the gate ([GUARDS.md](GUARDS.md)). The
-string `awaiting_authorization` is exported as
-`AWAITING_AUTHORIZATION_STATUS`.
+`continueAfterOutputLimit` ([CUTOFF.md](CUTOFF.md)); `denied` and
+`awaiting_authorization` only under the gate ([GUARDS.md](GUARDS.md)).
+
+The strings are exported, so a reader need not spell them:
+
+| Constant                           | Value                       |
+| ---------------------------------- | --------------------------- |
+| `DENIED_STATUS`                    | `denied`                    |
+| `AWAITING_AUTHORIZATION_STATUS`    | `awaiting_authorization`    |
+| `MALFORMED_CALL_STATUS`            | `malformed_call`            |
+| `OUTPUT_LIMIT_CONTINUATION_STATUS` | `output_limit_continuation` |
+
+`LoopMessageStatus` is the type of every value in the table: the four
+receipt statuses and these four.
 
 A placeholder is not the call's result. When the answer arrives, the journal
 keeps both messages and `projectContext()` shows the answer in the
@@ -287,6 +329,7 @@ ID or version:
 | `error`             | `string`, optional                 | Set when the call threw or its response was rejected                   |
 | `providerSnapshot`  | `object`, optional                 | `{ provider, raw?, rawArtifact? }`: the provider's exact response      |
 | `responseTelemetry` | `ModelTelemetry \| null`, optional | With a `budget`, on a rejected response: its real telemetry, or `null` |
+| `failure`           | `ModelCallFailure`, optional       | On a call that threw a `ModelCallError`: what the error carried        |
 
 The event has three forms:
 
@@ -295,6 +338,22 @@ The event has three forms:
 | Accepted response | absent  | As the invoker returned | The assistant `message.appended`             |
 | Call that threw   | set     | Zero placeholder        | A retry, or `run.completed` with `failed`    |
 | Rejected response | set     | Zero placeholder        | `model.protocol.error`, then `run.completed` |
+
+`failure` is present only on the second form, and only when the invoker
+threw a `ModelCallError`
+([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)):
+
+| `failure` field | Type                     | Meaning                                                              |
+| --------------- | ------------------------ | -------------------------------------------------------------------- |
+| `detail`        | any JSON, optional       | What the host recorded about the failure                             |
+| `latencyMs`     | `number`, optional       | How long the call ran before it failed                               |
+| `telemetry`     | partial `ModelTelemetry` | What the provider reported before the failure; any subset, optional  |
+| `invalid`       | `string[]`, optional     | One sentence per field the error carried that could not be journaled |
+
+An error that carried nothing journals `failure: {}`. A cost in
+`failure.telemetry.costUsd` and tokens in `failure.telemetry.usage` are
+counted by the budget and by the telemetry summary
+([TELEMETRY.md](TELEMETRY.md#cost)).
 
 The zero placeholder is the config's provider and model, `latencyMs: 0`,
 `usage: { inputTokens: 0, outputTokens: 0 }`, and `stopReason: "error"`. A
@@ -418,7 +477,8 @@ have happened, so the host checks before anything is retried. `succeeded` and
 `failed` are terminal. When the executor throws, or returns a receipt that
 fails validation, the loop writes a `failed` receipt itself with the error
 text as content and `metadata: { thrown: true }`. What a host does with
-`pending` and `unknown` is in [LOOP.md](LOOP.md#resuming).
+`pending` and `unknown` is in
+[MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#receipt-statuses).
 
 ### Tool call identity
 
@@ -440,6 +500,46 @@ call's result. `inspectActionState()`, crash recovery, and `projectContext()`
 apply these rules: the context keeps the latest result per issuance, so one
 turn's result never replaces another turn's.
 
+#### Pairing calls with their facts
+
+`projectToolCalls(events)` applies the two rules for a reader. It returns one
+`ToolCallFacts` for each tool call the journal's assistant messages issued,
+in journal order and then block order, with everything the journal records
+about that call:
+
+| Field                               | Meaning                                                                |
+| ----------------------------------- | ---------------------------------------------------------------------- |
+| `callId`, `messageEventId`          | Together they identify the call; the pair is unique in a journal       |
+| `messageId`, `turnId`               | The assistant message that issued it, and its turn                     |
+| `ordinal`                           | 1 for the first use of this call ID in the journal, 2 for the second   |
+| `call`, `malformed`                 | The `tool_call` block, and whether it has `inputParseError`            |
+| `stopReason`                        | Stop reason of the reply that issued it, or `null`                     |
+| `idempotencyKey`                    | The key the gate and the executor see for this call                    |
+| `decisions`, `requests`             | Its `authorization.decided` and `authorization.requested` events       |
+| `openRequestEventId`                | The request it is waiting on, or `null`                                |
+| `started`, `completions`, `receipt` | Its `action.started`, every `action.completed`, and the latest receipt |
+| `denied`                            | Whether the gate denied it; a denial is final                          |
+| `results`, `result`                 | Every tool result, and the latest one that is not a placeholder        |
+| `status`                            | One word for where the call stands (next table)                        |
+
+| `status`                 | The call                                                                               |
+| ------------------------ | -------------------------------------------------------------------------------------- |
+| `unstarted`              | Was issued and nothing else is recorded; the next loop call runs or answers it         |
+| `awaiting_authorization` | Is held: the gate's latest answer is `ask`, or a request is open. It has not run       |
+| `denied`                 | Was denied by the gate. `result` is `null` only if a crash came before the denial text |
+| `malformed`              | Had unparsable arguments and got the `malformed_call` result. It never ran             |
+| `started`                | Has `action.started` and no receipt. The effect may have happened: reconcile it        |
+| `succeeded`, `failed`    | Has a final receipt with that status                                                   |
+| `pending`, `unknown`     | Has a receipt with that status and waits for reconciliation                            |
+| `answered`               | Has a tool result and no action or denial: written by the host or an importer          |
+
+A malformed call that has no result yet is `unstarted` with `malformed:
+true`. An executor that threw shows as `failed`. The function is pure and
+the loop does not call it. Pass it a whole journal, not a slice: the n-th
+use of a call ID is counted from the start. The objects it returns are the
+events' own, not copies, and an action whose call ID no message issued has
+no entry.
+
 ## Authorization and budget
 
 [GUARDS.md](GUARDS.md) explains the authorization gate and the budget. Their
@@ -451,15 +551,16 @@ One per call of the `authorizeAction` hook, with the tool call's `turnId`.
 Nothing is written for a hook that throws or returns an invalid decision;
 that loop call ends `failed`.
 
-| Field          | Type                         | Meaning                                                                    |
-| -------------- | ---------------------------- | -------------------------------------------------------------------------- |
-| `callId`       | `string`                     | The tool call's ID                                                         |
-| `toolName`     | `string`                     | The tool call's name                                                       |
-| `invocationId` | `string`                     | The invocation shown to the hook; `action.started` reuses it only on allow |
-| `decision`     | `"allow" \| "deny" \| "ask"` | What the hook returned                                                     |
-| `reason`       | `string`, optional           | As returned; always present for `deny`                                     |
-| `grant`        | `string`, optional           | `allow` only; copied to `invocation.authorityGrant`                        |
-| `request`      | `object`, optional           | `ask` only; the host's approval payload                                    |
+| Field            | Type                         | Meaning                                                                    |
+| ---------------- | ---------------------------- | -------------------------------------------------------------------------- |
+| `callId`         | `string`                     | The tool call's ID                                                         |
+| `toolName`       | `string`                     | The tool call's name                                                       |
+| `invocationId`   | `string`                     | The invocation shown to the hook; `action.started` reuses it only on allow |
+| `idempotencyKey` | `string`, optional           | The key to file an approval under; absent in journals written before 0.3.2 |
+| `decision`       | `"allow" \| "deny" \| "ask"` | What the hook returned                                                     |
+| `reason`         | `string`, optional           | As returned; always present for `deny`                                     |
+| `grant`          | `string`, optional           | `allow` only; copied to `invocation.authorityGrant`                        |
+| `request`        | `object`, optional           | `ask` only; the host's approval payload                                    |
 
 ### `authorization.requested`
 
@@ -468,13 +569,14 @@ Written once per held call, straight after the `ask` decision. A repeated
 ends when a later `authorization.decided` for the same call says `allow` or
 `deny`.
 
-| Field             | Type               | Meaning                                      |
-| ----------------- | ------------------ | -------------------------------------------- |
-| `callId`          | `string`           | The held tool call's ID                      |
-| `toolName`        | `string`           | The held tool call's name                    |
-| `decisionEventId` | `string`           | The `authorization.decided` event that asked |
-| `reason`          | `string`, optional | As returned by the hook                      |
-| `request`         | `object`, optional | As returned by the hook                      |
+| Field             | Type               | Meaning                                                                     |
+| ----------------- | ------------------ | --------------------------------------------------------------------------- |
+| `callId`          | `string`           | The held tool call's ID                                                     |
+| `toolName`        | `string`           | The held tool call's name                                                   |
+| `idempotencyKey`  | `string`, optional | The key to file the approval under; absent in journals written before 0.3.2 |
+| `decisionEventId` | `string`           | The `authorization.decided` event that asked                                |
+| `reason`          | `string`, optional | As returned by the hook                                                     |
+| `request`         | `object`, optional | As returned by the hook                                                     |
 
 ### `budget.exceeded`
 
@@ -586,9 +688,15 @@ call that checkpointed, failed, or hit a limit writes it too. Check
 | `reason`             | `string`          | `checkpointed`                                | Why the loop stopped, in words                                   |
 | `awaiting`           | `"authorization"` | `checkpointed`, when the gate holds calls     | What the session is waiting for                                  |
 | `heldCallIds`        | `string[]`        | With `awaiting`                               | The held tool call IDs                                           |
+| `heldCalls`          | `HeldCall[]`      | With `awaiting`                               | The same calls, in the same order, each with its approval key    |
 | `error`              | `string`          | `failed`                                      | What went wrong                                                  |
 | `limit`              | `number`          | `limited`                                     | The bound that was reached                                       |
 | `kind`               | `LoopLimitKind`   | `limited`, see below                          | Which bound                                                      |
+
+A `HeldCall` is `{ callId, idempotencyKey, requestEventId }`: the tool call's
+ID, the key to file its approval under ([GUARDS.md](GUARDS.md)), and its
+`authorization.requested` event. An outcome journaled before version 0.3.2
+has `heldCallIds` only.
 
 `kind` is `cost`, `tokens`, `actions`, or `model_calls` for a budget bound
 (a `budget.exceeded` event precedes the outcome), `malformed_tool_calls` or
@@ -600,6 +708,7 @@ with no `kind` is a turn limit. A `completed` outcome without
 ```ts
 import {
   EVENT_TYPES,
+  eventData,
   type JournalEvent,
   type LoopOutcome,
 } from "@sagapranav/harness-kernel";
@@ -609,9 +718,8 @@ export function lastOutcome(events: JournalEvent[]): LoopOutcome | null {
   const last = events
     .filter((event) => event.type === EVENT_TYPES.runCompleted)
     .at(-1);
-  return last === undefined
-    ? null
-    : (last.data as { outcome: LoopOutcome }).outcome;
+  if (last === undefined) return null;
+  return eventData(last, EVENT_TYPES.runCompleted)?.outcome ?? null;
 }
 ```
 

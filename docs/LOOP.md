@@ -24,7 +24,8 @@ terms used here.
 4. **Compute the context**: the messages the model will see, from the journal
    or from your `project` hook.
 5. **Call the model.** Append `model.call.started` and call your invoker. If
-   it throws, journal the failure and consult `modelRetryDelayMs`.
+   it throws, journal the failure and consult `modelRetryDelayMs`; the
+   `budget` is checked again before a retry.
 6. **Journal the reply.** Validate it, then append `model.call.completed` and
    the assistant message.
 7. **No tool calls: end by stop reason.** `end` returns `completed`; the
@@ -68,15 +69,12 @@ here are stand-ins that you replace.
 ```ts
 import {
   SessionManager,
-  createId,
   createMemoryStorage,
-  messageEvent,
-  nowIso,
   runAgentLoop,
   type ActionExecutor,
   type ImmutableRunConfig,
-  type ModelInvoker,
 } from "@sagapranav/harness-kernel";
+import { scriptedModel, userMessage } from "@sagapranav/harness-kernel/testing";
 
 const storage = createMemoryStorage();
 const sessions = new SessionManager(storage.journal, storage.sessions);
@@ -84,32 +82,14 @@ const sessions = new SessionManager(storage.journal, storage.sessions);
 const config: ImmutableRunConfig = {
   id: "assistant-v1",
   version: 1,
-  createdAt: nowIso(),
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "example", model: "example-model" },
   systemPrompt: "You are a helpful assistant.",
   tools: [],
 };
 
-// Stand-in for a provider call: always answers "Hello."
-const model: ModelInvoker = {
-  async invoke() {
-    return {
-      message: {
-        id: createId("msg"),
-        role: "assistant",
-        createdAt: nowIso(),
-        content: [{ type: "text", text: "Hello." }],
-      },
-      telemetry: {
-        provider: "example",
-        model: "example-model",
-        latencyMs: 0,
-        stopReason: "end",
-        usage: { inputTokens: 0, outputTokens: 0 },
-      },
-    };
-  },
-};
+// Stand-in for a provider call: one scripted reply.
+const model = scriptedModel(["Hello."]);
 
 // Stand-in for your tools: refuses every tool call.
 const actions: ActionExecutor = {
@@ -123,15 +103,7 @@ const actions: ActionExecutor = {
 };
 
 const session = await sessions.create(config);
-await storage.journal.append(
-  session.id,
-  messageEvent({
-    id: createId("msg"),
-    role: "user",
-    createdAt: nowIso(),
-    content: [{ type: "text", text: "Say hello." }],
-  }),
-);
+await storage.journal.append(session.id, userMessage("Say hello."));
 
 const outcome = await runAgentLoop({
   sessionId: session.id,
@@ -143,50 +115,54 @@ const outcome = await runAgentLoop({
 console.log(outcome); // { status: "completed", turns: 1 }
 ```
 
+`scriptedModel()` and `userMessage()` are stand-ins from the `/testing`
+subpath ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider)).
 `createMemoryStorage()` loses everything when the process exits; for storage
 on disk, see [STORAGE.md](STORAGE.md). The loop uses the `config` you pass
 and does not read the session catalog, so a later loop call can run the same
-session under a different config.
+session under a different config. The config's `createdAt` is a literal
+because the catalog stores a config once under its `id` and compares every
+field ([STORAGE.md](STORAGE.md#the-session-catalog)).
 
 ## Options
 
 `AgentLoopOptions` has five required fields. Every other field is optional
 and off unless you set it.
 
-| Option                      | Type                                       | Default                    | What it does                                                           | More                                                             |
-| --------------------------- | ------------------------------------------ | -------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Required**                |                                            |                            |                                                                        |                                                                  |
-| `sessionId`                 | `string`                                   | none                       | The session to move forward                                            | [Resuming](#resuming)                                            |
-| `config`                    | `ImmutableRunConfig`                       | none                       | Model, system prompt, tool definitions and settings for this loop call | [Model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker)      |
-| `journal`                   | `JournalStore`                             | none                       | Where events are read and appended                                     | [STORAGE.md](STORAGE.md)                                         |
-| `model`                     | `ModelInvoker`                             | none                       | Calls the model                                                        | [Model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker)      |
-| `actions`                   | `ActionExecutor`                           | none                       | Runs tool calls                                                        | [Action executor](MODEL-AND-TOOLS.md#writing-an-action-executor) |
-| **Control**                 |                                            |                            |                                                                        |                                                                  |
-| `maxTurns`                  | `number`                                   | `100`                      | Most turns this loop call may make; then `limited`                     | [Limits](#turn-limit-and-model-call-budget)                      |
-| `signal`                    | `AbortSignal`                              | none                       | Checked before each turn; passed to the invoker and the executor       | [Outcomes](#outcomes)                                            |
-| `beforeTurn`                | hook                                       | none                       | Awaited before each turn; renew leases here                            | [Hooks](#hook-signatures)                                        |
-| `shouldCheckpoint`          | hook                                       | none                       | Return a reason before a turn to stop with `checkpointed`              | [Hooks](#hook-signatures)                                        |
-| `runtime`                   | `RuntimeServices`                          | `defaultRuntime`           | Source of IDs, timestamps and hashes                                   | [STORAGE.md](STORAGE.md)                                         |
-| **Context**                 |                                            |                            |                                                                        |                                                                  |
-| `project`                   | hook                                       | this journal's own context | Computes the context for each turn                                     | [Child sessions](#running-a-child-session)                       |
-| **Model**                   |                                            |                            |                                                                        |                                                                  |
-| `modelRetryDelayMs`         | hook                                       | none: no retry             | Decides whether a thrown model call is retried, and after how long     | [Retries](MODEL-AND-TOOLS.md#when-the-invoker-throws)            |
-| `onModelStream`             | hook                                       | none                       | Receives incremental model output for display                          | [Streaming](MODEL-AND-TOOLS.md#streaming)                        |
-| **Recovery**                |                                            |                            |                                                                        |                                                                  |
-| `reconcileAction`           | hook                                       | none: checkpoint           | Establishes the result of a tool call whose result is not known        | [Resuming](#resuming)                                            |
-| **Mailbox**                 |                                            |                            |                                                                        |                                                                  |
-| `mailbox`                   | `MailboxStore`                             | none                       | Delivers pending messages from other sessions before each turn         | [MAILBOX.md](MAILBOX.md)                                         |
-| `maxMailboxMessagesPerTurn` | `number`                                   | `100`                      | Most mailbox messages delivered at one turn boundary                   | [MAILBOX.md](MAILBOX.md)                                         |
-| **Guards**                  |                                            |                            |                                                                        |                                                                  |
-| `authorizeAction`           | hook                                       | none: every call runs      | Allows, denies or holds each tool call before it starts                | [GUARDS.md](GUARDS.md#authorization-gate)                        |
-| `budget`                    | `LoopBudget`                               | none                       | Stops before a model call once cost, tokens, actions or calls run out  | [GUARDS.md](GUARDS.md#budget)                                    |
-| **Diagnostics**             |                                            |                            |                                                                        |                                                                  |
-| `markConfigChanges`         | `boolean`                                  | `false`                    | Marks the first model call made under a changed config                 | [TELEMETRY.md](TELEMETRY.md)                                     |
-| `fingerprintContext`        | `boolean`                                  | `false`                    | Records a hash of each request's tools, system prompt and messages     | [TELEMETRY.md](TELEMETRY.md)                                     |
-| **Completion and cut-off**  |                                            |                            |                                                                        |                                                                  |
-| `completeOnReceipt`         | `boolean`                                  | `false`                    | Lets a tool result end the run without one more model call             | [Ending a run](MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)      |
-| `recoverMalformedToolCalls` | `boolean \| { maxConsecutive? }`           | `false`                    | Answers a tool call with unparsable arguments instead of failing       | [Cut-off](CUTOFF.md#output-that-was-cut-off)                     |
-| `continueAfterOutputLimit`  | `boolean \| { maxConsecutive?, message? }` | `false`                    | Asks for the rest of an answer that hit the output limit               | [Cut-off](CUTOFF.md#output-that-was-cut-off)                     |
+| Option                      | Type                                       | Default                    | What it does                                                                      | More                                                             |
+| --------------------------- | ------------------------------------------ | -------------------------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Required**                |                                            |                            |                                                                                   |                                                                  |
+| `sessionId`                 | `string`                                   | none                       | The session to move forward                                                       | [Resuming](#resuming)                                            |
+| `config`                    | `ImmutableRunConfig`                       | none                       | Model, system prompt, tool definitions and settings for this loop call            | [Model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker)      |
+| `journal`                   | `JournalStore`                             | none                       | Where events are read and appended                                                | [STORAGE.md](STORAGE.md)                                         |
+| `model`                     | `ModelInvoker`                             | none                       | Calls the model                                                                   | [Model invoker](MODEL-AND-TOOLS.md#writing-a-model-invoker)      |
+| `actions`                   | `ActionExecutor`                           | none                       | Runs tool calls                                                                   | [Action executor](MODEL-AND-TOOLS.md#writing-an-action-executor) |
+| **Control**                 |                                            |                            |                                                                                   |                                                                  |
+| `maxTurns`                  | `number`                                   | `100`                      | Most turns this loop call may make; then `limited`                                | [Limits](#turn-limit-and-model-call-budget)                      |
+| `signal`                    | `AbortSignal`                              | none                       | Checked before each turn; passed to the invoker and the executor                  | [Cancelling](#cancelling-a-loop-call)                            |
+| `beforeTurn`                | hook                                       | none                       | Awaited before each turn; renew leases here                                       | [Hooks](#hook-signatures)                                        |
+| `shouldCheckpoint`          | hook                                       | none                       | Return a reason before a turn to stop with `checkpointed`                         | [Hooks](#hook-signatures)                                        |
+| `runtime`                   | `RuntimeServices`                          | `defaultRuntime`           | Source of IDs, timestamps and hashes                                              | [STORAGE.md](STORAGE.md)                                         |
+| **Context**                 |                                            |                            |                                                                                   |                                                                  |
+| `project`                   | hook                                       | this journal's own context | Computes the context for each turn                                                | [Child sessions](#running-a-child-session)                       |
+| **Model**                   |                                            |                            |                                                                                   |                                                                  |
+| `modelRetryDelayMs`         | hook                                       | none: no retry             | Decides whether a thrown model call is retried, and after how long                | [Retries](MODEL-AND-TOOLS.md#when-the-invoker-throws)            |
+| `onModelStream`             | hook                                       | none                       | Receives incremental model output for display                                     | [Streaming](MODEL-AND-TOOLS.md#streaming)                        |
+| **Recovery**                |                                            |                            |                                                                                   |                                                                  |
+| `reconcileAction`           | hook                                       | none: checkpoint           | Establishes the result of a tool call whose result is not known                   | [Resuming](#resuming)                                            |
+| **Mailbox**                 |                                            |                            |                                                                                   |                                                                  |
+| `mailbox`                   | `MailboxStore`                             | none                       | Delivers pending messages from other sessions before each turn                    | [MAILBOX.md](MAILBOX.md)                                         |
+| `maxMailboxMessagesPerTurn` | `number`                                   | `100`                      | Most mailbox messages delivered at one turn boundary                              | [MAILBOX.md](MAILBOX.md)                                         |
+| **Guards**                  |                                            |                            |                                                                                   |                                                                  |
+| `authorizeAction`           | hook                                       | none: every call runs      | Allows, denies or holds each tool call before it starts                           | [GUARDS.md](GUARDS.md#authorization-gate)                        |
+| `budget`                    | `LoopBudget`                               | none                       | Checked before each model call: stops once cost, tokens, actions or calls run out | [GUARDS.md](GUARDS.md#budget)                                    |
+| **Diagnostics**             |                                            |                            |                                                                                   |                                                                  |
+| `markConfigChanges`         | `boolean`                                  | `false`                    | Marks the first model call made under a changed config                            | [TELEMETRY.md](TELEMETRY.md)                                     |
+| `fingerprintContext`        | `boolean`                                  | `false`                    | Records a hash of each request's tools, system prompt and messages                | [TELEMETRY.md](TELEMETRY.md)                                     |
+| **Completion and cut-off**  |                                            |                            |                                                                                   |                                                                  |
+| `completeOnReceipt`         | `boolean`                                  | `false`                    | Lets a tool result end the run without one more model call                        | [Ending a run](MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)      |
+| `recoverMalformedToolCalls` | `boolean \| { maxConsecutive?, message? }` | `false`                    | Answers a tool call with unparsable arguments instead of failing                  | [CUTOFF.md](CUTOFF.md#cut-off-tool-calls)                        |
+| `continueAfterOutputLimit`  | `boolean \| { maxConsecutive?, message? }` | `false`                    | Asks for the rest of an answer that hit the output limit                          | [CUTOFF.md](CUTOFF.md#cut-off-answers)                           |
 
 An option with an invalid value (a negative `maxTurns`, a `budget` that is
 not an object, an unknown key in a cut-off option) throws `TypeError` before
@@ -205,6 +181,8 @@ reconcileAction?:   (item: { invocation: ActionInvocation; receipt?: ActionRecei
 authorizeAction?:   (invocation: ActionInvocation) => Promise<ActionAuthorization>
 ```
 
+- `modelRetryDelayMs` receives the value the invoker threw, which is a
+  `ModelCallError` when the invoker threw one.
 - `beforeTurn` runs after the stop checks of step 2. If it throws (for
   example because a lease was lost), the loop call throws and appends no
   outcome.
@@ -222,19 +200,20 @@ A loop call returns a `LoopOutcome`, a union on `status`. Every outcome
 carries `turns`, the number of turns this loop call made. An outcome produced
 by repair, before any turn, has `turns: 0`.
 
-| Status         | Other fields                          | Caused by                                                   | What the host does next                                    |
-| -------------- | ------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------- |
-| `completed`    | `completedByCallIds?`                 | A reply with no tool calls and stop reason `end`, or a tool | Read the answer. For a new request, append a message first |
-| `checkpointed` | `reason`, `awaiting?`, `heldCallIds?` | The loop stopped at a safe point with work left             | Call again once the cause is dealt with (table below)      |
-| `failed`       | `error`                               | A model call, a reply, a guard hook or a cost bound failed  | Read `error`, fix the cause, call again                    |
-| `cancelled`    | none                                  | `signal` was aborted, or the model stopped with `aborted`   | Stop. Call again later to continue                         |
-| `limited`      | `limit`, `kind?`                      | A bound was reached                                         | Depends on `kind` (second table below)                     |
+| Status         | Other fields                                        | Caused by                                                   | What the host does next                                    |
+| -------------- | --------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------- |
+| `completed`    | `completedByCallIds?`                               | A reply with no tool calls and stop reason `end`, or a tool | Read the answer. For a new request, append a message first |
+| `checkpointed` | `reason`, `awaiting?`, `heldCallIds?`, `heldCalls?` | The loop stopped at a safe point with work left             | Call again once the cause is dealt with (table below)      |
+| `failed`       | `error`                                             | A model call, a reply, a host hook or a cost bound failed   | Read `error`, fix the cause, call again                    |
+| `cancelled`    | none                                                | `signal` was aborted, or a reply had stop reason `aborted`  | Stop. Call again later to continue                         |
+| `limited`      | `limit`, `kind?`                                    | A bound was reached                                         | Depends on `kind` (second table below)                     |
 
 `completedByCallIds` is present only when a tool ended the run
 ([Ending a run from a tool](MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)). `failed` covers a
 model call that threw and was not retried, a reply that broke the protocol, a
 stop reason of `error` or `content_filter`, an `authorizeAction` hook that
-threw or returned an invalid decision, and a cost bound that met a call it
+threw or returned an invalid decision, a `recoverMalformedToolCalls.message`
+function that threw or returned no text, and a cost bound that met a call it
 could not price. A failure is not sticky: the next loop call starts from the
 journal and tries again.
 
@@ -250,7 +229,10 @@ A `checkpointed` outcome has one of these causes:
 | `provider stopped with <stopReason> and no executable tool call` | Stop reason `pause`, `tool_use` or `unknown`, no tool call | Your decision; the partial reply is in the context               |
 
 Only the authorization checkpoint is marked in fields: it carries
-`awaiting: "authorization"` and `heldCallIds`. If the same turn also has a
+`awaiting: "authorization"`, `heldCallIds`, and `heldCalls`, which gives each
+held call's `callId`, the `idempotencyKey` to file its approval under, and
+its `requestEventId` ([GUARDS.md](GUARDS.md#after-an-authorization-checkpoint)).
+If the same turn also has a
 `pending` or `unknown` receipt, `reason` holds both phrases joined by `; `.
 The output-limit checkpoint has no field of its own. To recognize it, compare
 `reason` with the exact string `model output limit reached`, or check that
@@ -275,7 +257,28 @@ the budget" from "finished": finished is `status === "completed"`; stopped by
 the budget is `status === "limited"` with `kind` one of `cost`, `tokens`,
 `actions`, `model_calls`.
 
-**What is journaled.** Each loop call that returns appends one
+### Cancelling a loop call
+
+The loop reads `signal` before each turn, and before repair starts a tool
+call or consults the gate. What an abort does depends on when it arrives.
+
+| The signal is aborted               | What the loop call does                                                                 |
+| ----------------------------------- | --------------------------------------------------------------------------------------- |
+| Before the loop call starts         | Starts no tool call, asks no gate, makes no model call; returns `cancelled`, `turns: 0` |
+| While tool calls are running        | Lets the turn finish with its receipts and results, then returns `cancelled`            |
+| While waiting to retry a model call | Ends the wait at once and returns `cancelled`                                           |
+| During a model call                 | Whatever the invoker makes of it: a reply marked `aborted`, or a thrown error           |
+
+The signal is also passed to the invoker and the executor. A model call that
+returns a reply with stop reason `aborted` ends the loop call `cancelled`,
+with the partial message journaled. A model call that throws because of the
+abort ends it `failed` with the thrown message, and the retry hook is not
+consulted. To get `cancelled` for a user's cancel, write the invoker as in
+[Cancelling a model call](MODEL-AND-TOOLS.md#cancelling-a-model-call).
+
+### What a loop call journals
+
+Each loop call that returns appends one
 `run.completed` event whose `data.outcome` is the returned object. A budget
 stop also appends `budget.exceeded` directly before it. A loop call that
 throws (an invalid option, a storage error, a `beforeTurn` or `project` hook
@@ -301,6 +304,7 @@ finds:
 | A `pending` or `unknown` receipt                           | The same; the hook also receives the receipt                      | `reconcileAction`                            |
 | A final receipt whose tool-result message is missing       | Appends the message from the receipt                              | Nothing                                      |
 | `model.call.started` with no reply journaled               | Appends `model.call.interrupted` and calls the model again        | Nothing (a cost budget needs a price for it) |
+| A model call that threw or was rejected, and no outcome    | Calls the model again; the `failed` outcome is not written late   | Nothing                                      |
 | A reply with no tool calls and no `run.completed` after it | Appends the outcome from the recorded stop reason; no model call  | Nothing                                      |
 | A tool call the gate is holding                            | Consults the gate again; without a gate, checkpoints again        | `authorizeAction` with the answer            |
 | `run.completed` with any outcome except `completed`        | Goes on to the next turn                                          | Whatever the outcome called for              |
@@ -335,6 +339,21 @@ const outcome = await runAgentLoop({
 });
 ```
 
+**Repair runs before the stop checks.** The checks of step 2 (`maxTurns`,
+`signal`, `shouldCheckpoint`, `budget`) are made at turn boundaries, and
+repair comes before the first one. A loop call that starts with
+`maxTurns: 0` or a budget that is already used up therefore still runs a
+tool call that was journaled and never started: a tool call the model
+already issued is completed. It then returns `limited` with `turns: 0` and
+makes no model call.
+
+The abort signal is the exception. A loop call that starts with its signal
+already aborted does not execute a never-started tool call and does not
+consult the gate. It returns `cancelled` with `turns: 0` and leaves the call
+for the next loop call. Repair that only appends to the journal (the error
+result of a cut-off tool call, the continue message, when those options are
+set) is still made.
+
 **A loop call on a completed session makes a model call.** There is no
 "nothing to do" outcome. If the last event is `run.completed` with
 `data.outcome.status === "completed"` and you have appended nothing, do not
@@ -346,85 +365,140 @@ every case with the test that pins it.
 
 ## Running a child session
 
-A child session is forked from a parent at one event. It has its own journal,
-and no parent events are copied into it. **The loop computes context from the
-child's own journal only.** For the model to see what the parent saw up to
-the fork point, pass `project`:
+A child session is forked from a parent at one event, its fork point. It has
+its own journal, and no parent events are copied into it. **The loop computes
+context from the child's own journal only.** For the child's model to see
+what the parent's model saw, pass `project` on every loop call for the child,
+resumes included:
+
+```text
+project: () => sessions.project(child.id)
+```
+
+`sessions.project(child.id)` returns the inherited context (the parent's
+context as of the fork point) followed by the child's own messages. Without
+`project` the loop call runs, and the model sees only the child's messages.
+
+### Spawning a child from a tool call
+
+The supported way to start a child is from inside the parent's
+`ActionExecutor`, in the tool call that asked for it:
 
 ```ts
-// Fragment: assumes `storage`, `sessions`, `config`, `model` and `actions` from the
-// first snippet, and `parent`, a session that has finished a loop call.
-const child = await sessions.fork(parent.id, config, {
+// Fragment: assumes `storage`, `sessions`, `model` and `actions` from the first snippet,
+// `childConfig`, and the `invocation` the parent's ActionExecutor received.
+const child = await sessions.fork(invocation.sessionId, childConfig, {
+  id: `child_${invocation.idempotencyKey}`,
   purpose: "Check the answer independently",
+  linkInParent: false,
 });
-await storage.journal.append(
-  child.id,
-  messageEvent({
-    id: createId("msg"),
-    role: "user",
-    createdAt: nowIso(),
-    content: [{ type: "text", text: "Verify the answer above." }],
-  }),
-);
+await storage.journal.append(child.id, userMessage("Verify the answer above."));
 
 const outcome = await runAgentLoop({
   sessionId: child.id,
-  config,
+  config: childConfig,
   journal: storage.journal,
   model,
   actions,
-  project: () => sessions.project(child.id), // parent context, then the child's
+  project: () => sessions.project(child.id),
 });
 ```
 
-`sessions.project(child.id)` returns the parent's context as of the fork
-point, followed by the child's own messages. Without `project` the loop call
-runs, and the model sees only the one message appended above. Pass `project`
-on every loop call for the child, including resumes.
+Four things make this recipe work:
+
+- **The child ID comes from `invocation.idempotencyKey`.** The key names this
+  one tool call and is the same after a crash, so the child of a call can be
+  found again (by `reconcileAction`, for example). The call ID alone can
+  repeat on a later turn. `fork()` with an ID that already exists throws
+  `immutable session conflict`; `SessionWorkDispatcher.forkAndDispatch()`
+  reuses the session instead ([ORCHESTRATION.md](ORCHESTRATION.md)).
+- **`linkInParent: false`.** The loop is the only writer of the parent's
+  journal during a loop call. A `child.started` append from the executor
+  would make the loop's next append fail with `JournalConflictError`. The
+  tool call's receipt records the spawn.
+- **The task is the child's first message.** The child does not inherit the
+  assistant message that asked for it (next section), so whatever the parent
+  wants done has to be appended to the child's journal.
+- **`project`**, as above.
+
+The executor can run the child to its outcome and return the conclusion as
+its receipt, as here, or dispatch it to a worker and return at once
+([ORCHESTRATION.md](ORCHESTRATION.md#dispatching-a-child-session-to-a-worker)).
+[`examples/manager-workers.ts`](../examples/manager-workers.ts) runs the
+recipe end to end and prints the child's first context.
+
+### What a child inherits
+
+A child inherits the parent's context up to the fork point, with one
+exception. The fork point defaults to the parent's last event at the moment
+of the fork. Inside a tool executor that is the call's own `action.started`:
+the middle of a turn, where the parent's last assistant message has a tool
+call with no result. Providers reject such a transcript, so the inherited
+context leaves out:
+
+- an assistant message with a tool call that is answered neither at or
+  before the fork point nor by the child's own journal;
+- the results that message's other calls already have.
+
+Everything else is inherited. For a parent the loop wrote, only the turn
+that is open at the fork point can be affected, so the child starts from the
+context the parent's model was last sent. The result of
+`sessions.project(child.id)` names the messages it left out.
+
+A child that answers the inherited call itself keeps the message: when the
+child's own journal holds a tool result for the open call (a host that
+writes "you are the sub-agent for this call" as that result, say), the
+transcript is whole and nothing is left out.
+
+| Fork point                                      | The child inherits                                                                                        |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Inside a tool call (the default in an executor) | The parent's context up to the turn that issued the call, not the turn, unless the child answers the call |
+| After the turn's last tool result, or any later | That turn whole, calls and results                                                                        |
+| While the gate holds a call of the turn         | That turn with the held call's placeholder as its result                                                  |
+| The parent's first event                        | Nothing                                                                                                   |
+
+Three consequences:
+
+- The child does not see the text the parent's model wrote in the spawning
+  message ("I will delegate this"). Put what the child needs in its task.
+- A child forked while the gate holds a call inherits the placeholder as that
+  call's result, and keeps it after the parent's call is answered.
+- Only messages are left out. The inherited `evidenceRefs` are the parent's
+  through the fork point, unfiltered.
+
+`omitUnansweredToolCalls(messages)` applies the rule to one list of
+messages, for a host that assembles a child's context itself. Give it the
+inherited messages followed by the child's own, so that a call the child
+answered counts as answered.
+
+### Fork options
 
 `sessions.fork(parentId, config, options)` takes:
 
-| Option         | Default                 | Meaning                                                                      |
-| -------------- | ----------------------- | ---------------------------------------------------------------------------- |
-| `id`           | a generated ID          | The child's session ID. A stable ID makes a retried fork find the same child |
-| `purpose`      | none                    | Free text stored on the child's descriptor                                   |
-| `metadata`     | none                    | Host data stored on the child's descriptor                                   |
-| `atEventId`    | the parent's last event | The fork point: the child inherits the parent's context through this event   |
-| `linkInParent` | `true`                  | Whether to append `child.started` to the parent's journal                    |
+| Option         | Default                 | Meaning                                                                    |
+| -------------- | ----------------------- | -------------------------------------------------------------------------- |
+| `id`           | a generated ID          | The child's session ID. It must be new                                     |
+| `purpose`      | none                    | Free text stored on the child's descriptor and in `child.started`          |
+| `metadata`     | none                    | Host data stored on the child's descriptor; the kernel never reads it      |
+| `atEventId`    | the parent's last event | The fork point: the child inherits the parent's context through this event |
+| `linkInParent` | `true`                  | Whether to append `child.started` to the parent's journal                  |
 
-Any event of the parent's journal can be the fork point. The kernel checks
-only that the event exists, not that the transcript is whole there. Fork
-where every tool call has its result: at a `run.completed` event, at a user
-message, or after the last tool result of a turn.
+Any event of the parent's journal can be the fork point, whether or not the
+model sees it. An ID that is not in the parent's journal throws
+`fork event not found in <parent ID>` and writes nothing. `child.started` is
+appended after the fork point and does not move it, and later parent events
+are not inherited.
 
-Forking inside a tool executor, while the parent's own loop call is running,
-needs two options:
-
-- `linkInParent: false`. The loop is the only writer of the parent's journal
-  during a loop call. A `child.started` append from the executor would make
-  the loop's next append fail with `JournalConflictError`.
-- `atEventId`. The parent's last event at that moment is inside the running
-  turn, so by default the child would inherit an assistant message whose
-  tool call has no result, which providers reject. Fork before the turn:
-
-```ts
-// Fragment: inside the parent's ActionExecutor. Assumes `journal`, `sessions`,
-// `childConfig` and the `invocation` the executor received.
-const events = await journal.read(invocation.sessionId);
-const firstOfTurn = events.findIndex(
-  (event) => event.turnId === invocation.turnId,
-);
-const child = await sessions.fork(invocation.sessionId, childConfig, {
-  id: `child_${invocation.call.id}`,
-  atEventId: events[firstOfTurn - 1]?.id, // the last event before this turn
-  linkInParent: false,
-});
-```
+Outside a loop call (between two loop calls of the parent, or from an API
+handler) keep the default `linkInParent`, and pass `atEventId` to fork at an
+earlier point. [`examples/forked-review.ts`](../examples/forked-review.ts)
+forks a reviewer at the parent's first answer.
 
 A child's spending is not counted in its parent's budget
-([GUARDS.md](GUARDS.md#scope)). Dispatching children to workers and returning
-their results to the parent are covered in
-[ORCHESTRATION.md](ORCHESTRATION.md) and [MAILBOX.md](MAILBOX.md).
+([GUARDS.md](GUARDS.md#scope)). Returning a child's result to the parent is
+covered in
+[ORCHESTRATION.md](ORCHESTRATION.md#returning-a-childs-result) and
+[MAILBOX.md](MAILBOX.md).
 
 ## Turn limit and model-call budget
 

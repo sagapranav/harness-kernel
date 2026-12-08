@@ -157,8 +157,9 @@ call, such as one a host appended, has no `metrics` and no `llm_call_count`.
 - **Gated tool calls.** A call the authorization gate denied exports the
   denial text as its result, with `status: "denied"` and no `invocation_id`,
   since nothing ran. A call that is held when the export is taken exports its
-  placeholder, with `status: "awaiting_authorization"`. See
-  [GUARDS.md](GUARDS.md).
+  placeholder, with `status: "awaiting_authorization"`. The two strings are
+  the exported constants `DENIED_STATUS` and `AWAITING_AUTHORIZATION_STATUS`.
+  See [GUARDS.md](GUARDS.md).
 - **Reconciled actions.** When a later receipt supersedes a `pending` one,
   or a real result supersedes an awaiting-authorization placeholder, the
   journal holds two results for one call. The export keeps the latest, as
@@ -411,23 +412,38 @@ filter out:
 const { parentSessionId, forkEventId } = child;
 if (parentSessionId === undefined) throw new Error("not a child session");
 
-// For a child of a root session: the parent's context at the fork event.
+// For a child of a root session: the parent's context at the fork event,
+// without a message whose tool calls neither the parent (by then) nor the
+// child answered.
 const parentEvents = await journal.read(parentSessionId);
 const fork = parentEvents.findIndex((event) => event.id === forkEventId);
 if (fork < 0) throw new Error("fork event not found");
-const inherited = projectContext(
+const childEvents = await journal.read(child.id);
+const fromParent = projectContext(
   parentSessionId,
   parentEvents.slice(0, fork + 1),
 ).messages;
+const own = projectContext(child.id, childEvents).messages;
+const shown = new Set(
+  omitUnansweredToolCalls([...fromParent, ...own]).map((message) => message.id),
+);
+const inherited = fromParent.filter((message) => shown.has(message.id));
 
 toAtifTrajectory({
   session: child,
-  events: await journal.read(child.id),
+  events: childEvents,
   config: childConfig,
   agent,
   inherited,
 });
 ```
+
+`omitUnansweredToolCalls()` makes the list match what the child's model was
+shown: a child forked inside a parent's tool call does not inherit the
+assistant message that issued the call, unless the child's own journal
+answers that call
+([What a child inherits](LOOP.md#what-a-child-inherits)). Without it, the
+export of such a child could start with a tool call that has no result.
 
 Copied steps carry the message's `createdAt` as `timestamp` and its ID in
 `extra.harness_kernel.message_id`. They have no metrics.

@@ -87,7 +87,7 @@ These rows hold with no option set. Tests are in
 | `model.call.started`, no completion                       | Appends `model.call.interrupted`, `phase: "invoke"`; calls the model | "loop marks lost model responses and re-invokes"                                                    |
 | `model.call.completed` without `error`, no message        | Appends `model.call.interrupted`, `phase: "record"`; calls the model | The same test                                                                                       |
 | A reply with no tool calls, no `run.completed`            | Appends the outcome for the recorded stop reason; no model call      | "loop replays a lost outcome without re-invoking the model"                                         |
-| `model.call.completed` with `error`, no `run.completed`   | Calls the model: a call that threw or was rejected answered nothing  | Not pinned by a crash test                                                                          |
+| `model.call.completed` with `error`, no `run.completed`   | Calls the model: a call that threw or was rejected answered nothing  | `loop-paths`: "crash after a failed model call was journaled: the next run calls the model again"   |
 | `run.completed`                                           | Repairs nothing in the model state; goes to the turn loop            | `loop-guards`: "maxTurns restarts with every invocation; maxModelCalls is counted from the journal" |
 
 Notes on these rows:
@@ -110,8 +110,15 @@ Notes on these rows:
 - **Lost outcome.** The outcome is appended only when the reply is last and
   its `model.call.completed` recorded a stop reason. The mapping from stop
   reason to outcome is the live one
-  ([LOOP.md](../MODEL-AND-TOOLS.md#stop-reasons)), so a lost `checkpointed` or `failed`
-  outcome is appended too.
+  ([MODEL-AND-TOOLS.md](../MODEL-AND-TOOLS.md#stop-reasons)), so a lost
+  `checkpointed`, `failed` or `cancelled` outcome is appended too
+  (`test/loop-paths.test.ts`: "a lost outcome is replayed from an `aborted`
+  or `content_filter` stop reason").
+- **Failed model call.** The row above it is the exception: after a
+  `model.call.completed` that carries `error`, nothing is replayed. No
+  `model.call.interrupted` is written, the lost `failed` outcome is not
+  appended, and a `model.protocol.error` that the crash lost is not written
+  late. The next loop call calls the model in a new turn.
 - **Concurrent writers.** Every loop append names the head it expects. An
   append by anything else makes the loop call throw `JournalConflictError`
   ("loop refuses to interleave with a foreign writer"). The next loop call
@@ -120,6 +127,43 @@ Notes on these rows:
   are fixed. `test/loop-guards.test.ts`, "with no guard option set the
   journal is byte-for-byte what it was", compares a whole journal with a
   recorded digest, so a change to the default path fails it.
+  `test/default-journal.test.ts` pins seven more default paths the same way:
+  a retried thrown call, a rejected reply, an answer at the output limit, a
+  failed receipt with a throwing executor, a `shouldCheckpoint` checkpoint
+  with its continuation, mail at a turn boundary and after a final answer,
+  and the file journal against the memory journal.
+
+### The abort signal
+
+`signal` is read at each turn boundary, and before repair executes a
+never-started call or consults the gate. Tests are in
+`test/loop-paths.test.ts`.
+
+| When the signal is aborted                  | The loop call                                                                            | Test |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- | ---- |
+| Before the loop call, nothing to repair     | Returns `cancelled`, `turns: 0`; no model call; one `run.completed`                      | S1   |
+| Before the loop call, a call never started  | Does not execute it or consult the gate; returns `cancelled`; the next loop call runs it | S2   |
+| Before the loop call, a malformed call open | Appends its error result without running it, then `cancelled`                            | S3   |
+| Before the loop call, a cut-off answer last | Appends the continue message, then `cancelled`                                           | S4   |
+| While the tool calls of a turn run          | Finishes the turn with its receipts and results, then `cancelled`                        | S5   |
+| During a model call that then throws        | Returns `failed` with the thrown message; the retry hook is not asked                    | S6   |
+| During the wait before a retry              | Ends the wait and returns `cancelled`                                                    | S7   |
+| Never; the reply's stop reason is `aborted` | Journals the partial message and returns `cancelled`                                     | S8   |
+
+| ID  | Test                                                                                     |
+| --- | ---------------------------------------------------------------------------------------- |
+| S1  | "a run that starts aborted ends cancelled before any model call"                         |
+| S2  | The aborted-start tests of `test/loop-paths.test.ts`                                     |
+| S3  | "a run that starts aborted answers a malformed call left by a crash, without running it" |
+| S4  | "a run that starts aborted still settles a cut-off turn when the options are set"        |
+| S5  | "an abort during a tool turn lets the turn finish and cancels at the next boundary"      |
+| S6  | "a model call that throws because of the abort ends the run failed, not cancelled"       |
+| S7  | "an abort while waiting to retry a model call ends the run cancelled"                    |
+| S8  | "the `aborted` and `content_filter` stop reasons end the run cancelled and failed"       |
+
+S6 is the one row a host is likely to find surprising: the outcome of an
+abort during a model call is decided by what the invoker does with it
+([MODEL-AND-TOOLS.md](../MODEL-AND-TOOLS.md#cancelling-a-model-call)).
 
 ### Mail and repair
 
@@ -149,8 +193,13 @@ so nothing in the kernel treats an ID as unique across a journal:
   that deduplicates on it does not answer the second call with the first
   call's result.
 
-A reader that joins results to calls by ID alone must apply the same rule.
-Pinned in `test/loop-guards.test.ts` by "a call id reused on a later turn is
+A reader that joins results to calls by ID alone must apply the same rule;
+`projectToolCalls()` does it for one
+([EVENTS.md](../EVENTS.md#pairing-calls-with-their-facts)), and
+`test/tool-calls.test.ts` checks it against `inspectActionState()` on every
+prefix of a journal that uses every loop option
+("projectToolCalls agrees with inspectActionState on every prefix of a
+journal"). Pinned in `test/loop-guards.test.ts` by "a call id reused on a later turn is
 a new call, live and across a crash at every append" (plain, gate, budget and
 completion variants) and "action state and the projected context scope a
 reused call id to its turn".
@@ -209,24 +258,40 @@ Rules behind the rows:
   tool call from its result").
 - **The hook cannot edit.** It receives a copy of the `ActionInvocation` ("a hook
   that mutates its invocation cannot change what is journaled or run").
+- **The approval key survives repair.** Both authorization events and the
+  outcome's `heldCalls` carry the call's `idempotencyKey`, and a hold that a
+  loop call without the hook finishes from the journal names the same key
+  (`test/loop-additions.test.ts`: "a reused call id gets its own approval
+  key, and a hold repaired without a gate names it").
 
 ## Budget
 
 The budget keeps no state. Each turn boundary reads the events it has not
 yet folded and re-derives usage. Tests are in `test/loop-guards.test.ts`.
 
-| The journal ends after                              | The next loop call                                                   | Test                                                                               |
-| --------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Any event of a turn                                 | Repairs first, then measures the journal at its first turn boundary  | "a run budget carries across a checkpoint continuation"                            |
-| `budget.exceeded`, no `run.completed`               | Measures again, appends a second `budget.exceeded`, then the outcome | Not pinned by a crash test                                                         |
-| `model.call.started`, no completion                 | Marks it interrupted; the call counts toward `maxModelCalls`         | "maxModelCalls counts every attempt, including a throw and a call lost to a crash" |
-| The same, under `maxCostUsd`                        | Returns `failed` unless `priceInterruptedCall` prices the call       | "a model call lost to a crash is unpriced, not free"                               |
-| A rejected reply's `model.call.completed`           | Counts its `responseTelemetry`; `null` or absent is unpriced         | "a rejected response keeps its real telemetry for the budget"                      |
-| A never-started call, with the budget already spent | Executes the call during repair, then stops at the first boundary    | Not pinned                                                                         |
+| The journal ends after                              | The next loop call                                                   | Test                                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Any event of a turn                                 | Repairs first, then measures the journal at its first turn boundary  | "a run budget carries across a checkpoint continuation"                                      |
+| `budget.exceeded`, no `run.completed`               | Measures again, appends a second `budget.exceeded`, then the outcome | `loop-paths`: "crash between budget.exceeded and run.completed: the stop is journaled again" |
+| `model.call.started`, no completion                 | Marks it interrupted; the call counts toward `maxModelCalls`         | "maxModelCalls counts every attempt, including a throw and a call lost to a crash"           |
+| The same, under `maxCostUsd`                        | Returns `failed` unless `priceInterruptedCall` prices the call       | "a model call lost to a crash is unpriced, not free"                                         |
+| A rejected reply's `model.call.completed`           | Counts its `responseTelemetry`; `null` or absent is unpriced         | "a rejected response keeps its real telemetry for the budget"                                |
+| A never-started call, with the budget already spent | Executes the call during repair, then stops at the first boundary    | `loop-paths`: "a call left unstarted is still executed when the budget is already spent"     |
 
 - **`budget.exceeded` is not a counter.** A crash between it and
-  `run.completed` produces a second one. Read it as "a stop was decided
-  here".
+  `run.completed` produces a second, identical one. Nothing is replayed from
+  the first: a loop call without the budget ignores it and goes on. Read the
+  event as "a stop was decided here".
+- **Bounds are read before each model call and each retry.** A tool call
+  the model already issued is completed, so the call repair executes in the
+  last row is counted afterwards (with `maxActions: 1` already used, the
+  measurement reads 2 and the outcome is `limited` with `kind: "actions"`).
+- **A thrown call is free unless it says otherwise.** A plain error, or a
+  `ModelCallError` without telemetry, costs nothing. A `ModelCallError`
+  whose telemetry has a valid `costUsd` is counted at that cost. One whose
+  telemetry has usage and no `costUsd` is priced by `priceModelCall`, and is
+  unpriced without the hook. Reported usage counts toward `maxTokens`. The
+  tests are in `test/loop-additions.test.ts`.
 - **Repair is not budgeted.** Steps 1 to 7 above run before the first
   measurement. If repair ends the loop call, the budget is not measured in
   that loop call at all.
@@ -345,17 +410,25 @@ are in `test/loop-cutoff.test.ts`.
 
 How the option combines with the others, live and during repair:
 
-| Also in use                      | What happens                                                                    | Test                                                                                   |
-| -------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `authorizeAction`                | Consulted for the valid calls only, all before any runs                         | "the gate is never asked about a malformed call, and a held sibling still checkpoints" |
-| A held sibling                   | Returns `checkpointed`; the malformed call is not in `heldCallIds`              | The same test                                                                          |
-| A gate that throws               | Returns `failed`; no call of the turn has a result yet                          | Not pinned                                                                             |
-| `budget`                         | The model call is measured from its real telemetry; no action starts            | "a cut-off turn is measured by the budget and starts no action"                        |
-| `completeOnReceipt`              | The turn never completes the run                                                | "a finishing receipt does not end the run past a malformed call"                       |
-| A `pending` or `unknown` sibling | Returns `checkpointed` for reconciliation; the bound is applied once it settles | M3                                                                                     |
+| Also in use                      | What happens                                                                    | Test                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `authorizeAction`                | Consulted for the valid calls only, all before any runs                         | "the gate is never asked about a malformed call, and a held sibling still checkpoints"             |
+| A held sibling                   | Returns `checkpointed`; the malformed call is not in `heldCallIds`              | The same test                                                                                      |
+| A gate that throws               | Returns `failed`; the malformed calls have their results, the others have none  | `test/loop-paths.test.ts`                                                                          |
+| A `message` function that fails  | Returns `failed` before any call of the turn is gated or run                    | `loop-additions`: "a wording hook that fails ends the run failed before any call of the turn runs" |
+| `budget`                         | The model call is measured from its real telemetry; no action starts            | "a cut-off turn is measured by the budget and starts no action"                                    |
+| `completeOnReceipt`              | The turn never completes the run                                                | "a finishing receipt does not end the run past a malformed call"                                   |
+| A `pending` or `unknown` sibling | Returns `checkpointed` for reconciliation; the bound is applied once it settles | M3                                                                                                 |
 
-After a gate failure, the next loop call gives the malformed call its result
-without asking and consults the gate for the rest. A turn with a malformed
+The malformed calls of a turn are answered before the gate is consulted, so
+a gate that throws leaves only well-formed calls unanswered. A journal with
+an unanswered malformed call would be a hazard: a later loop call without
+the option would run it with its `{ raw }` input. While the gate keeps
+throwing, every later loop call fails at `turns: 0` before any model call.
+Once the gate answers, the next loop call consults it for the calls that
+are left, in the model's order. A failing `message` function ends the loop
+call before any call of the turn is answered, gated or run; the next loop
+call finds the turn's calls unanswered and asks the function again. A turn with a malformed
 call cannot complete a run because that call has no succeeded receipt and
 the model has not seen its error. The live loop appends the results of a turn
 in the model's order; repair appends the results it restores in its own
@@ -407,3 +480,36 @@ step 5 leaves that reply alone under the option. Tests are in
 - A1 kills the loop before every append of a continued answer and of a loop
   call that reaches the bound, and checks that each resumed loop call ends
   as the uncrashed one did, with exactly the continue messages it had.
+
+## Children forked inside a turn
+
+A tool executor that forks a child does so between the parent's
+`action.started` and `action.completed`, where the parent's context ends in
+an unanswered tool call. Nothing here is repaired by the loop:
+`SessionManager.project()` computes the child's context every time it is
+asked, and leaves out an inherited message whose tool calls neither the
+parent (by the fork point) nor the child's own journal answered ([LOOP.md](../LOOP.md#what-a-child-inherits)).
+Tests are in `test/fork.test.ts`.
+
+| The fork point is                                  | The child inherits                                          | Test                |
+| -------------------------------------------------- | ----------------------------------------------------------- | ------------------- |
+| The spawn call's own `action.started`              | The parent's context without the spawning assistant message | F1                  |
+| The same, and the child's journal answers the call | The spawning message too: the transcript is whole           | `test/fork.test.ts` |
+| The same, among parallel calls                     | Earlier finished turns whole; nothing of the open turn      | F2                  |
+| The same, after a sibling's result was journaled   | The same: the sibling's result is left out with its turn    | F3                  |
+| After the turn's last result                       | The turn whole                                              | F4                  |
+| Inside a turn whose other call the gate holds      | The held call with its placeholder as the result            | F5                  |
+| An event ID the parent does not have               | Nothing: `fork()` throws and writes nothing                 | F6                  |
+
+| ID  | Test                                                                                           |
+| --- | ---------------------------------------------------------------------------------------------- |
+| F1  | "a child forked from inside a tool executor inherits a transcript providers accept"            |
+| F2  | "a spawn among parallel calls leaves the whole unanswered turn out of the child"               |
+| F3  | "results of sibling calls already journaled are left out with their turn"                      |
+| F4  | "a fork after the turn has settled inherits the turn whole"                                    |
+| F5  | "a held call is inherited with its placeholder, and a grandchild inherits what its parent did" |
+| F6  | "fork at an event the parent does not have throws and writes nothing"                          |
+
+F3 is the repair case: repair executes never-started calls one at a time, so
+a spawn that runs during repair can find a sibling's result already in the
+journal.

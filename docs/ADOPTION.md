@@ -4,15 +4,15 @@ These recipes add the kernel to a harness you already have, one step at a
 time. They are in the order most hosts adopt them. Each one works without the
 ones after it, and each links to the guide that owns the detail.
 
-| Step | Recipe                                                              | Guide                                |
-| ---- | ------------------------------------------------------------------- | ------------------------------------ |
-| 1    | [Wrap your agent loop](#wrap-your-agent-loop)                       | [LOOP.md](LOOP.md)                   |
-| 2    | [Keep the data](#keep-the-data)                                     | [STORAGE.md](STORAGE.md)             |
-| 3    | [Add approvals and a budget](#add-approvals-and-a-budget)           | [GUARDS.md](GUARDS.md)               |
-| 4    | [Record feedback and evaluations](#record-feedback-and-evaluations) | [RECORD.md](RECORD.md)               |
-| 5    | [Inspect and export](#inspect-and-export)                           | [INSPECTING.md](INSPECTING.md)       |
-| 6    | [Add child sessions](#add-child-sessions)                           | [LOOP.md](LOOP.md)                   |
-| 7    | [Move to workers and a queue](#move-to-workers-and-a-queue)         | [ORCHESTRATION.md](ORCHESTRATION.md) |
+| Step | Recipe                                                              | Guide                                      |
+| ---- | ------------------------------------------------------------------- | ------------------------------------------ |
+| 1    | [Wrap your agent loop](#wrap-your-agent-loop)                       | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md)   |
+| 2    | [Keep the data](#keep-the-data)                                     | [STORAGE.md](STORAGE.md)                   |
+| 3    | [Add approvals and a budget](#add-approvals-and-a-budget)           | [GUARDS.md](GUARDS.md)                     |
+| 4    | [Record feedback and evaluations](#record-feedback-and-evaluations) | [RECORD.md](RECORD.md)                     |
+| 5    | [Inspect and export](#inspect-and-export)                           | [INSPECTING.md](INSPECTING.md)             |
+| 6    | [Add child sessions](#add-child-sessions)                           | [LOOP.md](LOOP.md#running-a-child-session) |
+| 7    | [Move to workers and a queue](#move-to-workers-and-a-queue)         | [ORCHESTRATION.md](ORCHESTRATION.md)       |
 
 ## Wrap your agent loop
 
@@ -25,11 +25,8 @@ tools.
 ```ts
 import {
   SessionManager,
-  createId,
   createMemoryStorage,
   fromOpenAIChatCompletion,
-  messageEvent,
-  nowIso,
   runAgentLoop,
   toOpenAIChatInput,
   toOpenAIChatTools,
@@ -37,6 +34,7 @@ import {
   type ImmutableRunConfig,
   type ModelInvoker,
 } from "@sagapranav/harness-kernel";
+import { userMessage } from "@sagapranav/harness-kernel/testing";
 
 /** What your harness already has. */
 export interface ExistingHarness {
@@ -122,15 +120,7 @@ export function createAgent(existing: ExistingHarness) {
     sessions,
     async start(userText: string) {
       const session = await sessions.create(config);
-      await storage.journal.append(
-        session.id,
-        messageEvent({
-          id: createId("msg"),
-          role: "user",
-          createdAt: nowIso(),
-          content: [{ type: "text", text: userText }],
-        }),
-      );
+      await storage.journal.append(session.id, userMessage(userText));
       return { sessionId: session.id, outcome: await run(session.id) };
     },
     /** After a crash or a checkpoint: the same call, the same session ID. */
@@ -141,11 +131,16 @@ export function createAgent(existing: ExistingHarness) {
 
 The loop returns an outcome: `completed`, `checkpointed`, `failed`,
 `cancelled` or `limited`. To continue a session, append the next user message
-with `messageEvent()` and call the loop again with the same session ID. To
+and call the loop again with the same session ID. `userMessage(text)` builds
+the append input for a plain text message; for a message with images or
+other blocks, build a `CanonicalMessage` and wrap it with `messageEvent()`.
+To test the wrapper without a provider, pass a `scriptedModel()` as `model`
+([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider)). To
 recover after a crash, call it again without appending anything. The options,
 the outcomes and what the loop repairs when it starts are in
-[LOOP.md](LOOP.md). Complete invokers that call a provider with `fetch` are
-in [PROVIDERS.md](PROVIDERS.md).
+[LOOP.md](LOOP.md). The contracts of the invoker and the executor are in
+[MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md), and complete invokers that call a
+provider with `fetch` are in [PROVIDERS.md](PROVIDERS.md).
 
 If your harness has transcripts from before the kernel, you can migrate in
 two stages. First append each old message as a `message.appended` event and
@@ -155,14 +150,14 @@ over to the loop once they match.
 The session catalog stores a config once under its `id` and rejects a
 different config with the same `id`. A different `createdAt` counts as
 different, so write the config as a constant and give every changed version a
-new `id`.
+new `id` ([STORAGE.md](STORAGE.md#the-session-catalog) has the error).
 
 ## Keep the data
 
 Changing one line stores everything on disk:
 
 ```ts
-// Fragment: replaces the createMemoryStorage() line in the first recipe.
+// Fragment: assumes the first recipe; these lines replace its createMemoryStorage() line.
 import { createFileStorage } from "@sagapranav/harness-kernel/node";
 
 const storage = createFileStorage("./harness-data");
@@ -229,7 +224,9 @@ const outcome = await runAgentLoop({
 ```
 
 Key your approvals on `invocation.idempotencyKey`, because providers can
-reuse a call ID in a later turn. Your rules, the place approvals are stored
+reuse a call ID in a later turn. When a call is held, the outcome's
+`heldCalls` gives that key for each one, so the code that collects the
+answer stores it with `approvals.set(held.idempotencyKey, "approved")`. Your rules, the place approvals are stored
 and the screen that shows a request stay in your host. Make the gate the only
 place that decides: a second check inside `ActionExecutor.execute()` runs
 after the action is journaled as started, so its refusal is recorded as a
@@ -320,14 +317,20 @@ ATIF has no field for, so keep the journal. See
 
 Fork a child session when a separate context buys isolation or an independent
 check. The child gets its own journal and its own config, which may name a
-different model. The parent later sees the child's conclusion as one message.
+different model. The usual place to start one is the tool call that asked
+for it:
 
 ```ts
-// Fragment: assumes sessions, storage, model and actions from the first recipe, a parent session, and a childConfig.
-const child = await sessions.fork(parent.id, childConfig, {
+// Fragment: assumes sessions, storage, model and actions from the first recipe, a childConfig, and invocation from ActionExecutor.execute.
+const child = await sessions.fork(invocation.sessionId, childConfig, {
+  id: `child_${invocation.idempotencyKey}`,
   purpose: "Check the refund against policy",
+  linkInParent: false,
 });
-// ...append the child's task as a user message, as in the first recipe...
+await storage.journal.append(
+  child.id,
+  userMessage("Check this refund against the refund policy."),
+);
 
 const outcome = await runAgentLoop({
   sessionId: child.id,
@@ -338,21 +341,15 @@ const outcome = await runAgentLoop({
   // Without this the child's model sees none of the parent's messages.
   project: () => sessions.project(child.id),
 });
-
-await sessions.completeChild(parent.id, {
-  childSessionId: child.id,
-  status: outcome.status === "completed" ? "completed" : "failed",
-  conclusion: "The refund follows the policy.",
-  evidenceRefs: [],
-  artifactRefs: [],
-});
+// Return the child's conclusion as this tool call's receipt.
 ```
 
-This fragment forks while no loop call is running on the parent. To fork from
-inside a tool executor, pass `linkInParent: false`. See
-[Running a child session](LOOP.md#running-a-child-session), and
-[Returning a child's result](ORCHESTRATION.md#returning-a-childs-result) for
-the three ways to bring the result back.
+The four parts of the recipe (the child ID from the idempotency key,
+`linkInParent: false`, the task as the child's first message, and
+`project`) and what the child inherits are explained in
+[Running a child session](LOOP.md#running-a-child-session). To run the child
+on a worker instead, and for the other ways to bring its result back, see
+[ORCHESTRATION.md](ORCHESTRATION.md#dispatching-a-child-session-to-a-worker).
 
 ## Move to workers and a queue
 

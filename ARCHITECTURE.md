@@ -147,13 +147,15 @@ redelivers the message ([docs/MAILBOX.md](docs/MAILBOX.md)).
 A child session has its own descriptor, its own config, its own journal,
 and a pointer to one event in its parent. No parent event is copied. The
 context a child inherits is computed: `SessionManager.project(child.id)`
-returns the parent's context as it stood at the fork event, followed by
-the child's own messages. Because nothing is copied, parent and child can
+returns the parent's context as it stood at the fork event, followed by the
+child's own messages. A parent message whose tool calls nobody has answered
+is left out, so a child forked in the middle of a turn gets a transcript
+providers accept. Because nothing is copied, parent and child can
 each be compacted without touching the other.
 
 The loop computes context from the session's own journal, so a loop call on
 a child must be given `project: () => sessions.project(child.id)`
-([docs/LOOP.md](docs/LOOP.md)). A fork made inside a tool executor, while
+([docs/LOOP.md](docs/LOOP.md#running-a-child-session)). A fork made inside a tool executor, while
 the parent's own loop call is running, passes `linkInParent: false`: the
 loop is the only writer of the parent's journal during the turn, and the
 tool's receipt already records the spawn.
@@ -202,7 +204,8 @@ case.
   `provider` block or an artifact.
 - **Encode or throw.** An encoder that cannot express a block or a cache
   hint throws. Leaving it out silently would send the model a false
-  transcript. Encoders return messages and tool definitions, never whole
+  transcript. Reasoning written by another provider is the one exception
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#the-encoders-fail-loudly)). Encoders return messages and tool definitions, never whole
   requests, so request-level fields stay with the host.
 - **Loop options.** Extend the loop with an optional hook or flag whose
   absence leaves the event sequence unchanged and which journals what was

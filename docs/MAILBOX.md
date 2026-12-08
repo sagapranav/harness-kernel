@@ -17,7 +17,7 @@ running loop, so the loop's conditional appends keep working.
 | ---------------------------- | ---------------------------------------------------------------------------- |
 | `MailboxStore`               | The port: send, look up, read in order, acknowledge, list pending recipients |
 | `MemoryMailboxStore`         | Adapter that keeps mail in memory, for one instance                          |
-| `FileMailboxStore` (`/node`) | Adapter that keeps mail in one file, for one writing instance                |
+| `FileMailboxStore` (`/node`) | Adapter that keeps mail in one file, for one writing process                 |
 | `runAgentLoop({ mailbox })`  | Moves pending mail into the recipient's journal between turns                |
 | `receiveMailbox()`           | Does the same between loop calls                                             |
 | `waitForMailbox()`           | Waits, with a timeout, until a session has pending mail                      |
@@ -298,8 +298,10 @@ file, syncs it, renames it over the old file, and syncs the directory and its
 parent. Temporary files left by a crash are ignored. A committed file that is
 corrupt, or that has an unknown version, throws when the store reads it.
 
-Use one writing instance per root. The store reads and rewrites the whole
-file, so its cost grows with the amount of mail; it suits local work and
+Use one writing process per root. The store reads and rewrites the whole
+file, so a second writing process loses updates without an error
+([STORAGE.md](STORAGE.md#sharing-a-file-root-between-processes)), and its
+cost grows with the amount of mail; it suits local work and
 serves as a reference for the contract. It needs a persistent filesystem
 with atomic rename and directory sync. It has no locks across processes, no
 replication, no backups and no cleanup of old mail. Other processes may open

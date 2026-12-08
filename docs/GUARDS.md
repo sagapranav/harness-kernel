@@ -5,8 +5,9 @@ you set them.
 
 - The **authorization gate** (`authorizeAction`) is a hook the loop calls
   before every tool call. It answers allow, deny, or ask someone first.
-- The **budget** (`budget`) stops the loop before a model call once the
-  session has used a set amount of money, tokens, tool calls or model calls.
+- The **budget** (`budget`) is checked before each model call and stops the
+  loop once the session has used a set amount of money, tokens, tool calls
+  or model calls.
 
 The kernel records what was decided and what was measured. The rules, the
 approval experience and the prices are the host's. [LOOP.md](LOOP.md)
@@ -52,11 +53,7 @@ export function runWithGate(options: AgentLoopOptions): Promise<LoopOutcome> {
         return { decision: "allow", grant: `approval:${key}` };
       if (answer === "rejected")
         return { decision: "deny", reason: "the release manager declined" };
-      return {
-        decision: "ask",
-        reason: "deploys need a release manager",
-        request: { approvalKey: key },
-      };
+      return { decision: "ask", reason: "deploys need a release manager" };
     },
   });
 }
@@ -70,7 +67,12 @@ in the order the model issued them, and all of them are decided before any
 of them runs. A gate that blocks (on an inline prompt, say) therefore delays
 the whole turn; return `ask` to defer instead. The hook is also called for
 tool calls that repair finds journaled but never started
-([LOOP.md](LOOP.md#resuming)).
+([LOOP.md](LOOP.md#resuming)), except in a loop call whose signal is already
+aborted, which asks nothing and starts nothing. Under
+`recoverMalformedToolCalls`, the malformed calls of a turn get their error
+results before the gate is asked about the others, so a gate that holds or
+throws leaves no malformed call unanswered
+([CUTOFF.md](CUTOFF.md#cut-off-tool-calls)).
 
 The hook receives a copy of the `ActionInvocation`. It decides; it cannot
 edit. Changing the tool name, the input, or any other field of the object has
@@ -85,9 +87,9 @@ consultation, so it cannot be a key. `call.id` is stable, but with a provider
 that reuses IDs from turn to turn, an approval keyed on it would also answer
 a later call. The field is typed optional because hosts can build an
 `ActionInvocation` by hand; the loop sets it on every one it passes to the
-gate. The snippet puts the key in `request`, which is journaled with the
-request, so the part of your system that collects the answer can read it
-there.
+gate. The host does not have to carry the key anywhere itself: the loop
+puts it in the outcome's `heldCalls` and on both authorization events
+([After an authorization checkpoint](#after-an-authorization-checkpoint)).
 
 ### What each decision does
 
@@ -129,15 +131,29 @@ need not parse `reason`:
   reason: "1 action(s) await authorization",
   awaiting: "authorization",
   heldCallIds: ["call_abc"],
+  heldCalls: [
+    {
+      callId: "call_abc",
+      idempotencyKey: "session_1:call_abc",
+      requestEventId: "evt_12",
+    },
+  ],
 }
 ```
+
+`heldCalls` lists the same calls as `heldCallIds`, in the same order. Each
+entry gives the `idempotencyKey` to file the approval under, which is the
+value the gate will see when it is asked about that call again, and the ID
+of the call's `authorization.requested` event. An outcome journaled before
+version 0.3.2 has only `heldCallIds`.
 
 What the host does next:
 
 1. Show the request to whoever may approve it. The journal has an
-   `authorization.requested` event for each held call, carrying the `reason`
-   and `request` the hook returned.
-2. Store the answer where the hook will find it.
+   `authorization.requested` event for each held call, carrying the
+   `idempotencyKey`, and the `reason` and `request` the hook returned.
+2. Store the answer under the call's `idempotencyKey`, where the hook will
+   find it.
 3. Call `runAgentLoop()` again with the same options. The gate is consulted
    again for each held call. On `allow` the call runs and the loop goes on;
    on `deny` the model is told and the loop goes on.
@@ -150,22 +166,25 @@ while (
   outcome.status === "checkpointed" &&
   outcome.awaiting === "authorization"
 ) {
-  const events = await options.journal.read(options.sessionId);
-  for (const event of events) {
-    if (event.type !== EVENT_TYPES.authorizationRequested) continue;
-    const { approvalKey } = event.data.request as { approvalKey: string };
-    if (approvals.has(approvalKey)) continue;
-    approvals.set(approvalKey, await askReleaseManager(event.data));
+  for (const held of outcome.heldCalls ?? []) {
+    approvals.set(held.idempotencyKey, await askReleaseManager(held));
   }
   outcome = await runWithGate(options);
 }
 ```
 
+A part of your system that never saw the outcome (an approval screen fed
+from the journal, say) reads the same key from the events with
+`eventData(event, EVENT_TYPES.authorizationRequested)?.idempotencyKey`
+([EVENTS.md](EVENTS.md#reading-event-data)). `projectToolCalls(events)`
+lists every tool call of a journal with its key and whether it is waiting
+([EVENTS.md](EVENTS.md#tool-call-identity)).
+
 Call the loop again when the answer has arrived, not on a timer. Each loop
 call that gets `ask` again adds one `authorization.decided` and one
-`run.completed` event, and no second request. A queue worker should schedule
-the continuation for when the approval lands
-([ORCHESTRATION.md](ORCHESTRATION.md)).
+`run.completed` event, and no second request. A queue worker ends its work
+item at this checkpoint and dispatches the session again when the approval
+lands ([ORCHESTRATION.md](ORCHESTRATION.md#from-loop-outcome-to-queue)).
 
 Keep the hook set for the life of a session that uses it. A loop call
 without the hook does not run a held call (it returns the same checkpoint),
@@ -174,8 +193,10 @@ but it runs every other unstarted call unasked.
 **What is journaled.** One `authorization.decided` event per consultation;
 one `authorization.requested` event per hold; and a tool-result message for
 each denied or held call, marked in its `metadata.status` as `denied` or
-`awaiting_authorization` (exported as `AWAITING_AUTHORIZATION_STATUS`).
-[EVENTS.md](EVENTS.md) has the fields. The two event types are not part of
+`awaiting_authorization` (exported as `DENIED_STATUS` and
+`AWAITING_AUTHORIZATION_STATUS`). Both events carry the call's
+`idempotencyKey`. [EVENTS.md](EVENTS.md#authorization-and-budget) has the
+fields. The two event types are not part of
 the model's context.
 
 ### The transcript while a call is held
@@ -307,9 +328,8 @@ survives crashes and carries across loop calls.
   whole-prompt tokens across providers, read `cache.totalInputTokens` from
   the telemetry projection and stop through `shouldCheckpoint`.
 - `maxModelCalls` counts a call that threw and was retried, a call whose
-  reply was rejected, and a call lost to a crash. It is checked between
-  turns, so the retries of one turn can carry the count past the bound;
-  limit those in your `modelRetryDelayMs` hook.
+  reply was rejected, and a call lost to a crash. It is checked before each
+  retry too, so retries stop at the bound.
   [LOOP.md](LOOP.md#turn-limit-and-model-call-budget) compares it with
   `maxTurns`.
 
@@ -335,8 +355,9 @@ spent.
 
 ### When the budget stops a loop call
 
-The check runs before each turn. A bound is the amount that may be used: when
-measured usage reaches it (`measured >= limit`), no further model call
+The bounds are read before each model call, and before each retry of one
+that threw. A bound is the amount that may be used: when measured usage has
+reached it (`measured >= limit`) at that point, no further model call
 starts. The loop appends `budget.exceeded` and returns:
 
 ```text
@@ -348,15 +369,21 @@ reached at once, the first in the table's order is reported. What the host
 does next is its decision: raise the bound and call again, summarize, hand
 off to a person, or stop.
 
-Two consequences of checking between turns:
+Three consequences of checking before model calls and nowhere else:
 
-- **The budget is not a meter inside a turn.** The model call that crosses a
-  bound completes, and its tool calls run, before the next check sees the
-  total. Set bounds with one turn of headroom.
+- **A tool call the model already issued is completed.** The model call
+  that crosses a bound completes, and its tool calls run, before the next
+  check sees the total. The budget stops the next model call, not the turn
+  in flight. Set bounds with one turn of headroom.
+- **Retries are checked.** A model call that throws and is retried by
+  `modelRetryDelayMs` is measured again before each retry, so
+  `maxModelCalls`, and the cost and tokens a `ModelCallError` reports, stop
+  a run of retries at the bound.
 - **Repair comes first.** Repair on entry runs before the first check. A
   tool call that was journaled but never started, including a held call the
-  gate now allows, runs even when the budget is spent; the check that
-  follows then stops the loop before any model call. If repair itself ends
+  gate now allows, runs even when the budget is spent (with `maxActions: 1`
+  already used, the measurement then reads 2); the check that follows stops
+  the loop before any model call. If repair itself ends
   the loop call (with a checkpoint, say), the budget is not measured in that
   loop call.
 
@@ -372,13 +399,15 @@ of any model call in scope cannot be established, the loop call returns
 `failed` at the next check, and `error` names the call. Without `maxCostUsd`,
 cost is not needed and its absence is not an error.
 
-| The model call                                     | Is priced by                                     |
-| -------------------------------------------------- | ------------------------------------------------ |
-| Completed, and its telemetry has `costUsd`         | That figure                                      |
-| Completed, with no `costUsd`                       | `priceModelCall(telemetry)`                      |
-| Was lost to a crash before its reply was journaled | `priceInterruptedCall(call)`                     |
-| Got a reply the loop rejected as a protocol error  | The reply's own telemetry, when it was journaled |
-| Threw, so no reply arrived                         | Nothing: it is counted as free                   |
+| The model call                                                      | Is priced by                                     |
+| ------------------------------------------------------------------- | ------------------------------------------------ |
+| Completed, and its telemetry has `costUsd`                          | That figure                                      |
+| Completed, with no `costUsd`                                        | `priceModelCall(telemetry)`                      |
+| Was lost to a crash before its reply was journaled                  | `priceInterruptedCall(call)`                     |
+| Got a reply the loop rejected as a protocol error                   | The reply's own telemetry, when it was journaled |
+| Threw a plain error, or a `ModelCallError` without telemetry        | Nothing: the call is free                        |
+| Threw a `ModelCallError` whose telemetry has a valid `costUsd`      | That figure                                      |
+| Threw a `ModelCallError` whose telemetry has usage and no `costUsd` | `priceModelCall(telemetry)`                      |
 
 - Supply `priceModelCall` whenever your provider's telemetry may lack
   `costUsd`. It receives the whole telemetry, so it can price cache reads
@@ -394,8 +423,14 @@ cost is not needed and its absence is not an error.
 - A rejected reply was produced and billed. The loop journals its real
   telemetry only when a `budget` is set at the time, so a session that might
   later get a cost bound should run with a `budget` from the start.
-- If your provider bills for requests that fail in transit, account for that
-  outside the kernel.
+- A call that threw is free when the error says nothing about usage: a
+  plain error, or a `ModelCallError` without `telemetry`. A `ModelCallError`
+  whose telemetry reports usage and no `costUsd` is a call that used tokens
+  at an unknown cost, so it is priced like a completed call without a
+  figure: by `priceModelCall`, and unpriced without the hook
+  ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)).
+  If your provider bills for requests that fail in transit, that is how to
+  account for them.
 
 [TELEMETRY.md](TELEMETRY.md) explains how each case appears in the journal
 and in the telemetry summary, which uses the same definitions.

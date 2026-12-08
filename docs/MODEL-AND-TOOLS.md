@@ -1,10 +1,15 @@
 # The model invoker and the action executor
 
-The loop never sends a request to a model and never runs a tool. The host
-supplies two objects that do: a `ModelInvoker` and an `ActionExecutor`. This
-guide says what each receives, what it must return, and what the loop does
-with the answer. [LOOP.md](LOOP.md) covers the loop itself, and
-[PROVIDERS.md](PROVIDERS.md) has complete invokers for two provider families.
+`runAgentLoop()` never sends a request to a model and never runs a tool. The
+host (your program) supplies two objects that do: a `ModelInvoker` and an
+`ActionExecutor`. This guide says what each receives, what it must return,
+and what the loop does with the answer. It also covers ending a run from a
+tool result and testing a host without a provider.
+
+[LOOP.md](LOOP.md) covers the loop itself: its options, its outcomes, and
+resuming. [PROVIDERS.md](PROVIDERS.md) has complete invokers for two
+provider families, and [CONCEPTS.md](CONCEPTS.md#glossary) defines the terms
+used here.
 
 ## Writing a model invoker
 
@@ -37,10 +42,9 @@ An invoker does five things:
 The kernel ships encoders and normalizers for the OpenAI and Anthropic
 formats; [PROVIDERS.md](PROVIDERS.md) has complete invokers built on them.
 
-The reply must be plain JSON and contain at least these fields. The stand-in
-model in [the first snippet](LOOP.md#a-first-loop-call) returns exactly this
-minimum; an invoker that returns prepared replies in order is all a test
-needs.
+The reply must be plain JSON and contain at least these fields.
+`scriptedModel()` builds exactly this minimum around a prepared reply
+([Testing without a provider](#testing-without-a-provider)).
 
 | Field                                          | Requirement                                                           |
 | ---------------------------------------------- | --------------------------------------------------------------------- |
@@ -96,23 +100,143 @@ so nothing durable depends on anyone having watched the stream.
 ### When the invoker throws
 
 A thrown error means no reply arrived. The loop appends
-`model.call.completed` with `error` set to the error's message and zeroed
-telemetry, then decides whether to try again:
+`model.call.completed` with `error` set to the error's message and
+placeholder telemetry (`latencyMs: 0`, zero usage, `stopReason: "error"`),
+then decides whether to try again:
 
 - With no `modelRetryDelayMs` hook, or when `signal` is aborted, the loop
   call returns `failed` with that message.
-- Otherwise the loop calls `modelRetryDelayMs(error, attempt)`. `attempt` is
-  1 after the first failure of the turn and grows by one per failure.
+- Otherwise the loop calls `modelRetryDelayMs(error, attempt)` with the value
+  the invoker threw. `attempt` is 1 after the first failure of the turn and
+  grows by one per failure.
 - Return a number of milliseconds (`0` for none) to wait and retry the same
   turn. Each attempt is journaled as its own `model.call.started` and
-  `model.call.completed` pair and counts toward `budget.maxModelCalls`; the
-  turn counts once toward `maxTurns`.
+  `model.call.completed` pair and counts toward `budget.maxModelCalls`,
+  which is checked before each retry; the turn counts once toward
+  `maxTurns`.
 - Return `null` to stop: the loop call returns `failed`. An abort during the
   wait returns `cancelled`.
 
-The loop puts no bound on retries; your hook returns `null` when it has had
-enough. Which errors are worth retrying, and the backoff, are the host's
+Apart from the budget, the loop puts no bound on retries; your hook returns
+`null` when it has had enough. Which errors are worth retrying, and the backoff, are the host's
 decisions.
+
+### Saying what failed with `ModelCallError`
+
+A plain `Error` leaves the journal with a message and nothing else. To
+record what is known about the failure, throw a `ModelCallError`:
+
+```ts
+// Fragment: assumes `response` (a fetch Response) and `started` (a Date.now() reading)
+// inside ModelInvoker.invoke.
+if (!response.ok) {
+  const requestId = response.headers.get("x-request-id");
+  throw new ModelCallError(`provider answered ${response.status}`, {
+    detail: { status: response.status, body: await response.text() },
+    latencyMs: Date.now() - started,
+    telemetry: requestId === null ? {} : { requestId },
+  });
+}
+```
+
+| Option      | Contents                                                                             |
+| ----------- | ------------------------------------------------------------------------------------ |
+| `detail`    | Any JSON the host knows about the failure: a status, an error code, a response body  |
+| `latencyMs` | How long the call ran before it failed                                               |
+| `telemetry` | What the provider reported before the failure: any `ModelTelemetry` field, any usage |
+| `cause`     | The underlying error, kept as `Error.cause`. Not journaled                           |
+
+**What is journaled.** The `model.call.completed` event of any thrown call
+has `error` and the placeholder telemetry. For a `ModelCallError` it also
+has `failure`, holding the `detail`, `latencyMs` and `telemetry` the error
+carried ([EVENTS.md](EVENTS.md#modelcallcompleted)). An error that carried
+nothing journals `failure: {}`. The constructor checks nothing: a field the
+loop cannot journal (a `detail` that is not JSON, a negative `latencyMs`) is
+left out and named in `failure.invalid`, and the loop call goes on as for
+any thrown call.
+
+**What it costs.** What the budget and the telemetry summary charge for a
+thrown call depends on what the error said:
+
+| The invoker threw                                             | The call costs                                                |
+| ------------------------------------------------------------- | ------------------------------------------------------------- |
+| A plain error, or a `ModelCallError` without `telemetry`      | Nothing                                                       |
+| A `ModelCallError` whose telemetry has a valid `costUsd`      | That figure                                                   |
+| A `ModelCallError` whose telemetry has usage and no `costUsd` | What `budget.priceModelCall` returns; unpriced without a hook |
+
+Tokens in `failure.telemetry.usage` count toward `budget.maxTokens`. An
+unpriced call makes a loop call with `maxCostUsd` return `failed`
+([GUARDS.md](GUARDS.md#calls-that-cannot-be-priced)), so an invoker that
+reports the usage of a failed call reports its cost too, or the host
+supplies `priceModelCall`. The budget is checked before each retry, so
+what a failed call reports can end a run of retries.
+
+**One copy of the kernel.** The loop recognizes the error with `instanceof`,
+so the class must come from the same copy of the kernel as `runAgentLoop()`.
+If a dependency bundles its own copy and throws that copy's
+`ModelCallError`, the call is journaled as a plain thrown call: the message,
+and no `failure`.
+
+### Cancelling a model call
+
+The loop passes its `signal` to `invoke`. What the loop call returns after
+an abort during a model call depends on how the invoker reports it:
+
+| The invoker                                  | The loop call returns             |
+| -------------------------------------------- | --------------------------------- |
+| Returns a reply with `stopReason: "aborted"` | `cancelled`                       |
+| Throws (what `fetch` does when aborted)      | `failed`, with the thrown message |
+
+An invoker that throws on abort leaves the host unable to tell a user's
+cancel from a provider failure by the outcome's status. This wrapper turns
+the throw into a reply:
+
+```ts
+import {
+  createId,
+  nowIso,
+  type ModelInvoker,
+} from "@sagapranav/harness-kernel";
+
+/** Makes an aborted model call end the loop call `cancelled`. */
+export function cancellable(inner: ModelInvoker): ModelInvoker {
+  return {
+    async invoke(request, signal) {
+      try {
+        return await inner.invoke(request, signal);
+      } catch (error) {
+        if (signal?.aborted !== true) throw error;
+        // The abort ended the request: report it as a reply, not a failure.
+        return {
+          message: {
+            id: createId("msg"),
+            role: "assistant",
+            createdAt: nowIso(),
+            content: [],
+          },
+          telemetry: {
+            provider: request.config.provider.provider,
+            model: request.config.provider.model,
+            latencyMs: 0,
+            stopReason: "aborted",
+            usage: { inputTokens: 0, outputTokens: 0 },
+          },
+        };
+      }
+    },
+  };
+}
+```
+
+The reply's message is journaled and stays in the context. A streaming
+invoker that had received part of the answer returns that part as the
+content. The wrapper above returns no content, and providers reject an empty
+assistant message (`toAnthropicInput()` throws
+`Anthropic messages cannot be empty`), so an invoker used with it leaves
+empty messages out before it encodes:
+`request.context.messages.filter((message) => message.content.length > 0)`.
+[Cancelling a loop call](LOOP.md#cancelling-a-loop-call) lists what an abort
+does at every other point.
 
 ## Writing an action executor
 
@@ -300,3 +424,95 @@ Failure modes:
   receipt invalid: it becomes a `failed` receipt, the model sees the error,
   and the run does not complete. Without the option the field is journaled
   and ignored.
+
+## Testing without a provider
+
+The `/testing` subpath has three stand-ins, so a test or an example needs no
+hand-written `NormalizedModelResponse`. They are not exported from the
+package root: a stand-in model and repeating IDs have no place in a deployed
+harness, so the import says where they come from.
+
+```ts
+import {
+  SessionManager,
+  createMemoryStorage,
+  runAgentLoop,
+  type ActionExecutor,
+} from "@sagapranav/harness-kernel";
+import {
+  fixedRuntime,
+  scriptedModel,
+  userMessage,
+} from "@sagapranav/harness-kernel/testing";
+
+const runtime = fixedRuntime(); // counter IDs and a clock that never moves
+const storage = createMemoryStorage(runtime);
+const sessions = new SessionManager(storage.journal, storage.sessions, runtime);
+const config = {
+  id: "test-v1",
+  version: 1,
+  createdAt: runtime.nowIso(),
+  provider: { provider: "example", model: "scripted" },
+  tools: [],
+};
+const model = scriptedModel(
+  [{ toolCalls: [{ name: "lookup", input: { id: 7 } }] }, "Found it."],
+  { runtime },
+);
+const actions: ActionExecutor = {
+  async execute({ invocationId }) {
+    const content = [{ type: "text" as const, text: "row 7" }];
+    return { invocationId, status: "succeeded", content };
+  },
+};
+
+const session = await sessions.create(config);
+await storage.journal.append(session.id, userMessage("Find row 7."));
+const outcome = await runAgentLoop({
+  sessionId: session.id,
+  config,
+  journal: storage.journal,
+  model,
+  actions,
+  runtime,
+});
+console.log(outcome, model.seen.length); // { status: "completed", turns: 2 } 2
+```
+
+| Helper                            | What it gives                                                                       |
+| --------------------------------- | ----------------------------------------------------------------------------------- |
+| `scriptedModel(script, options?)` | A `ModelInvoker` that returns the next reply of `script` on each call               |
+| `userMessage(text, options?)`     | The append input for a user text message: `journal.append(id, userMessage("Hi"))`   |
+| `fixedRuntime({ now? })`          | A `RuntimeServices` with IDs `<prefix>_<n>` from one counter and a fixed `nowIso()` |
+
+A scripted reply is a string (a text answer) or an object. Every field of
+the object is optional:
+
+| Field              | Meaning                                                                        |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `text`             | A text block, placed before any tool call                                      |
+| `toolCalls`        | `{ id?, name, input?, inputParseError? }` each; `id` and `input` have defaults |
+| `content`          | The exact content blocks; `text` and `toolCalls` are then ignored              |
+| `stopReason`       | Default `tool_use` when the reply has a tool call, otherwise `end`             |
+| `usage`, `costUsd` | Reported usage, merged over zero usage; the cost, absent unless given          |
+| `latencyMs`        | Default 0                                                                      |
+| `metadata`         | The message's `metadata`                                                       |
+| `throws`           | Makes the call throw: a string becomes an `Error`, any other value is thrown   |
+
+- An entry of the script can also be a function `(request, call) => reply`,
+  and the whole script can be one such function, for a model that reacts to
+  what it is shown. `call` counts from 0.
+- A script that is a list throws `model script exhausted` when called past
+  its end.
+- `model.seen` holds the context messages of every call, copied at call
+  time, including calls that threw.
+- The telemetry's `provider` and `model` come from the request's config. The
+  reply is not validated, and the abort signal is ignored.
+- `userMessage()` takes its message ID and timestamp from the default
+  runtime. Pass `{ runtime }` as its second argument when a test compares
+  whole journals.
+- `fixedRuntime()` hashes with real SHA-256. Each call returns a new counter,
+  so pass one instance to the storage, the `SessionManager`, the loop and
+  the helpers of a test. Journals are then the same from run to run as long
+  as the tools of a turn finish in the same order. Its IDs repeat across instances and processes: use
+  it in tests only. The default `now` is exported as `FIXED_RUNTIME_NOW`.

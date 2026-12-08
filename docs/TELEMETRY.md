@@ -34,7 +34,7 @@ export async function sessionTelemetry(
 `throughEventId`). To add only new events, pass the previous snapshot as the
 fourth argument. `storage.projections` saves and loads snapshots.
 
-The projection's name is `telemetry` and its version is 3. A saved snapshot
+The projection's name is `telemetry` and its version is 4. A saved snapshot
 is keyed by version: one saved by another version is not loaded and cannot be
 extended, so rebuild it from the journal.
 
@@ -50,8 +50,8 @@ host adds a parent's summary to its children's. For one model call, read its
 | Field                 | Type                     | Meaning                                                                   |
 | --------------------- | ------------------------ | ------------------------------------------------------------------------- |
 | `modelCalls`          | `number`                 | `model.call.completed` events: every attempt, thrown or rejected included |
-| `actionCalls`         | `number`                 | `action.completed` events; a reconciled action has two and counts twice   |
-| `actionFailures`      | `number`                 | Of those, receipts with status `failed`                                   |
+| `actionCalls`         | `number`                 | `action.started` events: each action once, however many receipts it has   |
+| `actionFailures`      | `number`                 | `action.completed` events whose receipt has status `failed`               |
 | `inputTokens`         | `number`                 | Sum of `usage.inputTokens` as each provider reported it                   |
 | `outputTokens`        | `number`                 | Sum of `usage.outputTokens`                                               |
 | `cacheReadTokens`     | `number`                 | Sum of `usage.cacheReadTokens` as reported                                |
@@ -69,7 +69,15 @@ Providers disagree on whether `inputTokens` includes cached tokens, so across
 providers the top-level `inputTokens` is not a prompt size. Use
 `cache.totalInputTokens` for that ([CACHING.md](CACHING.md)). A call that
 threw or was rejected is journaled with zero usage and `stopReason: "error"`,
-so it adds to `modelCalls` and `stopReasons.error` and adds no tokens.
+so it adds to `modelCalls` and `stopReasons.error` and adds no tokens. The
+exception is a call that threw a `ModelCallError`: the tokens and the
+latency in its `failure` are added to the sums.
+
+`actionCalls` equals `measureBudgetUsage(events).actions` for a whole
+journal. Denied, held and malformed calls never start and are not counted.
+An executor that threw is a `failed` receipt and counts in `actionFailures`;
+a `pending` or `unknown` receipt does not, and an action reconciled to
+`failed` counts once.
 
 `CacheHealthSummary`, under `cache`:
 
@@ -102,10 +110,13 @@ Each model call falls into one of three groups:
   for it: a completed call with no `telemetry.costUsd`, a rejected response
   with no usable cost, or a call lost to a crash. `unpricedModelCalls` counts
   these.
-- **Thrown.** The `ModelInvoker` threw, so no response arrived and there is
-  nothing to price. `thrownModelCalls` counts these. They are treated as
-  free. If your provider bills for requests that fail in transit, this is the
-  number of calls to account for yourself.
+- **Thrown.** The `ModelInvoker` threw, so no response arrived.
+  `thrownModelCalls` counts these. A thrown call is free unless the invoker
+  threw a `ModelCallError` with telemetry. A `costUsd` in that telemetry is
+  added to `costUsd`; usage without a `costUsd` makes the call unpriced
+  ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)).
+  If your provider bills for requests that fail in transit and you record no
+  cost for them, this is the number of calls to account for yourself.
 
 When `unpricedModelCalls` is 0, `costUsd` is every cost the journal can know.
 When it is above 0, `costUsd` is a lower bound, and a `costUsd` of 0 means the
@@ -119,14 +130,17 @@ non-negative finite number.
 | `model.call.completed`, no `error`, with `telemetry.costUsd`                           | adds it   |                      |                    |
 | `model.call.completed`, no `error`, no `telemetry.costUsd`                             |           | +1                   |                    |
 | `model.call.completed` with `error`, no `responseTelemetry`: it threw                  |           |                      | +1                 |
+| The same, with `failure.telemetry.costUsd`: it threw and reported a cost               | adds it   |                      | +1                 |
+| The same, with usage in `failure.telemetry` and no `costUsd`                           |           | +1                   | +1                 |
 | `model.protocol.error` after that event: a response came and was rejected              |           | +1                   | -1                 |
 | `model.call.completed` with `error`, `responseTelemetry` has a `costUsd`               | adds it   |                      |                    |
 | `model.call.completed` with `error`, `responseTelemetry` is `null` or has no `costUsd` |           | +1                   |                    |
 | `model.call.interrupted`, `phase: "invoke"`: the call was lost to a crash              |           | +1                   |                    |
 | `model.call.interrupted`, `phase: "record"`: only the message was lost                 |           |                      |                    |
 
-`lastModelCallThrown` is how the fold applies the fourth row: it is true
-while the latest `model.call.completed` is counted as thrown.
+`lastModelCallThrown` is how the fold applies the `model.protocol.error`
+row: it is true while the latest `model.call.completed` is counted as
+thrown.
 
 ### The budget measures the same way
 
@@ -202,21 +216,17 @@ was lost:
 ```ts
 import {
   EVENT_TYPES,
-  type FingerprintComparison,
+  eventData,
   type JournalEvent,
 } from "@sagapranav/harness-kernel";
-
-type FingerprintChange = FingerprintComparison & {
-  previousEventId: string;
-  expectedRebuild?: { cause: "compaction"; compactionEventId: string };
-};
 
 /** Model calls whose cacheable prefix changed with no compaction to explain it. */
 export function unexpectedCacheBreaks(events: JournalEvent[]): JournalEvent[] {
   return events.filter((event) => {
-    if (event.type !== EVENT_TYPES.modelCallStarted) return false;
-    const change = event.data.fingerprintChange as
-      FingerprintChange | undefined;
+    const change = eventData(
+      event,
+      EVENT_TYPES.modelCallStarted,
+    )?.fingerprintChange;
     if (change === undefined || change.expectedRebuild !== undefined)
       return false;
     return (

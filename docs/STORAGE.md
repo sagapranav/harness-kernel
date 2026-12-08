@@ -108,24 +108,26 @@ per line. It appends with a sync to disk before `append` resolves, and it
 validates the whole chain whenever it loads a file.
 
 Appends made through one `JsonlJournalStore` instance are serialized for each
-session. The adapter takes no lock across instances or processes. Several
-processes may share one root as long as each session has one writer at a time:
-before each append the adapter checks whether the file changed and reloads it,
-so a session can pass from one process to the next. Two writers that append to
-the same session at the same moment can both succeed and write the same
-sequence twice; the next read of that journal then throws. Any number of
-processes may read. For several writers on one session, use a journal with a
-transactional head check and a journal lease
-([ORCHESTRATION.md](ORCHESTRATION.md#queue-leases-and-journal-leases)).
+session. The adapter takes no lock across instances or processes: a session
+may have one writer at a time, and
+[Sharing a file root between processes](#sharing-a-file-root-between-processes)
+says exactly what that allows.
 
-A crash in the middle of a write can leave a partial last line. The adapter
-handles exactly that case: reads ignore a last line that is not complete
-JSON, and the next append cuts the file back to the end of the last complete
-line before it writes. This removes no event. `append` resolves only after
-its line is written and synced, so a partial line was never reported as
-stored and no read ever returned it. A line that does not parse anywhere
-before the last line is corruption, and every read of that journal throws.
-The adapter never repairs or rewrites a complete line.
+The last line of the file gets special treatment, because a crash can cut a
+write short:
+
+| The last line                          | Reads                     | The next append                                          |
+| -------------------------------------- | ------------------------- | -------------------------------------------------------- |
+| Ends in a newline                      | Return it                 | Adds one line                                            |
+| Is whole JSON with no newline after it | Return it: it is an event | Writes the missing newline and the new line in one write |
+| Does not parse as JSON                 | Ignore it                 | Cuts the file back to the last whole line, then writes   |
+
+Cutting off a line that does not parse removes no event. `append` resolves
+only after its line is written and synced, so a partial line was never
+reported as stored and no read ever returned it. A line that does not parse
+anywhere before the last line is corruption, and every read of that journal
+throws `invalid journal JSON at <path>:<line>`. The adapter never repairs or
+rewrites a whole line.
 
 ## Artifacts
 
@@ -200,6 +202,22 @@ value again succeeds, and putting a different value under an existing ID
 throws. An adapter needs a unique key plus a comparison of the stored value
 (the `jsonEqual` helper), or a hash of the canonical JSON (`canonicalJson`).
 
+A config is compared whole: every field counts, `createdAt` and `version`
+included. A different config under a stored ID throws an error that names
+the fields that differ:
+
+```text
+immutable config conflict: support-agent-v1: createdAt differs from the config
+already stored under this id. A config is stored once per id; keep its fields
+constant or give the changed config a new id.
+```
+
+The usual cause is a config with a fixed `id` and `createdAt: nowIso()`. It
+works with memory storage and throws on the second start with file storage.
+Write a config with a fixed `id` as a constant, `createdAt` included, and
+give a changed config a new `id`. A different descriptor under a stored session ID throws
+`immutable session conflict: <id>`.
+
 ### Listing sessions
 
 `listSessions()` is an optional method. `MemorySessionCatalog` and
@@ -243,10 +261,82 @@ suits a local store and is a reason to move a large catalog to an indexed one.
 | `coordination` | `single_instance`, `single_process`, `multi_process` or `distributed` |
 | `notes`        | Optional free text                                                    |
 
-A profile is a declaration by the adapter's author, not a proof. The file
-bundle declares its journal `single_instance` and its other three ports
-`multi_process`. Use the profile to decide whether an adapter fits a
-deployment, and use the conformance checks to test what it actually does.
+A profile is a declaration by the adapter's author, not a proof. Use the
+profile to decide whether an adapter fits a deployment, and use the
+conformance checks to test what it actually does.
+
+### Sharing a file root between processes
+
+The file adapters take no lock. What several processes may do on one root:
+
+| Port        | `coordination`    | Safe                                                            | Not safe                                 |
+| ----------- | ----------------- | --------------------------------------------------------------- | ---------------------------------------- |
+| Journal     | `single_instance` | Each process writes different sessions; any process reads any   | Two writers on one session at one moment |
+| Artifacts   | `multi_process`   | Everything: bytes are written once under their digest           | Nothing                                  |
+| Projections | `multi_process`   | Everything: a snapshot is replaced whole, and the last one wins | Nothing                                  |
+| Sessions    | `multi_process`   | Everything: each descriptor and config is written once          | Nothing                                  |
+| Mailbox     | `single_instance` | One writing process per root; other processes read              | A second writing process                 |
+
+The `coordination` value has no word for "many processes, one writer per
+session", so the journal declares `single_instance` and its `notes` carry
+the rule.
+
+**Readers.** A process that reads while another writes sees whole states.
+`read()` and `head()` return a whole valid prefix of the journal: a line in
+flight is left out, and what was read before never changes.
+`listSessions()` skips a session whose descriptor is not in place yet. An
+artifact is absent or whole. A projection is the old snapshot or the new
+one. Mailbox reads see a whole snapshot.
+
+**One session, one writer at a time.** Processes may write one session one
+after another: a hand-off after a process exits, or strict turns. Before
+each append the adapter checks whether the file changed since it last wrote
+and reads it again if so, and an append with a stale `expectedHeadId` is
+refused with `JournalConflictError`.
+
+**Two writers on one session at one moment are not prevented.**
+`expectedHeadId` does not prevent it either, because the head is checked and
+the line written in two steps. Both appends report success, and both lines
+are on disk, whole, with the same sequence number. From then on every
+`read()`, `head()` and `append()` of that session, from any process, throws
+`non-contiguous sequence at <event ID>` until one of the two lines is
+removed by hand. Nothing is overwritten and other sessions are unaffected:
+the fault is detected loudly on the next read, not prevented. Give each
+session one writer at a time with a queue or a lease your host owns, or use
+a `JournalStore` with a transactional head check and a journal lease
+([ORCHESTRATION.md](ORCHESTRATION.md#queue-leases-and-journal-leases)).
+
+**The file mailbox takes one writing process per root.** `send()` and
+`acknowledge()` each replace the whole snapshot, so a second writing process
+loses updates silently: a message reported as sent, or an acknowledgement,
+disappears with no error. A sender and a recipient in different processes
+need another `MailboxStore`.
+
+**Temporary files.** Each adapter writes a temporary file and moves it into
+place. The file is named
+`<target>.<sha256 of a runtime ID>.<pid>.<16 hex characters>.tmp`. One left
+behind by a crash never blocks a later write and is never read. Nothing
+removes leftovers.
+
+Each port's `profile.notes` states its rule, so a host can print it
+(`storage.profile.journal.notes`, `mailbox.profile.notes`):
+
+```text
+journal      Processes may write different sessions and read any session at
+             once. One writer per session at a time: overlapping appends to
+             one session are not prevented and leave a journal that fails to
+             read. Replace for concurrent writers of one session.
+artifacts    Content-addressed and written once; the same bytes from several
+             processes are stored once.
+projections  Last atomic replacement wins; projections are disposable.
+sessions     Descriptors and configs are written once; the same value from
+             several processes is stored once, a different value under the
+             same id is refused.
+mailbox      One writing process per root: send and acknowledge replace the
+             whole snapshot, and a second writing process silently loses
+             updates. Other processes may read. Atomic snapshots, O(n) I/O.
+             Replace for a sender and recipient in different processes.
+```
 
 ## Conformance checks
 
@@ -303,8 +393,9 @@ so they are not part of `HarnessStorage`.
 | `WorkQueue`          | Work items, queue leases, retries     | `MemoryWorkQueue`                        | [ORCHESTRATION.md](ORCHESTRATION.md) |
 | `FencedJournalStore` | A journal plus its journal lease      | `MemoryFencedJournalStore`               | [ORCHESTRATION.md](ORCHESTRATION.md) |
 
-`FileMailboxStore` (from `/node`) is durable and takes one writing instance
-per root. It replaces a flushed snapshot file atomically on each change. The
+`FileMailboxStore` (from `/node`) is durable and takes one writing process
+per root ([above](#sharing-a-file-root-between-processes)). It replaces a
+flushed snapshot file atomically on each change. The
 mailbox port has its own profile and its own check, `checkMailboxStore()`. The
 queue and the journal lease are checked by `checkOrchestration()`.
 

@@ -281,7 +281,8 @@ uses up continuation count. What the loop repairs by itself when it starts
 ## From loop outcome to queue
 
 Your handler decides how each loop outcome maps to a queue resolution, because
-only your host knows which failures are safe to retry. A reasonable mapping:
+only your host knows which failures are safe to retry. This mapping follows
+from what the queue can do:
 
 | Loop outcome                                               | Handler returns                | The queue then                                      |
 | ---------------------------------------------------------- | ------------------------------ | --------------------------------------------------- |
@@ -299,12 +300,30 @@ only your host knows which failures are safe to retry. A reasonable mapping:
 | The loop throws a conflict error                           | `failed`, `retryable: true`    | Requeues it; the next delivery resumes              |
 
 For the two waiting rows, the session is not finished but this work item has
-nothing more to do. End it, and when the approval is journaled or the action
-is reconciled, dispatch the session again under a new work ID. To reconcile,
-give the loop a `reconcileAction` hook, or append the result with
-`appendActionReconciliation()` before the next loop call
-([Resuming](LOOP.md#resuming)). How a held call gets its answer is in
-[After an authorization checkpoint](GUARDS.md#after-an-authorization-checkpoint).
+nothing more to do. The queue has no paused state: a `checkpointed`
+resolution makes the item ready again at once and uses up one continuation
+each time, and a completed item is not reopened. So end the item, with the
+outcome as its result, and dispatch the session again under a new work ID
+when the answer exists:
+
+```ts
+// Fragment: assumes `dispatcher`, `session`, and `outcome`, the loop outcome the
+// first work item completed with (`awaiting: "authorization"`).
+const [held] = outcome.heldCalls ?? [];
+if (held !== undefined) {
+  // Derived from the request, so dispatching twice is one work item.
+  await dispatcher.dispatch(session.id, {
+    workId: `session:${session.id}:after:${held.requestEventId}`,
+  });
+}
+```
+
+Dispatch once the approval is stored where the gate will find it, under each
+held call's `idempotencyKey`
+([After an authorization checkpoint](GUARDS.md#after-an-authorization-checkpoint)).
+For a reconciliation, give the loop a `reconcileAction` hook, or append the
+result with `appendActionReconciliation()` before the next loop call
+([Resuming](LOOP.md#resuming)).
 
 A model call that fails for a moment can also be retried inside the delivery
 with the `modelRetryDelayMs` loop option, which uses no queue attempt.
@@ -332,30 +351,41 @@ sub-agent pattern). The tool's executor forks a child and enqueues work for
 it with `SessionWorkDispatcher`:
 
 ```ts
-// Fragment: assumes sessions, queue and childConfig from your host, and invocation from ActionExecutor.execute.
+// Fragment: assumes sessions, queue, journal and childConfig from your host, and invocation from ActionExecutor.execute.
 const dispatcher = new SessionWorkDispatcher(sessions, queue);
 
 const { session: child } = await dispatcher.forkAndDispatch(
   invocation.sessionId,
   childConfig,
   {
-    id: `child:${invocation.idempotencyKey}`,
+    id: `child_${invocation.idempotencyKey}`,
     purpose: "Collect evidence from the account portal",
     linkInParent: false,
   },
   { requiredCapabilities: ["agent", "browser"] },
 );
+await journal.append(
+  child.id,
+  userMessage("Task: collect evidence from the account portal."),
+);
 ```
+
+This is the spawn recipe of
+[Spawning a child from a tool call](LOOP.md#spawning-a-child-from-a-tool-call)
+with the child's loop call moved to a worker:
 
 - **`linkInParent: false`** is required here, because the executor runs
   during the parent's own loop call and that loop is the only writer of the
   parent's journal. Forking from outside a loop call (an API handler, a
   workflow step) keeps the default, which records `child.started` in the
   parent's journal.
-- **A stable child ID** makes the call repeatable. When a session with that
-  ID already exists, `forkAndDispatch()` reuses it, writes any start event
-  a crash left missing, and enqueues the same work item. A fresh ID on every
-  retry would start a second child.
+- **A child ID from the idempotency key** makes the call repeatable. When a
+  session with that ID already exists, `forkAndDispatch()` reuses it, writes
+  any start event a crash left missing, and enqueues the same work item. A
+  fresh ID on every retry would start a second child.
+- **The task is the child's first message.** The fork point is inside the
+  parent's turn, so the child does not inherit the assistant message that
+  asked for it ([What a child inherits](LOOP.md#what-a-child-inherits)).
 - **The child's config** names its own provider and model, independent of the
   parent's.
 

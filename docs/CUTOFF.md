@@ -1,8 +1,11 @@
 # Output that was cut off
 
 A model's output can stop before it is finished, because it reached
-`maxOutputTokens` or because the provider ended the stream. Two options let
-the loop respond instead of stopping:
+`maxOutputTokens` or because the provider ended the stream. By default
+`runAgentLoop()` stops and leaves the decision to the host. Two loop options
+([LOOP.md](LOOP.md#options)) let the loop respond instead, each up to a
+bound. This guide covers both, the bound they share, and what the host's
+`ModelInvoker` must do for the first one.
 
 |                      | Cut-off tool call                                                 | Cut-off answer                                      |
 | -------------------- | ----------------------------------------------------------------- | --------------------------------------------------- |
@@ -39,6 +42,9 @@ parser's message. With `recoverMalformedToolCalls`:
   telemetry, and the assistant message is journaled as it arrived.
 - The malformed call is not shown to the gate and is not run. It has no
   `action.started` and does not count toward `budget.maxActions`.
+- The malformed calls of a turn are answered first, before the gate is
+  asked about the turn's other calls. A gate that holds a call or throws
+  therefore never leaves a malformed call without its result.
 - It gets this tool result, with `isError: true`, so every call of the turn
   is answered:
 
@@ -53,6 +59,10 @@ parser's message. With `recoverMalformedToolCalls`:
   falls at the end of the output, so the usual shape is complete calls
   followed by one incomplete call, and the model has to resend only that one.
 
+The result message's `metadata` is
+`{ status: "malformed_call", parseError, stopReason }`
+([EVENTS.md](EVENTS.md#message-metadata-the-loop-writes)).
+
 `<stopReason>` is the reply's `telemetry.stopReason` as the normalizer
 reported it: `length`, `unknown` for a stream that ended without a finish
 reason, or `tool_use` from `fromOpenAIResponse()`, which reports that for any
@@ -62,12 +72,56 @@ call IDs and other protocol errors fail the loop call as they do without the
 option. A turn with a malformed call never completes a run under
 `completeOnReceipt`.
 
+### Wording the result yourself
+
+The default text cannot name your tools or give advice that fits them.
+`message` replaces it: a fixed string, or a function that writes the text of
+each malformed call's result:
+
+```ts
+// Fragment: assumes `options` (the five required options).
+const outcome = await runAgentLoop({
+  ...options,
+  recoverMalformedToolCalls: {
+    maxConsecutive: 2,
+    message: ({ call, parseError, stopReason }) =>
+      `${call.name} was not run: its arguments were cut off (${parseError}, ` +
+      `stop reason ${stopReason ?? "not recorded"}). ` +
+      `Write files in parts of at most 200 lines.`,
+  },
+});
+```
+
+The function is called once for each malformed call, live and during
+repair, before any call of that turn is shown to the gate or run. It
+receives `{ call, parseError, stopReason }`: a copy of the journaled
+`tool_call` block, its `inputParseError`, and the reply's stop reason
+(`null` when the journal records none). It returns the text synchronously.
+Only the text changes; the result is an error result with the same
+`metadata`.
+
+| The `message` value                                        | What happens                                                               |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Is neither a non-empty string nor a function               | `TypeError` before anything is appended                                    |
+| Is a function that throws                                  | The loop call returns `failed`; `error` names the call and the thrown text |
+| Is a function that returns anything but a non-empty string | The loop call returns `failed`; `error` names the call                     |
+
+The two `failed` errors read
+`recoverMalformedToolCalls.message failed for tool call <id> (<name>): <error>`
+and
+`recoverMalformedToolCalls.message returned an invalid text for tool call <id> (<name>): it must be a non-empty string`.
+In both cases no call of the turn has been shown to the gate or run, and the
+loop does not fall back to the default text. The next loop call finds the
+turn's calls unanswered and asks the function again.
+
+### Sending the malformed call back to the provider
+
 The next request contains the assistant message with the malformed call. The
 kernel's encoders reject such a call unless told otherwise, so the invoker
 passes the encoder option:
 
 ```ts
-// Fragment: inside your ModelInvoker.
+// Fragment: assumes `request` from ModelInvoker.invoke.
 const messages = toOpenAIChatInput(request.context.messages, {
   malformedToolCalls: "encode",
 });
@@ -92,7 +146,9 @@ object. An adapter that can tell a call was truncated sets the field itself.
 With `continueAfterOutputLimit`, the continue message's text is the `message`
 option, or by default
 `Your previous message reached the output limit and was cut off. Continue exactly where it stopped.`
-Its `metadata` is `{ status: "output_limit_continuation", continuesMessageId }`,
+`message` takes the same two forms here, a non-empty string or a function
+that returns one, and a function that fails ends the loop call `failed` in
+the same way. The continue message's `metadata` is `{ status: "output_limit_continuation", continuesMessageId }`,
 naming the cut-off assistant message. The model's continuation is a new
 assistant message. The loop does not join the pieces; stitching them for
 display is the host's.
@@ -135,10 +191,16 @@ model that alternates between a cut-off call and a cut-off answer reaches a
 bound too. `maxTurns` and `budget` apply as usual: a cut-off turn is a turn,
 and its model call is counted and priced like any other.
 
+An invalid option throws `TypeError` before anything is appended: a
+`maxConsecutive` that is not a non-negative integer, a `message` that is
+neither a non-empty string nor a function, or a key the option does not
+have (`<option>.<key> is not an option`).
+
 ## What stays with the host
 
 - The output limit itself (`maxOutputTokens` in the config) and whether to
   raise it after a `limited` outcome.
 - How many cut-off turns in a row are acceptable (`maxConsecutive`).
-- The wording of the continue message, when the default does not suit the
-  model.
+- The wording of the continue message and of a malformed call's result,
+  when the defaults do not suit the model.
+- Encoding with `malformedToolCalls: "encode"` in the `ModelInvoker`.

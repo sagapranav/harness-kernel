@@ -1,7 +1,7 @@
 # See what a run did
 
 Everything a session did is in its journal, so every way of looking at a run
-is a way of reading the journal. There are four, shortest first.
+is a way of reading the journal. There are five, shortest first.
 
 ## Read the journal and print it
 
@@ -19,9 +19,11 @@ for (const session of page?.sessions ?? []) {
 ```
 
 Sessions are listed oldest first; pass `page.nextCursor` back as `cursor` to
-read on ([STORAGE.md](STORAGE.md)). To see one event in full, print
-`event.data` with `console.dir(event.data, { depth: null })`.
-[EVENTS.md](EVENTS.md) says what each event type carries. Two that answer
+read on ([STORAGE.md](STORAGE.md#listing-sessions)). To see one event in
+full, print `event.data` with `console.dir(event.data, { depth: null })`.
+[EVENTS.md](EVENTS.md) says what each event type carries, and
+`eventData()` reads it with its type
+([EVENTS.md](EVENTS.md#reading-event-data)). Two that answer
 most questions: the last `run.completed` event holds the outcome of the most
 recent loop call in `data.outcome`, and each `message.appended` event holds
 one message of the conversation in `data.message`.
@@ -39,8 +41,9 @@ one message of the conversation in `data.message`.
 | `projections/<sha256 of session ID>/<sha256 of view name>-v<version>.json` | A saved snapshot of a derived view        |
 
 A derived view (a projection, in the code) is anything computed from a
-journal, such as the telemetry summary. Folder names are SHA-256 hashes because a session ID may be any string, so a
-journal cannot be found by its session ID by eye. Two ways to find one:
+journal, such as the telemetry summary. Folder names are SHA-256 hashes
+because a session ID may be any string, so a journal cannot be found by its
+session ID by eye. Two ways to find one:
 
 - The first line of every `events.jsonl` is the `session.started` event,
   which contains the session ID: `head -n 1 journals/*/events.jsonl`.
@@ -49,6 +52,19 @@ journal cannot be found by its session ID by eye. Two ways to find one:
 
 A mailbox is not part of this bundle; `FileMailboxStore` takes its own folder
 ([MAILBOX.md](MAILBOX.md)).
+
+Reading these files from another process while a host is running is safe: a
+reader sees whole events and whole files, never a line in flight. Do not
+append to a session another process is writing. Files ending in `.tmp` are
+leftovers of an interrupted write and are never read
+([STORAGE.md](STORAGE.md#sharing-a-file-root-between-processes)).
+
+## List the tool calls
+
+`projectToolCalls(events)` returns every tool call of a journal with what
+happened to it: whether it ran, what the gate decided, its receipt, its
+result, and one `status` word
+([EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)).
 
 ## Summarize what it cost
 

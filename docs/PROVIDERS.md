@@ -49,7 +49,10 @@ For every other call you supply the price ([TELEMETRY.md](TELEMETRY.md#cost)).
 
 The two invokers below are complete and compile as shown. They are examples
 that your host owns: they have no retry logic, no timeout and no rate-limit
-handling. What the loop does when an invoker throws is in
+handling. On a response that is not 2xx they throw a `ModelCallError` whose
+`detail` holds the status, the provider's request ID and the response body,
+so the journal records what the provider said and a `modelRetryDelayMs` hook
+can decide on the status. What the loop does when an invoker throws is in
 [When the invoker throws](MODEL-AND-TOOLS.md#when-the-invoker-throws).
 
 This one works against OpenAI Chat Completions, OpenRouter, and compatible
@@ -58,6 +61,7 @@ makes a plain request.
 
 ```ts
 import {
+  ModelCallError,
   createChatCompletionStreamAccumulator,
   fromOpenAIChatCompletion,
   sseJsonEvents,
@@ -107,8 +111,16 @@ export function chatCompletionsInvoker(apiKey: string): ModelInvoker {
         },
       );
       if (!response.ok || response.body === null) {
-        throw new Error(
-          `chat completions ${response.status}: ${await response.text()}`,
+        throw new ModelCallError(
+          `chat completions answered ${response.status}`,
+          {
+            detail: {
+              status: response.status,
+              requestId: response.headers.get("x-request-id"),
+              body: await response.text(),
+            },
+            latencyMs: Date.now() - started,
+          },
         );
       }
       let raw: unknown;
@@ -151,6 +163,7 @@ runs this composition against the live OpenRouter API.
 
 ```ts
 import {
+  ModelCallError,
   fromAnthropicMessage,
   toAnthropicInput,
   toAnthropicTools,
@@ -189,9 +202,14 @@ export function anthropicInvoker(apiKey: string): ModelInvoker {
         },
       );
       if (!response.ok) {
-        throw new Error(
-          `anthropic ${response.status}: ${await response.text()}`,
-        );
+        throw new ModelCallError(`anthropic answered ${response.status}`, {
+          detail: {
+            status: response.status,
+            requestId: response.headers.get("request-id"),
+            body: await response.text(),
+          },
+          latencyMs: Date.now() - started,
+        });
       }
       return fromAnthropicMessage(await response.json(), {
         model: config.provider.model,
@@ -237,6 +255,14 @@ and a snapshot of the exact response.
 | `preserveProviderMetadata` | `true`    | Keep each recognized block's original JSON in `providerMetadata.raw`      |
 | `rawArtifact`              | absent    | An `ArtifactRef` to the response you stored; replaces the inline snapshot |
 | `preserveRawResponse`      | `true`    | `false` keeps no snapshot, for when another layer stores the response     |
+
+`preserveProviderMetadata: false` drops each block's `providerMetadata.raw`
+and nothing else: the canonical fields stay, a `provider` block keeps its
+raw JSON, and `telemetry.providerMetadata` and the snapshot are unaffected.
+It has one consequence that is easy to miss: reasoning normalized with the
+option off cannot be sent back to its provider ([Reasoning](#reasoning)).
+With `rawArtifact`, the snapshot is `{ provider, rawArtifact }` with no
+inline copy, whatever `preserveRawResponse` says.
 
 The input must be plain JSON. A vendor SDK object that is a class instance, or
 a value such as a `Date`, is rejected with `TypeError`: convert it to its JSON
@@ -330,8 +356,9 @@ artifact it referred to:
 ```
 
 The model reads the placeholder, so the request states what was left out. Use
-it to keep encoding a journal after switching providers, or when a tool result
-holds an image you chose not to resolve. Errors in the structure of the
+it to keep encoding a journal that holds another provider's `provider`
+blocks after switching providers, or when a tool result holds an image you
+chose not to resolve. Errors in the structure of the
 messages (an invalid canonical message, a block on a role that cannot hold it)
 throw under either setting.
 
@@ -341,9 +368,18 @@ journaled. `inputParseError` is not sent. The option exists for the loop's
 `recoverMalformedToolCalls`, which answers the call with an error tool result;
 the encoder does not check that the result is there, the provider does.
 
-Two things are not covered by these options. Reasoning that the target
-provider cannot accept is left out of the request without an error
-([Reasoning](#reasoning)). And an option an encoder cannot honor throws
+The rule has one exception, and it is a rule of its own: **an encoder
+never throws for reasoning and never replaces it with a placeholder.** A
+`reasoning` block the target provider can take back is sent; any other is
+left out of the request, under either `unencodable` setting. Reasoning is
+the model's own working, not content the next request must carry, and a
+placeholder in its place would break the provider's rules for the turn. The
+journal keeps the block ([Reasoning](#reasoning)).
+
+Two more limits. The encoders do not check that every tool call has a
+result: a transcript with an unanswered call encodes without error, and the
+provider rejects it. The loop and `SessionManager.project()` are what keep
+calls and results paired. And an option an encoder cannot honor throws
 `TypeError`: `cache` on `toOpenAIInput()`, `toolResultImages` on any encoder
 but `toOpenAIChatInput()`, or an unknown value of `malformedToolCalls`. The
 `cache` option itself is described in
@@ -466,11 +502,18 @@ Each encoder sends such reasoning back to the provider it came from:
 | `toOpenAIInput()`     | The original reasoning item, or one built with `encrypted_content` from details     |
 
 Reasoning from a different provider (a signed Anthropic thinking block sent to
-OpenAI, for example) is left out of the request. It does not throw, and it is
-never turned into a text placeholder, because a placeholder in the place of
-reasoning would break the provider's rules for the turn. If an assistant
+OpenAI, for example) is left out of the request, by the rule in
+[The encoders fail loudly](#the-encoders-fail-loudly). If an assistant
 message held nothing but such reasoning, `toAnthropicInput()` throws
 `Anthropic messages cannot be empty`.
+
+The encoders find what to send back in a block's `providerMetadata.raw` or
+its `details`. Reasoning normalized with `preserveProviderMetadata: false`
+has neither for a signed Anthropic thinking block or an OpenAI Responses
+reasoning item, so the encoder leaves it out even for its own provider. With
+extended thinking and tool use, Anthropic then rejects the follow-up
+request. Keep the option at its default for any model that returns
+reasoning it expects back.
 
 ### Reasoning details in a stream
 

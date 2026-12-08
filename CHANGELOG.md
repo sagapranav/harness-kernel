@@ -230,7 +230,7 @@ work before and is fixed below.
   does not validate the new field, so telemetry that carries another value
   under that name runs as it did in 0.3.0.
 - **Tool-result images on Chat Completions**
-  ([docs/PROVIDERS.md](docs/PROVIDERS.md#relaying-tool-result-images-on-chat-completions)).
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#relaying-a-tool-results-image-on-chat-completions)).
   `toOpenAIChatInput()` takes `toolResultImages: "relay"`: a tool result
   that contains an image keeps its text in the tool message, with a marker
   where each image stood, and the images are attached to one user message
@@ -240,7 +240,7 @@ work before and is fixed below.
   docs/PROVIDERS.md now states, per API and with sources, where an image
   may appear inside a tool result.
 - **Run completion by a tool**
-  ([docs/GUARDS.md](docs/GUARDS.md#5-run-completion-by-a-tool)). A new loop
+  ([docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)). A new loop
   option, `completeOnReceipt`, lets a `succeeded` receipt marked with the
   new `ActionReceipt.completesRun` end the run: the loop appends the tool
   results as usual and returns `completed` with `completedByCallIds`,
@@ -256,7 +256,7 @@ work before and is fixed below.
   present only when a tool result ended the run.
 - `telemetryProjection` is version 3, and its cost figures now mean what
   the loop's budget means
-  ([docs/CACHING.md](docs/CACHING.md#cost-figures)). This is the one change
+  ([docs/TELEMETRY.md](docs/TELEMETRY.md#cost)). This is the one change
   in this version to the meaning of an existing figure; stored version 2
   snapshots are rebuilt from the journal.
   - `unpricedModelCalls` no longer counts a model invocation that threw,

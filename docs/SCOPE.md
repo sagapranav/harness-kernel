@@ -44,8 +44,9 @@ it change freely.
 The kernel side of these rows is specified in [GUARDS.md](GUARDS.md)
 (permissions, budgets), [TELEMETRY.md](TELEMETRY.md) (cost figures, the
 context fingerprint), [CACHING.md](CACHING.md), [PROVIDERS.md](PROVIDERS.md),
-[CONCEPTS.md](CONCEPTS.md) (context, compaction), [LOOP.md](LOOP.md) (tools
-and the loop), [RECORD.md](RECORD.md), [EXPORT.md](EXPORT.md),
+[CONCEPTS.md](CONCEPTS.md) (context, compaction), [LOOP.md](LOOP.md) (the
+loop), [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md) (the model call and tools),
+[CUTOFF.md](CUTOFF.md), [RECORD.md](RECORD.md), [EXPORT.md](EXPORT.md),
 [INSPECTING.md](INSPECTING.md) (the viewer), [STORAGE.md](STORAGE.md),
 [ORCHESTRATION.md](ORCHESTRATION.md), and [MAILBOX.md](MAILBOX.md).
 
@@ -79,7 +80,7 @@ hook, which is an addition.
 - **Opt-in behavior.** A new loop feature does nothing unless the host sets
   its option. With no new option set, the event sequence is unchanged.
 - **Fail loud.** A new encoder path either encodes or throws. A new hook that
-  throws ends the run with the error journaled.
+  throws ends the loop call `failed` with the error journaled.
 - **Absence is representable.** A new result type can say "nothing found" or
   "could not evaluate" as a value distinct from failure. A new measurement
   reports an unknown quantity as unknown, never as zero.

@@ -31,6 +31,7 @@ Each builder takes the record and an optional `turnId` for the envelope
 
 ```ts
 import {
+  KERNEL_VERSION,
   environmentEvent,
   evaluationEvent,
   feedbackEvent,
@@ -47,6 +48,7 @@ export async function recordStart(journal: JournalStore, sessionId: string) {
       repository: { commit: "4f2a9c1", ref: "main" },
       networkPolicy: { mode: "none" },
       harness: { name: "my-harness", version: "1.2.0" },
+      metadata: { kernelVersion: KERNEL_VERSION },
     }),
   );
 }
@@ -123,6 +125,10 @@ statement that nothing was captured. What is given is checked: `repository`
 needs a `commit`, `harness` needs a `name` and a `version`, every resource
 limit is a non-negative number, and a `networkPolicy` with
 `mode: "allowlist"` needs `allowedHosts` (use `[]` for none).
+
+`harness` names the host's own program. `KERNEL_VERSION` is the version of
+this package; the example stores it in `metadata`, so a journal says which
+kernel wrote it.
 
 The record describes the policy that applied. Enforcing it is the host's
 work. `toAtifTrajectory()` reads `harness` for the agent name and version

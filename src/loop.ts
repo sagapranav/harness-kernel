@@ -3381,7 +3381,8 @@ async function recoverCrashBoundary(
  *   off at the output limit; both are bounded.
  *
  * Guides: docs/GUARDS.md for the authorization gate and the budget;
- * docs/LOOP.md for completion by a tool, cut-off tool calls and continued
+ * docs/LOOP.md for every option and outcome; docs/MODEL-AND-TOOLS.md for
+ * completion by a tool; docs/CUTOFF.md for cut-off tool calls and continued
  * answers; docs/TELEMETRY.md for the config-change marker, the context
  * fingerprint and cost figures; docs/EVENTS.md for the fields of each event;
  * docs/internals/CRASH-CASES.md for what is repaired after each crash.

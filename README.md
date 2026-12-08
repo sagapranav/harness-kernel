@@ -38,13 +38,14 @@ not an agent framework, a tool library, or a model gateway;
 ## Install
 
 ```bash
-npm install github:sagapranav/harness-kernel
+npm install github:sagapranav/harness-kernel#v0.3.2
 ```
 
-Import from `@sagapranav/harness-kernel`. The package is built from source
-when it is installed. The Node filesystem adapters and the viewer are under
-`@sagapranav/harness-kernel/node`; everything else runs in any runtime with
-ES2022 and Web Crypto.
+Release tags are named `vX.Y.Z`; pin one so an install does not move when
+the repository does. Import from `@sagapranav/harness-kernel`. The package is
+built from source when it is installed. The Node filesystem adapters and the
+viewer are under `@sagapranav/harness-kernel/node`; everything else runs in
+any runtime with ES2022 and Web Crypto.
 
 ## Quickstart
 
@@ -56,75 +57,56 @@ first).
 ```ts
 import {
   SessionManager,
-  createId,
-  messageEvent,
-  nowIso,
   runAgentLoop,
-  type ContentBlock,
+  type ActionExecutor,
 } from "@sagapranav/harness-kernel";
 import { createFileStorage } from "@sagapranav/harness-kernel/node";
+import { scriptedModel, userMessage } from "@sagapranav/harness-kernel/testing";
 
-const storage = createFileStorage("./harness-data");
-const sessions = new SessionManager(storage.journal, storage.sessions);
-const provider = { provider: "example", model: "scripted" };
+const { journal, sessions: catalog } = createFileStorage("./harness-data");
+const sessions = new SessionManager(journal, catalog);
 const config = {
-  id: createId("config"),
+  id: "quickstart-v1",
   version: 1,
-  createdAt: nowIso(),
-  provider,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  provider: { provider: "example", model: "scripted" },
   tools: [{ name: "add", description: "Add a and b.", inputSchema: {} }],
 };
-const message = (role: "user" | "assistant", content: ContentBlock[]) => ({
-  id: createId("msg"),
-  role,
-  createdAt: nowIso(),
-  content,
-});
 
 // A stand-in for a real model: one scripted reply per model call, in order.
-const script: ContentBlock[][] = [
-  [{ type: "tool_call", id: "call-1", name: "add", input: { a: 2, b: 3 } }],
-  [{ type: "text", text: "2 + 3 = 5." }],
-];
+const model = scriptedModel([
+  { toolCalls: [{ id: "call-1", name: "add", input: { a: 2, b: 3 } }] },
+  "2 + 3 = 5.",
+  "Doubled, that is 10.",
+]);
+const actions: ActionExecutor = {
+  async execute({ invocationId, call }) {
+    const { a, b } = call.input as { a: number; b: number };
+    const content = [{ type: "text" as const, text: String(a + b) }];
+    return { invocationId, status: "succeeded", content };
+  },
+};
 
 const session = await sessions.create(config);
-const question = message("user", [{ type: "text", text: "What is 2 + 3?" }]);
-await storage.journal.append(session.id, messageEvent(question));
+const run = () =>
+  runAgentLoop({ sessionId: session.id, config, journal, model, actions });
 
-const outcome = await runAgentLoop({
-  sessionId: session.id,
-  config,
-  journal: storage.journal,
-  model: {
-    async invoke() {
-      const content = script.shift() ?? [{ type: "text", text: "Done." }];
-      const stopReason = content[0]?.type === "tool_call" ? "tool_use" : "end";
-      const usage = { inputTokens: 0, outputTokens: 0 };
-      return {
-        message: message("assistant", content),
-        telemetry: { ...provider, latencyMs: 0, stopReason, usage },
-      };
-    },
-  },
-  actions: {
-    async execute({ invocationId, call }) {
-      const { a, b } = call.input as { a: number; b: number };
-      const content: ContentBlock[] = [{ type: "text", text: `${a + b}` }];
-      return { invocationId, status: "succeeded", content };
-    },
-  },
-});
+await journal.append(session.id, userMessage("What is 2 + 3?"));
+console.log(await run());
+console.log((await journal.read(session.id)).map((event) => event.type));
 
-const events = await storage.journal.read(session.id);
-const types = events.map((event) => event.type);
-console.log(outcome, types);
+// To continue a session, append a message and call the loop again.
+await journal.append(session.id, userMessage("And doubled?"));
+console.log(await run());
 ```
 
-It prints the outcome and the type of every event the session's journal now
-holds on disk:
+It prints the outcome of the first loop call, the type of every event the
+session's journal holds on disk at that point, and the outcome of the second
+loop call:
 
 ```text
-{ status: 'completed', turns: 2 } [
+{ status: 'completed', turns: 2 }
+[
   'session.started',
   'message.appended',
   'model.call.started',
@@ -138,13 +120,18 @@ holds on disk:
   'message.appended',
   'run.completed'
 ]
+{ status: 'completed', turns: 1 }
 ```
 
-To resume a session after a crash or a `checkpointed` outcome, call
-`runAgentLoop()` again with the same session ID. The loop reads the journal,
-repairs what was interrupted, and continues. To write a real `ModelInvoker`,
-see [docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md) and
+`scriptedModel()` and `userMessage()` come from the `/testing` subpath, which
+holds stand-ins for tests and examples. To write a real `ModelInvoker`, see
+[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md) and
 [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+To resume a session after a crash or a `checkpointed` outcome, call
+`runAgentLoop()` again with the same session ID and append nothing. The loop
+reads the journal, repairs what was interrupted, and continues
+([docs/LOOP.md](docs/LOOP.md#resuming)).
 
 ## Five things to know
 
@@ -173,56 +160,62 @@ term the guides use, and lists the rules that hold in every version.
 | Loop              | `runAgentLoop()` and crash recovery                                          | The `ModelInvoker` and the `ActionExecutor`     |
 | Providers         | Converters for OpenAI Responses, Chat Completions, and Anthropic Messages    | The HTTP or SDK call, retries, credentials      |
 | Tools             | The tool definition type and the receipt record                              | Every tool                                      |
-| Storage           | Memory storage, single-process file storage, and conformance checks          | A database or object-store adapter              |
+| Storage           | Memory storage, local-file storage for one machine, and conformance checks   | A database or object-store adapter              |
 | Queue and workers | The queue interface, an in-memory queue, a one-delivery worker, and leases   | A durable queue adapter and the polling process |
 | Approvals         | A hook that is asked before each tool call, and the journaled decisions      | The rules, the approval screen, the answers     |
 | Spend limits      | A budget that stops the loop                                                 | Prices for calls the provider did not price     |
 | Evaluation        | Events for feedback and verdicts, and a summary computed from them           | The checks and the judges                       |
 | Viewing           | A static HTML transcript page for one session, and export to the ATIF format | Any interactive UI or dashboard                 |
 
+The file storage lets several processes share one folder as long as each
+session has one writer at a time; [docs/STORAGE.md](docs/STORAGE.md) has the
+exact contract.
+
 ## Optional layers
 
 The quickstart uses the whole core. Add a layer when you need it.
 
-| Layer                           | When you need it                                                     | Guide                                          |
-| ------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------- |
-| Approvals and budgets           | A rule or a person must approve tool calls, or spend must be capped  | [docs/GUARDS.md](docs/GUARDS.md)               |
-| Cut-off recovery                | The model's output is cut off inside an answer or a tool call        | [docs/CUTOFF.md](docs/CUTOFF.md)               |
-| Cost and token totals           | You want to know what a session used and cost                        | [docs/TELEMETRY.md](docs/TELEMETRY.md)         |
-| Prompt caching                  | You place cache breakpoints or read cache hit figures                | [docs/CACHING.md](docs/CACHING.md)             |
-| Child sessions                  | An agent hands part of its work to another agent                     | [docs/LOOP.md](docs/LOOP.md)                   |
-| Mailboxes                       | Sessions send each other notes or results while they run             | [docs/MAILBOX.md](docs/MAILBOX.md)             |
-| Queue, workers, and leases      | Work runs in background workers or on several machines               | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) |
-| Feedback and evaluation records | You record ratings, verdicts, the starting environment, file changes | [docs/RECORD.md](docs/RECORD.md)               |
-| Transcript viewer               | You want to read a finished session as a page                        | [docs/INSPECTING.md](docs/INSPECTING.md)       |
-| ATIF export                     | Another tool should read your sessions as trajectories               | [docs/EXPORT.md](docs/EXPORT.md)               |
+| Layer                           | When you need it                                                     | Guide                                                |
+| ------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------- |
+| Approvals and budgets           | A rule or a person must approve tool calls, or spend must be capped  | [docs/GUARDS.md](docs/GUARDS.md)                     |
+| Cut-off recovery                | The model's output is cut off inside an answer or a tool call        | [docs/CUTOFF.md](docs/CUTOFF.md)                     |
+| Cost and token totals           | You want to know what a session used and cost                        | [docs/TELEMETRY.md](docs/TELEMETRY.md)               |
+| Prompt caching                  | You place cache breakpoints or read cache hit figures                | [docs/CACHING.md](docs/CACHING.md)                   |
+| Child sessions                  | An agent hands part of its work to another agent                     | [docs/LOOP.md](docs/LOOP.md#running-a-child-session) |
+| Mailboxes                       | Sessions send each other notes or results while they run             | [docs/MAILBOX.md](docs/MAILBOX.md)                   |
+| Queue, workers, and leases      | Work runs in background workers or on several machines               | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md)       |
+| Feedback and evaluation records | You record ratings, verdicts, the starting environment, file changes | [docs/RECORD.md](docs/RECORD.md)                     |
+| Transcript viewer               | You want to read a finished session as a page                        | [docs/INSPECTING.md](docs/INSPECTING.md)             |
+| ATIF export                     | Another tool should read your sessions as trajectories               | [docs/EXPORT.md](docs/EXPORT.md)                     |
 
 ## Documentation
 
 The docs, the source, and the examples ship inside the package, so they are
 also in `node_modules/@sagapranav/harness-kernel/` of any project that
-installs it.
+installs it. The guide for each optional layer is linked from the table
+above; the rest are here.
 
-| Reader       | Document                                                       | What it covers                                                               |
-| ------------ | -------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Using it     | [docs/CONCEPTS.md](docs/CONCEPTS.md)                           | The mental model, the glossary, the invariants. Read this first              |
-|              | [docs/LOOP.md](docs/LOOP.md)                                   | Every loop option and outcome, resuming, running a child session             |
-|              | [docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md)             | Writing the model invoker and the tool executor                              |
-|              | [docs/PROVIDERS.md](docs/PROVIDERS.md)                         | Converting to and from provider formats, streaming, images, files            |
-|              | [docs/EVENTS.md](docs/EVENTS.md)                               | Every event type and its data                                                |
-|              | [docs/INSPECTING.md](docs/INSPECTING.md)                       | Seeing what a session did                                                    |
-|              | [docs/ADOPTION.md](docs/ADOPTION.md)                           | Adding the kernel to a harness you already have                              |
-|              | [docs/API.md](docs/API.md)                                     | Every export, by module                                                      |
-|              | [examples/](examples)                                          | Runnable programs: `npm run build`, then `node dist/examples/basic-agent.js` |
-| Deploying it | [docs/STORAGE.md](docs/STORAGE.md)                             | The storage interfaces, the shipped adapters, writing your own               |
-|              | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md)                 | Queues, workers, leases, running on several machines                         |
-|              | [docs/MAILBOX.md](docs/MAILBOX.md)                             | Messages between sessions                                                    |
-| Changing it  | [ARCHITECTURE.md](ARCHITECTURE.md)                             | Why it is built this way                                                     |
-|              | [docs/SCOPE.md](docs/SCOPE.md)                                 | What belongs in the kernel and what does not                                 |
-|              | [docs/internals/CRASH-CASES.md](docs/internals/CRASH-CASES.md) | What the loop does when the journal ends after each event                    |
-|              | [CHANGELOG.md](CHANGELOG.md)                                   | What each version added                                                      |
+| Reader       | Document                                                       | What it covers                                                      |
+| ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Using it     | [docs/CONCEPTS.md](docs/CONCEPTS.md)                           | The mental model, the glossary, the invariants. Read this first     |
+|              | [docs/LOOP.md](docs/LOOP.md)                                   | Every loop option and outcome, resuming, running a child session    |
+|              | [docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md)             | Writing the model invoker and the tool executor                     |
+|              | [docs/PROVIDERS.md](docs/PROVIDERS.md)                         | Converting to and from provider formats, streaming, images, files   |
+|              | [docs/EVENTS.md](docs/EVENTS.md)                               | Every event type and its data                                       |
+|              | [docs/INSPECTING.md](docs/INSPECTING.md)                       | Seeing what a session did                                           |
+|              | [docs/ADOPTION.md](docs/ADOPTION.md)                           | Adding the kernel to a harness you already have                     |
+|              | [docs/API.md](docs/API.md)                                     | Every subpath and every export, one line each                       |
+|              | [examples/README.md](examples/README.md)                       | Runnable programs; `npm run examples` runs all that need no network |
+| Deploying it | [docs/STORAGE.md](docs/STORAGE.md)                             | The storage interfaces, the shipped adapters, writing your own      |
+|              | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md)                 | Queues, workers, leases, running on several machines                |
+|              | [docs/MAILBOX.md](docs/MAILBOX.md)                             | Messages between sessions                                           |
+| Changing it  | [ARCHITECTURE.md](ARCHITECTURE.md)                             | Why it is built this way                                            |
+|              | [docs/SCOPE.md](docs/SCOPE.md)                                 | What belongs in the kernel and what does not                        |
+|              | [docs/internals/CRASH-CASES.md](docs/internals/CRASH-CASES.md) | What the loop does when the journal ends after each event           |
+|              | [CHANGELOG.md](CHANGELOG.md)                                   | What each version added                                             |
 
 Coding agents: to build on the library, read this file, then
-[docs/CONCEPTS.md](docs/CONCEPTS.md), [docs/LOOP.md](docs/LOOP.md), and
+[docs/CONCEPTS.md](docs/CONCEPTS.md), [docs/LOOP.md](docs/LOOP.md),
+[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), and
 [docs/ADOPTION.md](docs/ADOPTION.md). To change the library, read
 [AGENTS.md](AGENTS.md).
