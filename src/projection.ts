@@ -1,6 +1,7 @@
 import { validateChain } from "./journal.js";
 import { assertJsonSerializable, cloneJson } from "./json.js";
 import type {
+  ActionStatus,
   AppendEventInput,
   ArtifactRef,
   CanonicalMessage,
@@ -41,6 +42,48 @@ export const EVENT_TYPES = {
  * recovery. The real result (or the denial) supersedes it in the projection.
  */
 export const AWAITING_AUTHORIZATION_STATUS = "awaiting_authorization";
+
+/**
+ * `metadata.status` of the error tool result the loop appends for a call the
+ * authorization gate denied. The message also carries
+ * `metadata.authorizationEventId`, the id of the `authorization.decided`
+ * event that denied it. The action was never started.
+ */
+export const DENIED_STATUS = "denied";
+
+/**
+ * `metadata.status` of the error tool result the loop appends, under
+ * `recoverMalformedToolCalls`, for a call whose arguments did not parse. The
+ * message also carries `metadata.parseError` and, when the journal says,
+ * `metadata.stopReason` of the response that issued the call. The call was
+ * neither shown to the gate nor executed.
+ */
+export const MALFORMED_CALL_STATUS = "malformed_call";
+
+/**
+ * `metadata.status` of the user message the loop appends, under
+ * `continueAfterOutputLimit`, to ask the model to go on after an answer that
+ * stopped at the output limit. The message also carries
+ * `metadata.continuesMessageId`, the id of the cut-off assistant message.
+ */
+export const OUTPUT_LIMIT_CONTINUATION_STATUS = "output_limit_continuation";
+
+/**
+ * Every `metadata.status` the loop writes on a message it appends. A tool
+ * result for a call that ran carries its receipt's status (`succeeded`,
+ * `failed`, `pending` or `unknown`); the four constants above mark the
+ * messages the loop writes for a call that did not run, and for a
+ * continuation. Other writers use the field too: `SessionManager.completeChild()`
+ * and a delivered child result put the child's `completed`, `failed` or
+ * `cancelled` there, and a host may put anything on its own messages, so
+ * read an unrecognized value as "not one of the loop's".
+ */
+export type LoopMessageStatus =
+  | ActionStatus
+  | typeof AWAITING_AUTHORIZATION_STATUS
+  | typeof DENIED_STATUS
+  | typeof MALFORMED_CALL_STATUS
+  | typeof OUTPUT_LIMIT_CONTINUATION_STATUS;
 
 function dataRecord(event: JournalEvent): Record<string, unknown> {
   if (

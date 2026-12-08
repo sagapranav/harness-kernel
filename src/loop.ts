@@ -10,7 +10,10 @@ import type { JournalStore } from "./journal.js";
 import { receiveMailbox, type MailboxStore } from "./mailbox.js";
 import {
   AWAITING_AUTHORIZATION_STATUS,
+  DENIED_STATUS,
   EVENT_TYPES,
+  MALFORMED_CALL_STATUS,
+  OUTPUT_LIMIT_CONTINUATION_STATUS,
   messageEvent,
   projectContext,
 } from "./projection.js";
@@ -1254,7 +1257,7 @@ function denialMessage(
     call,
     `Authorization denied for tool "${call.name}"; the action was not run.` +
       (denial.reason.length === 0 ? "" : ` Reason: ${denial.reason}`),
-    { status: "denied", authorizationEventId: denial.decisionEventId },
+    { status: DENIED_STATUS, authorizationEventId: denial.decisionEventId },
     runtime,
   );
 }
@@ -1313,9 +1316,6 @@ const DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS = 3;
 
 const DEFAULT_CONTINUATION_TEXT =
   "Your previous message reached the output limit and was cut off. Continue exactly where it stopped.";
-
-/** `metadata.status` of the user message that continues a cut-off answer. */
-const OUTPUT_LIMIT_CONTINUATION_STATUS = "output_limit_continuation";
 
 /** The validated form of either cut-off option; null when it is not set. */
 interface CutOffRecovery {
@@ -1392,7 +1392,7 @@ function malformedCallMessage(
         : ` The model output stopped with reason "${stopReason}".`) +
       " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps.",
     {
-      status: "malformed_call",
+      status: MALFORMED_CALL_STATUS,
       parseError: call.inputParseError,
       ...(stopReason === null ? {} : { stopReason }),
     },
