@@ -191,11 +191,13 @@ fork point) is computed when asked for, by `sessions.project(child.id)`.
 A child is often forked in the middle of a parent's turn, by the tool call
 that asked for it. At that moment the parent's last assistant message holds
 a tool call with no result, and providers reject such a transcript. The
-inherited context therefore leaves out a message whose tool calls are
-answered neither within the inherited range nor by the child's own journal,
-together with the results that message's other calls already have. The
-child starts from the context the parent's model was last sent, and its
-task arrives as the child's own first message.
+inherited context therefore shows a tool call only with its result: a
+message whose open calls the child does not answer is left out, together
+with the results its other calls already have, and a message of which the
+child answers one call is shown without the others
+([LOOP.md](LOOP.md#what-a-child-inherits)). A child that answers nothing
+starts from the context the parent's model was last sent, and its task
+arrives as the child's own first message.
 
 A loop call on a child sees only the child's own journal unless you pass
 `project: () => sessions.project(child.id)`; see
@@ -329,7 +331,7 @@ in `test/`.
 | Derived views are disposable and never the source of truth                                      | Context, telemetry, and indexes are caches rebuilt from the journal and artifacts                | `projection-sessions.test.ts`                        |
 | A projection's `version` rises when its state changes shape or meaning                          | Saved views are keyed by version, so an old one is rebuilt instead of extended wrongly           | `foldProjection()` in `src/projection.ts`            |
 | Guard events and run-record events never enter the context                                      | They are facts beside the conversation; the model is not shown them                              | `loop-guards.test.ts`, `record.test.ts`              |
-| With no opt-in loop option set, the journal is byte-for-byte the same                           | Existing sessions gain no event they did not ask for                                             | Pinned digest in `loop-guards.test.ts`               |
+| With no guard option set, a loop call journals and returns the same in every version            | Existing sessions gain no event they did not ask for; the scope is below                         | `loop-guards.test.ts`, `default-journal.test.ts`     |
 | Hooks fail closed: a gate that throws or answers nonsense ends the loop call `failed`           | A broken check is never read as permission                                                       | `loop-guards.test.ts`                                |
 | A hook decides and cannot edit: the gate gets a copy of its input                               | Only the `grant` it returns reaches the journal and the executor                                 | `loop-guards.test.ts`                                |
 | Every call of a turn is decided before any call of that turn starts                             | A failing gate leaves nothing half-started                                                       | `loop-guards.test.ts`                                |
@@ -355,7 +357,7 @@ in `test/`.
 | An adapter declares a `StorageProfile` and passes the conformance checks                        | "Durable" and "distributed" are claims a test can check, not labels                              | `storage-runtime.test.ts`, `orchestration.test.ts`   |
 | The kernel holds no policy                                                                      | Rules, prices, judges, and screens differ per host; the kernel takes a hook and records facts    | [SCOPE.md](SCOPE.md)                                 |
 
-Three of these need a sentence more.
+Four of these need a sentence more.
 
 **Never edited.** If the process dies while the file adapter is writing a
 line, the half-written last line was never an event: the append did not
@@ -374,3 +376,16 @@ write to a session. Ownership is a number that rises every time it changes
 hands, and the store checks that number in the same step as the write. A
 slow or paused worker that comes back still believing it is in charge is
 rejected at the append, whatever its own clock says.
+
+**Unchanged journal.** The guard options are `authorizeAction`, `budget`,
+`markConfigChanges`, `fingerprintContext`, `completeOnReceipt`,
+`recoverMalformedToolCalls` and `continueAfterOutputLimit`. With none of
+them set and no `ModelCallError` thrown, a loop call appends the same events
+and returns the same outcomes in every version, byte for byte. Pinned
+digests of whole journals hold the loop to this, in
+`test/loop-guards.test.ts` and `test/default-journal.test.ts`. The rule
+covers the default path only. A release may add a field to the events
+written under an option that already existed, and says so in the changelog.
+A fix to the default path is an exception the changelog names; a loop call
+that starts with its signal already aborted is one
+([LOOP.md](LOOP.md#cancelling-a-loop-call)).

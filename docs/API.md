@@ -16,32 +16,32 @@ import { runAgentLoop as sameFunction } from "@sagapranav/harness-kernel/loop";
 import { createFileStorage } from "@sagapranav/harness-kernel/node";
 ```
 
-| Subpath                            | What it holds                                                                      |
-| ---------------------------------- | ---------------------------------------------------------------------------------- |
-| `.`                                | Everything below except `/node` and `/testing`, in one import                      |
-| [`/protocol`](#protocol)           | Every shared type: messages, events, configs, receipts, outcomes                   |
-| [`/events`](#events)               | The data type of each kernel event, and a checked reader                           |
-| [`/journal`](#journal)             | The journal interface and the memory journal                                       |
-| [`/projection`](#projection)       | Event type names, the context, compaction, derived views                           |
-| [`/loop`](#loop)                   | `runAgentLoop()`, its options, the invoker and executor interfaces                 |
-| [`/sessions`](#sessions)           | Creating, forking and completing sessions; the session catalog                     |
-| [`/providers`](#providers)         | Normalizers and encoders for OpenAI and Anthropic formats                          |
-| [`/telemetry`](#telemetry)         | Token, cost and cache totals computed from a journal                               |
-| [`/fingerprint`](#fingerprint)     | The context fingerprint, for finding why a prompt cache missed                     |
-| [`/artifacts`](#artifacts)         | Content-addressed storage for bytes kept outside the journal                       |
-| [`/storage`](#storage)             | The bundle of storage interfaces and its memory implementation                     |
-| [`/runtime`](#runtime)             | IDs, the clock and SHA-256, replaceable for tests                                  |
-| [`/json`](#json)                   | JSON validation, copying and comparison                                            |
-| [`/execution`](#execution)         | The journal lease that fences out a stale writer                                   |
-| [`/work`](#work)                   | The queue interface, the memory queue, the worker host                             |
-| [`/orchestration`](#orchestration) | Dispatching a session to a queue as a work item                                    |
-| [`/mailbox`](#mailbox)             | Messages between sessions                                                          |
-| [`/record`](#record)               | Environment, file-change, feedback and evaluation events                           |
-| [`/atif`](#atif)                   | Export of a session to the ATIF trajectory format                                  |
-| [`/conformance`](#conformance)     | Checks that an adapter keeps the contract of its interface                         |
-| [`/testing`](#testing)             | A scripted model and a fixed clock, for tests and examples. Not in the root import |
-| [`/version`](#version)             | The package version as a constant                                                  |
-| [`/node`](#node)                   | Filesystem adapters and the HTML viewer. Node.js only; not in the root import      |
+| Subpath                            | What it holds                                                                        |
+| ---------------------------------- | ------------------------------------------------------------------------------------ |
+| `.`                                | Everything below except `/node` and `/testing`, in one import                        |
+| [`/protocol`](#protocol)           | Every shared type: messages, events, configs, receipts, outcomes                     |
+| [`/events`](#events)               | The data type of each kernel event, and a checked reader                             |
+| [`/journal`](#journal)             | The journal interface and the memory journal                                         |
+| [`/projection`](#projection)       | Event type names, message builders, the context, compaction, derived views           |
+| [`/loop`](#loop)                   | `runAgentLoop()`, its options, the invoker and executor interfaces                   |
+| [`/sessions`](#sessions)           | Creating, forking and completing sessions; the session catalog                       |
+| [`/providers`](#providers)         | Normalizers and encoders for OpenAI and Anthropic formats                            |
+| [`/telemetry`](#telemetry)         | Token, cost and cache totals computed from a journal                                 |
+| [`/fingerprint`](#fingerprint)     | The context fingerprint, for finding why a prompt cache missed                       |
+| [`/artifacts`](#artifacts)         | Content-addressed storage for bytes kept outside the journal                         |
+| [`/storage`](#storage)             | The bundle of storage interfaces and its memory implementation                       |
+| [`/runtime`](#runtime)             | IDs, the clock and SHA-256, replaceable for tests                                    |
+| [`/json`](#json)                   | JSON validation, copying and comparison                                              |
+| [`/execution`](#execution)         | The journal lease that fences out a stale writer                                     |
+| [`/work`](#work)                   | The queue interface, the memory queue, the worker host                               |
+| [`/orchestration`](#orchestration) | Dispatching a session to a queue as a work item                                      |
+| [`/mailbox`](#mailbox)             | Messages between sessions                                                            |
+| [`/record`](#record)               | Environment, file-change, feedback and evaluation events                             |
+| [`/atif`](#atif)                   | Export of a session to the ATIF trajectory format                                    |
+| [`/conformance`](#conformance)     | Checks that an adapter keeps the contract of its interface                           |
+| [`/testing`](#testing)             | A scripted model and a fixed runtime, for tests and examples. Not in the root import |
+| [`/version`](#version)             | The package version as a constant                                                    |
+| [`/node`](#node)                   | Filesystem adapters and the HTML viewer. Node.js only; not in the root import        |
 
 The kind column says how a name is used: a `function` is called, a `class`
 is constructed or extended, a `constant` is read, and a `type` exists only
@@ -152,74 +152,83 @@ Types only; this module has no code.
 
 ## `/projection`
 
-| Name                               | Kind     | What it is                                                                           | Guide                                                   |
-| ---------------------------------- | -------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------- |
-| `assertProjectionSnapshot`         | function | Throws when a stored snapshot is malformed or belongs to another view; for adapters  | [STORAGE.md](STORAGE.md#projections)                    |
-| `AWAITING_AUTHORIZATION_STATUS`    | constant | `metadata.status` of the placeholder result of a held call                           | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
-| `compactionBoundaryError`          | function | Says why a compaction may not end at an event, or returns `null` if it may           | [CONCEPTS.md](CONCEPTS.md#compaction)                   |
-| `compactionEvent`                  | function | Builds the append input for a `context.compacted` event                              | [CONCEPTS.md](CONCEPTS.md#compaction)                   |
-| `DENIED_STATUS`                    | constant | `metadata.status` of the result of a call the gate denied                            | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
-| `EVENT_TYPES`                      | constant | The name of every event type the kernel writes                                       | [EVENTS.md](EVENTS.md#event-types)                      |
-| `foldProjection`                   | function | Computes a derived view from events, from scratch or from a stored snapshot          | [STORAGE.md](STORAGE.md#projections)                    |
-| `LoopMessageStatus`                | type     | Every `metadata.status` the loop writes on a message                                 | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
-| `MALFORMED_CALL_STATUS`            | constant | `metadata.status` of the error result of a malformed tool call                       | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
-| `MemoryProjectionStore`            | class    | A snapshot store kept in memory                                                      | [STORAGE.md](STORAGE.md#projections)                    |
-| `messageEvent`                     | function | Builds the append input for a `message.appended` event                               | [EVENTS.md](EVENTS.md#messageappended)                  |
-| `omitUnansweredToolCalls`          | function | Drops messages whose tool calls have no result later in the list, with their results | [LOOP.md](LOOP.md#what-a-child-inherits)                |
-| `OUTPUT_LIMIT_CONTINUATION_STATUS` | constant | `metadata.status` of the continue message after a cut-off answer                     | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
-| `projectContext`                   | function | Computes the context of a session from its events                                    | [CONCEPTS.md](CONCEPTS.md#context-and-derived-views)    |
-| `ProjectContextOptions`            | type     | Options of `projectContext()`: messages and evidence inherited from a parent         | [LOOP.md](LOOP.md#what-a-child-inherits)                |
-| `ProjectionDefinition`             | type     | A derived view: a name, a version, an initial state and a reducer                    | [STORAGE.md](STORAGE.md#projections)                    |
-| `ProjectionSnapshot`               | type     | A stored state of a derived view and the event it is computed through                | [STORAGE.md](STORAGE.md#projections)                    |
-| `ProjectionStore`                  | type     | The interface for storing snapshots: `load` and `save`                               | [STORAGE.md](STORAGE.md#projections)                    |
+| Name                               | Kind     | What it is                                                                          | Guide                                                   |
+| ---------------------------------- | -------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `assertProjectionSnapshot`         | function | Throws when a stored snapshot is malformed or belongs to another view; for adapters | [STORAGE.md](STORAGE.md#projections)                    |
+| `AWAITING_AUTHORIZATION_STATUS`    | constant | `metadata.status` of the placeholder result of a held call                          | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
+| `compactionBoundaryError`          | function | Says why a compaction may not end at an event, or returns `null` if it may          | [CONCEPTS.md](CONCEPTS.md#compaction)                   |
+| `compactionEvent`                  | function | Builds the append input for a `context.compacted` event                             | [CONCEPTS.md](CONCEPTS.md#compaction)                   |
+| `DENIED_STATUS`                    | constant | `metadata.status` of the result of a call the gate denied                           | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
+| `EVENT_TYPES`                      | constant | The name of every event type the kernel writes                                      | [EVENTS.md](EVENTS.md#event-types)                      |
+| `foldProjection`                   | function | Computes a derived view from events, from scratch or from a stored snapshot         | [STORAGE.md](STORAGE.md#projections)                    |
+| `LoopMessageStatus`                | type     | Every `metadata.status` the loop writes on a message                                | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
+| `MALFORMED_CALL_STATUS`            | constant | `metadata.status` of the error result of a malformed tool call                      | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
+| `MemoryProjectionStore`            | class    | A snapshot store kept in memory                                                     | [STORAGE.md](STORAGE.md#projections)                    |
+| `messageEvent`                     | function | Builds the append input for a `message.appended` event                              | [EVENTS.md](EVENTS.md#messageappended)                  |
+| `omitUnansweredToolCalls`          | function | Removes from a list of messages the tool calls that have no result                  | [LOOP.md](LOOP.md#what-a-child-inherits)                |
+| `OmitUnansweredToolCallsOptions`   | type     | Options of `omitUnansweredToolCalls()`: `followedBy`, `startedPlaceholderIds`       | [LOOP.md](LOOP.md#what-a-child-inherits)                |
+| `OUTPUT_LIMIT_CONTINUATION_STATUS` | constant | `metadata.status` of the continue message after a cut-off answer                    | [EVENTS.md](EVENTS.md#message-metadata-the-loop-writes) |
+| `projectContext`                   | function | Computes the context of a session from its events                                   | [CONCEPTS.md](CONCEPTS.md#context-and-derived-views)    |
+| `ProjectContextOptions`            | type     | Options of `projectContext()`: messages and evidence inherited from a parent        | [LOOP.md](LOOP.md#what-a-child-inherits)                |
+| `ProjectionDefinition`             | type     | A derived view: a name, a version, an initial state and a reducer                   | [STORAGE.md](STORAGE.md#projections)                    |
+| `ProjectionSnapshot`               | type     | A stored state of a derived view and the event it is computed through               | [STORAGE.md](STORAGE.md#projections)                    |
+| `ProjectionStore`                  | type     | The interface for storing snapshots: `load` and `save`                              | [STORAGE.md](STORAGE.md#projections)                    |
+| `userMessage`                      | function | Builds the append input for a user text message                                     | [EVENTS.md](EVENTS.md#messageappended)                  |
+| `UserMessageOptions`               | type     | Options of `userMessage()`: `runtime` and `metadata`                                | [EVENTS.md](EVENTS.md#messageappended)                  |
 
 ## `/loop`
 
-| Name                           | Kind     | What it is                                                                                 | Guide                                                                           |
-| ------------------------------ | -------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `ActionExecutor`               | type     | The interface the host implements to run a tool call, and to reconcile one                 | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-an-action-executor)             |
-| `ActionStateInspection`        | type     | What `inspectActionState()` returns: calls unstarted, unresolved, held or denied           | [LOOP.md](LOOP.md#resuming)                                                     |
-| `AgentLoopOptions`             | type     | The options of `runAgentLoop()`                                                            | [LOOP.md](LOOP.md#options)                                                      |
-| `appendActionReconciliation`   | function | Appends a final receipt for an action a host resolved outside a loop call                  | [LOOP.md](LOOP.md#resuming)                                                     |
-| `BudgetUsage`                  | type     | What a journal has used: cost, tokens, actions, model calls, unpriced calls                | [GUARDS.md](GUARDS.md#measuring-usage-yourself)                                 |
-| `inspectActionState`           | function | Lists the tool calls of a journal that a loop call would repair before a model call        | [LOOP.md](LOOP.md#resuming)                                                     |
-| `LoopBudget`                   | type     | The `budget` option: bounds on cost, tokens, actions and model calls, and pricing hooks    | [GUARDS.md](GUARDS.md#budget)                                                   |
-| `MalformedToolCallDescription` | type     | What the `message` function of `recoverMalformedToolCalls` receives                        | [CUTOFF.md](CUTOFF.md#wording-the-result-yourself)                              |
-| `MalformedToolCallRecovery`    | type     | The object form of the `recoverMalformedToolCalls` option                                  | [CUTOFF.md](CUTOFF.md)                                                          |
-| `measureBudgetUsage`           | function | Measures what a journal has used, the way the loop's budget does                           | [GUARDS.md](GUARDS.md#measuring-usage-yourself)                                 |
-| `ModelCallError`               | class    | An error a `ModelInvoker` throws to journal detail, latency and telemetry of a failed call | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
-| `ModelCallErrorOptions`        | type     | The options of the `ModelCallError` constructor                                            | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
-| `ModelCallFailure`             | type     | The `failure` field of `model.call.completed`: what a `ModelCallError` carried             | [EVENTS.md](EVENTS.md#modelcallcompleted)                                       |
-| `ModelCallFailureTelemetry`    | type     | The telemetry a `ModelCallError` may carry: any part of `ModelTelemetry`                   | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
-| `ModelInvoker`                 | type     | The interface the host implements to call a model                                          | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-a-model-invoker)                |
-| `ModelRequest`                 | type     | What `invoke()` receives: the session, the turn, the config, the context, `onStream`       | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-a-model-invoker)                |
-| `OutputLimitContinuation`      | type     | The object form of the `continueAfterOutputLimit` option                                   | [CUTOFF.md](CUTOFF.md#cut-off-answers)                                          |
-| `projectToolCalls`             | function | Lists every tool call of a journal with its decisions, receipts, results and status        | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
-| `runAgentLoop`                 | function | Runs model turns and tool calls on one session until an outcome                            | [LOOP.md](LOOP.md)                                                              |
-| `ToolCallAuthorizationRequest` | type     | One `authorization.requested` event, as `ToolCallFacts.requests` lists it                  | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
-| `ToolCallDecision`             | type     | One `authorization.decided` event, as `ToolCallFacts.decisions` lists it                   | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
-| `ToolCallFacts`                | type     | Everything a journal records about one tool call                                           | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
-| `ToolCallResult`               | type     | One journaled result of a tool call, as `ToolCallFacts.results` lists it                   | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
-| `ToolCallStatus`               | type     | How one tool call stands: unstarted, held, denied, malformed, started, or a receipt status | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| Name                                 | Kind     | What it is                                                                                 | Guide                                                                           |
+| ------------------------------------ | -------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `ActionExecutor`                     | type     | The interface the host implements to run a tool call, and to reconcile one                 | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-an-action-executor)             |
+| `ActionStateInspection`              | type     | What `inspectActionState()` returns: calls unstarted, unresolved, held or denied           | [LOOP.md](LOOP.md#resuming)                                                     |
+| `AgentLoopOptions`                   | type     | The options of `runAgentLoop()`                                                            | [LOOP.md](LOOP.md#options)                                                      |
+| `appendActionReconciliation`         | function | Appends a final receipt for an action a host resolved outside a loop call                  | [LOOP.md](LOOP.md#resuming)                                                     |
+| `BudgetUsage`                        | type     | What a journal has used: cost, tokens, actions, model calls, unpriced calls                | [GUARDS.md](GUARDS.md#measuring-usage-yourself)                                 |
+| `inspectActionState`                 | function | Lists the tool calls of a journal that a loop call would repair before a model call        | [LOOP.md](LOOP.md#resuming)                                                     |
+| `isModelCallError`                   | function | Says whether a value is a `ModelCallError`, from this copy of the kernel or another        | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
+| `LoopBudget`                         | type     | The `budget` option: bounds on cost, tokens, actions and model calls, and pricing hooks    | [GUARDS.md](GUARDS.md#budget)                                                   |
+| `MalformedToolCallDescription`       | type     | What the `message` function of `recoverMalformedToolCalls` receives                        | [CUTOFF.md](CUTOFF.md#wording-the-result-yourself)                              |
+| `MalformedToolCallRecovery`          | type     | The object form of the `recoverMalformedToolCalls` option                                  | [CUTOFF.md](CUTOFF.md)                                                          |
+| `measureBudgetUsage`                 | function | Measures what a journal has used, the way the loop's budget does                           | [GUARDS.md](GUARDS.md#measuring-usage-yourself)                                 |
+| `ModelCallError`                     | class    | An error a `ModelInvoker` throws to journal detail, latency and telemetry of a failed call | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
+| `ModelCallErrorOptions`              | type     | The options of the `ModelCallError` constructor                                            | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
+| `ModelCallFailure`                   | type     | The `failure` field of `model.call.completed`: what a `ModelCallError` carried             | [EVENTS.md](EVENTS.md#modelcallcompleted)                                       |
+| `ModelCallFailureTelemetry`          | type     | The telemetry a `ModelCallError` may carry: any part of `ModelTelemetry`                   | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror) |
+| `ModelInvoker`                       | type     | The interface the host implements to call a model                                          | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-a-model-invoker)                |
+| `ModelRequest`                       | type     | What `invoke()` receives: the session, the turn, the config, the context, `onStream`       | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#writing-a-model-invoker)                |
+| `OutputLimitContinuation`            | type     | The object form of the `continueAfterOutputLimit` option                                   | [CUTOFF.md](CUTOFF.md#cut-off-answers)                                          |
+| `OutputLimitContinuationDescription` | type     | What the `message` function of `continueAfterOutputLimit` receives                         | [CUTOFF.md](CUTOFF.md#cut-off-answers)                                          |
+| `projectToolCalls`                   | function | Lists every tool call of a journal with its decisions, receipts, results and status        | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `runAgentLoop`                       | function | Runs model turns and tool calls on one session until an outcome                            | [LOOP.md](LOOP.md)                                                              |
+| `ToolCallAuthorizationRequest`       | type     | One `authorization.requested` event, as `ToolCallFacts.requests` lists it                  | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallCompletion`                 | type     | One `action.completed` event, as the tool-call facts carry it                              | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallDecision`                   | type     | One `authorization.decided` event, as `ToolCallFacts.decisions` lists it                   | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallFacts`                      | type     | Everything a journal records about one tool call                                           | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallInvocation`                 | type     | One invocation of a tool call: its `action.started`, its receipts, its status              | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallResult`                     | type     | One journaled result of a tool call, as `ToolCallFacts.results` lists it                   | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallStart`                      | type     | One `action.started` event, as the tool-call facts carry it                                | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
+| `ToolCallStatus`                     | type     | How one tool call stands: unstarted, held, denied, malformed, started, or a receipt status | [EVENTS.md](EVENTS.md#pairing-calls-with-their-facts)                           |
 
 ## `/sessions`
 
-| Name                        | Kind     | What it is                                                                              | Guide                                           |
-| --------------------------- | -------- | --------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| `assertChildResult`         | function | Throws when a `ChildResult` is malformed                                                | [LOOP.md](LOOP.md#running-a-child-session)      |
-| `assertRunConfig`           | function | Throws when a config is malformed                                                       | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `assertSessionDescriptor`   | function | Throws when a session descriptor is malformed                                           | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `compareSessionOrder`       | function | Compares two sessions in the order `listSessions()` returns them; for adapters          | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `CreateSessionOptions`      | type     | Options of `SessionManager.create()`: an ID, a purpose, metadata                        | [CONCEPTS.md](CONCEPTS.md#sessions-and-configs) |
-| `DEFAULT_SESSION_PAGE_SIZE` | constant | The page size of `listSessions()` when `limit` is omitted (100)                         | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `ForkSessionOptions`        | type     | Options of `SessionManager.fork()`: the fork point and whether to link it in the parent | [LOOP.md](LOOP.md#fork-options)                 |
-| `immutableConfigConflict`   | function | The error for a config ID that already holds a different config                         | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `MemorySessionCatalog`      | class    | A session catalog kept in memory                                                        | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `selectSessionPage`         | function | Sorts descriptors and cuts one page of `listSessions()`; for adapters                   | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `SessionCatalog`            | type     | The interface that stores session descriptors and configs                               | [STORAGE.md](STORAGE.md#the-session-catalog)    |
-| `SessionListOptions`        | type     | Options of `listSessions()`: `limit` and `cursor`                                       | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `SessionListPage`           | type     | One page of `listSessions()`: the sessions and the cursor of the next page              | [STORAGE.md](STORAGE.md#listing-sessions)       |
-| `SessionManager`            | class    | Creates, forks and completes sessions, and computes a child's context                   | [LOOP.md](LOOP.md#running-a-child-session)      |
+| Name                             | Kind     | What it is                                                                              | Guide                                           |
+| -------------------------------- | -------- | --------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `assertChildResult`              | function | Throws when a `ChildResult` is malformed                                                | [LOOP.md](LOOP.md#running-a-child-session)      |
+| `assertRunConfig`                | function | Throws when a config is malformed                                                       | [STORAGE.md](STORAGE.md#the-session-catalog)    |
+| `assertSessionDescriptor`        | function | Throws when a session descriptor is malformed                                           | [STORAGE.md](STORAGE.md#the-session-catalog)    |
+| `compareSessionOrder`            | function | Compares two sessions in the order `listSessions()` returns them; for adapters          | [STORAGE.md](STORAGE.md#listing-sessions)       |
+| `CreateSessionOptions`           | type     | Options of `SessionManager.create()`: an ID, a purpose, metadata                        | [CONCEPTS.md](CONCEPTS.md#sessions-and-configs) |
+| `DEFAULT_SESSION_PAGE_SIZE`      | constant | The page size of `listSessions()` when `limit` is omitted (100)                         | [STORAGE.md](STORAGE.md#listing-sessions)       |
+| `ForkSessionOptions`             | type     | Options of `SessionManager.fork()`: the fork point and whether to link it in the parent | [LOOP.md](LOOP.md#fork-options)                 |
+| `ImmutableConfigConflictError`   | class    | Thrown when a config ID already holds a different config; names the fields that differ  | [STORAGE.md](STORAGE.md#the-session-catalog)    |
+| `isImmutableConfigConflictError` | function | Says whether a value is an `ImmutableConfigConflictError`, from any copy of the kernel  | [STORAGE.md](STORAGE.md#the-session-catalog)    |
+| `MemorySessionCatalog`           | class    | A session catalog kept in memory                                                        | [STORAGE.md](STORAGE.md#the-session-catalog)    |
+| `selectSessionPage`              | function | Sorts descriptors and cuts one page of `listSessions()`; for adapters                   | [STORAGE.md](STORAGE.md#listing-sessions)       |
+| `SessionCatalog`                 | type     | The interface that stores session descriptors and configs                               | [STORAGE.md](STORAGE.md#the-session-catalog)    |
+| `SessionListOptions`             | type     | Options of `listSessions()`: `limit` and `cursor`                                       | [STORAGE.md](STORAGE.md#listing-sessions)       |
+| `SessionListPage`                | type     | One page of `listSessions()`: the sessions and the cursor of the next page              | [STORAGE.md](STORAGE.md#listing-sessions)       |
+| `SessionManager`                 | class    | Creates, forks and completes sessions, and computes a child's context                   | [LOOP.md](LOOP.md#running-a-child-session)      |
 
 ## `/providers`
 
@@ -463,18 +472,18 @@ Types only; this module has no code.
 
 Import these from `@sagapranav/harness-kernel/testing`. They are for tests and examples, and the package root does not re-export them.
 
-| Name                   | Kind     | What it is                                                                           | Guide                                                               |
-| ---------------------- | -------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| `FIXED_RUNTIME_NOW`    | constant | The time `fixedRuntime()` reports when none is given                                 | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `fixedRuntime`         | function | A `RuntimeServices` with counter IDs and a clock that does not move                  | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `FixedRuntimeOptions`  | type     | Options of `fixedRuntime()`: `now`                                                   | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedModel`        | type     | What `scriptedModel()` returns: a `ModelInvoker` with the requests it has `seen`     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `scriptedModel`        | function | A `ModelInvoker` that returns scripted replies in order and records its requests     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedModelOptions` | type     | Options of `scriptedModel()`: runtime, default usage, default latency                | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedReply`        | type     | One scripted reply: text, tool calls, stop reason, usage, cost, or an error to throw | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedReplyInput`   | type     | A scripted reply, a bare string, or a function that builds one from the request      | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `ScriptedToolCall`     | type     | One tool call of a scripted reply                                                    | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
-| `userMessage`          | function | Builds the append input for a user text message                                      | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| Name                   | Kind     | What it is                                                                               | Guide                                                               |
+| ---------------------- | -------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `FIXED_RUNTIME_NOW`    | constant | The time `fixedRuntime()` reports when none is given                                     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `fixedRuntime`         | function | A `RuntimeServices` with counter IDs and a clock that does not move                      | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `FixedRuntimeOptions`  | type     | Options of `fixedRuntime()`: `now`                                                       | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedAnswer`       | type     | What one scripted call answers with: a string, a `ScriptedReply`, or a complete response | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedModel`        | type     | What `scriptedModel()` returns: a `ModelInvoker` with the requests it has `seen`         | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `scriptedModel`        | function | A `ModelInvoker` that returns scripted replies in order and records its requests         | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedModelOptions` | type     | Options of `scriptedModel()`: runtime, default usage, default latency, `recordSeen`      | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedReply`        | type     | One scripted reply: text, tool calls, stop reason, usage, cost, or an error to throw     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedReplyInput`   | type     | One script entry: a `ScriptedAnswer`, or a function that returns one for the request     | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
+| `ScriptedToolCall`     | type     | One tool call of a scripted reply                                                        | [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider) |
 
 ## `/version`
 

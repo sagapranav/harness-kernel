@@ -42,9 +42,6 @@ parser's message. With `recoverMalformedToolCalls`:
   telemetry, and the assistant message is journaled as it arrived.
 - The malformed call is not shown to the gate and is not run. It has no
   `action.started` and does not count toward `budget.maxActions`.
-- The malformed calls of a turn are answered first, before the gate is
-  asked about the turn's other calls. A gate that holds a call or throws
-  therefore never leaves a malformed call without its result.
 - It gets this tool result, with `isError: true`, so every call of the turn
   is answered:
 
@@ -58,6 +55,9 @@ parser's message. With `recoverMalformedToolCalls`:
 - The other calls of the turn are authorized and run as usual. A cut-off
   falls at the end of the output, so the usual shape is complete calls
   followed by one incomplete call, and the model has to resend only that one.
+- The results of the turn are appended in the order the model issued the
+  calls, the malformed call's among them. The one exception is a turn that
+  ends early ([below](#when-a-turn-with-a-malformed-call-ends-early)).
 
 The result message's `metadata` is
 `{ status: "malformed_call", parseError, stopReason }`
@@ -92,13 +92,13 @@ const outcome = await runAgentLoop({
 });
 ```
 
-The function is called once for each malformed call, live and during
-repair, before any call of that turn is shown to the gate or run. It
-receives `{ call, parseError, stopReason }`: a copy of the journaled
-`tool_call` block, its `inputParseError`, and the reply's stop reason
-(`null` when the journal records none). It returns the text synchronously.
-Only the text changes; the result is an error result with the same
-`metadata`.
+A string is used for every malformed call. A function is called once for
+each malformed call, live and during repair, before any call of that turn is
+shown to the gate or run. It receives `{ call, parseError, stopReason }`: a
+copy of the journaled `tool_call` block, its `inputParseError`, and the
+reply's stop reason (`null` when the journal records none). It returns the
+text synchronously. Only the text changes; the result is an error result
+with the same `metadata`.
 
 | The `message` value                                        | What happens                                                               |
 | ---------------------------------------------------------- | -------------------------------------------------------------------------- |
@@ -106,13 +106,38 @@ Only the text changes; the result is an error result with the same
 | Is a function that throws                                  | The loop call returns `failed`; `error` names the call and the thrown text |
 | Is a function that returns anything but a non-empty string | The loop call returns `failed`; `error` names the call                     |
 
+The `TypeError` reads
+`recoverMalformedToolCalls.message must be a non-empty string or a function`.
 The two `failed` errors read
 `recoverMalformedToolCalls.message failed for tool call <id> (<name>): <error>`
 and
 `recoverMalformedToolCalls.message returned an invalid text for tool call <id> (<name>): it must be a non-empty string`.
-In both cases no call of the turn has been shown to the gate or run, and the
-loop does not fall back to the default text. The next loop call finds the
-turn's calls unanswered and asks the function again.
+In both cases no call of the turn has been shown to the gate or run. Before
+the loop call returns, every malformed call of the turn gets its result in
+the default text, so none is left unanswered. The function is not asked
+about that turn again; the next loop call gates and runs the turn's other
+calls.
+
+### When a turn with a malformed call ends early
+
+Three things can end a loop call after the assistant message is journaled
+and before the turn's results are: an `authorizeAction` hook that throws, a
+`message` function that fails, and an abort that arrives while repair is
+settling a turn a crash left. In each case the loop first appends the error
+result of every malformed call of the turn. Those results then come before
+the results of the turn's other calls, whatever the order the model issued
+them in, and the other calls are left for the next loop call.
+
+This matters because of what an unanswered malformed call is. The option is
+what makes the loop treat a journaled `inputParseError` as "do not run": a
+loop call without the option executes a call that has no result yet, with
+`input: { raw }`. Answering the malformed calls before returning closes that
+door for every ending the loop controls.
+
+**Known limitation.** One window stays open. If the process dies between
+the assistant message and the turn's results, and the next loop call runs
+without `recoverMalformedToolCalls`, that loop call executes the malformed
+call. Keep the option set for the life of a session that uses it.
 
 ### Sending the malformed call back to the provider
 
@@ -133,10 +158,27 @@ that answered it. Without the encoder option the encoder throws
 `ProviderEncodingError`, the model call fails, and the loop call returns
 `failed` ([PROVIDERS.md](PROVIDERS.md)).
 
-Keep the option set for the life of a session that uses it. The option is
-what makes the loop treat a journaled `inputParseError` as "do not run": a
-loop call without it runs a malformed call that has no result yet, with
-`input: { raw }`. The loop acts on `inputParseError` and nothing else.
+`"encode"` sends the whole unparsed text, as `{ raw }`, on every later
+request for as long as the message is in the context. A call that was cut
+off after thousands of tokens of arguments costs those tokens again on each
+turn, and the encoders do not shorten it. To send less, rewrite the call's
+`input` in the messages you pass to the encoder and leave the journal as it
+is:
+
+```ts
+// Fragment: assumes `request` from ModelInvoker.invoke.
+const shortened = request.context.messages.map((message) => ({
+  ...message,
+  content: message.content.map((block) =>
+    block.type === "tool_call" && block.inputParseError !== undefined
+      ? { ...block, input: {} }
+      : block,
+  ),
+}));
+const messages = toOpenAIChatInput(shortened, { malformedToolCalls: "encode" });
+```
+
+The loop acts on `inputParseError` and nothing else.
 `fromOpenAIResponse()` and `fromOpenAIChatCompletion()` set it;
 `fromAnthropicMessage()` does not, because that API returns tool input as an
 object. An adapter that can tell a call was truncated sets the field itself.
@@ -146,18 +188,44 @@ object. An adapter that can tell a call was truncated sets the field itself.
 With `continueAfterOutputLimit`, the continue message's text is the `message`
 option, or by default
 `Your previous message reached the output limit and was cut off. Continue exactly where it stopped.`
-`message` takes the same two forms here, a non-empty string or a function
-that returns one, and a function that fails ends the loop call `failed` in
-the same way. The continue message's `metadata` is `{ status: "output_limit_continuation", continuesMessageId }`,
-naming the cut-off assistant message. The model's continuation is a new
-assistant message. The loop does not join the pieces; stitching them for
-display is the host's.
+The continue message's `metadata` is
+`{ status: "output_limit_continuation", continuesMessageId }`, naming the
+cut-off assistant message. The model's continuation is a new assistant
+message. The loop does not join the pieces; stitching them for display is
+the host's.
+
+`message` takes the same two forms here: a non-empty string, or a function
+that returns one. The function receives `{ message, consecutive }`: a copy
+of the cut-off assistant message, and the number of cut-off turns in a row
+counting this one (1 for the first), which is the count `maxConsecutive`
+bounds.
+
+```ts
+// Fragment: assumes `options` (the five required options).
+const outcome = await runAgentLoop({
+  ...options,
+  continueAfterOutputLimit: {
+    message: ({ consecutive }) =>
+      consecutive === 1
+        ? "You were cut off. Continue from the exact point you stopped."
+        : "Cut off again. Finish in fewer words.",
+  },
+});
+```
+
+A function that throws ends the loop call `failed` with
+`continueAfterOutputLimit.message failed: <error>`; one that returns
+anything but a non-empty string ends it with
+`continueAfterOutputLimit.message returned an invalid text: it must be a non-empty string`.
+Nothing is appended in either case, and the next loop call under the option
+asks the function again.
 
 Only a `length` stop with no tool call is continued. `pause`, `unknown` and
 `tool_use` without a call return `checkpointed`, as in the
-[stop-reason table](MODEL-AND-TOOLS.md#stop-reasons). If the cut-off message is empty (the
-limit was spent before any text), the loop continues it like any other, but
-an encoder may refuse the empty assistant message, which fails the loop call.
+[stop-reason table](MODEL-AND-TOOLS.md#stop-reasons). If the cut-off
+message is empty (the limit was spent before any text), the loop continues
+it like any other, and the encoders leave the empty assistant message out of
+the next request ([PROVIDERS.md](PROVIDERS.md#empty-assistant-messages)).
 
 ## The bound on cut-off turns
 
@@ -193,8 +261,9 @@ and its model call is counted and priced like any other.
 
 An invalid option throws `TypeError` before anything is appended: a
 `maxConsecutive` that is not a non-negative integer, a `message` that is
-neither a non-empty string nor a function, or a key the option does not
-have (`<option>.<key> is not an option`).
+neither a non-empty string nor a function
+(`<option>.message must be a non-empty string or a function`), or a key the
+option does not have (`<option>.<key> is not an option`).
 
 ## What stays with the host
 

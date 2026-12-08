@@ -34,7 +34,8 @@ terms used here.
    (`authorizeAction`), if set, decides each call first. The calls that may
    run start in parallel: `action.started`, your executor, `action.completed`.
 9. **Append the results**: one tool-result message per call, in the order the
-   model issued the calls.
+   model issued the calls. A turn that a later loop call had to finish can
+   hold them in another order ([Resuming](#resuming)).
 10. **Repeat from step 2.** If a receipt is `pending` or `unknown`, or the
     gate is holding a call, return `checkpointed` instead.
 
@@ -71,10 +72,11 @@ import {
   SessionManager,
   createMemoryStorage,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
   type ImmutableRunConfig,
 } from "@sagapranav/harness-kernel";
-import { scriptedModel, userMessage } from "@sagapranav/harness-kernel/testing";
+import { scriptedModel } from "@sagapranav/harness-kernel/testing";
 
 const storage = createMemoryStorage();
 const sessions = new SessionManager(storage.journal, storage.sessions);
@@ -115,8 +117,10 @@ const outcome = await runAgentLoop({
 console.log(outcome); // { status: "completed", turns: 1 }
 ```
 
-`scriptedModel()` and `userMessage()` are stand-ins from the `/testing`
-subpath ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider)).
+`scriptedModel()` is a stand-in from the `/testing` subpath
+([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider)).
+`userMessage(text)` builds the append input for a user text message
+([EVENTS.md](EVENTS.md#messageappended)).
 `createMemoryStorage()` loses everything when the process exits; for storage
 on disk, see [STORAGE.md](STORAGE.md). The loop uses the `config` you pass
 and does not read the session catalog, so a later loop call can run the same
@@ -182,7 +186,9 @@ authorizeAction?:   (invocation: ActionInvocation) => Promise<ActionAuthorizatio
 ```
 
 - `modelRetryDelayMs` receives the value the invoker threw, which is a
-  `ModelCallError` when the invoker threw one.
+  `ModelCallError` when the invoker threw one. Test for it with
+  `isModelCallError()`
+  ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)).
 - `beforeTurn` runs after the stop checks of step 2. If it throws (for
   example because a lease was lost), the loop call throws and appends no
   outcome.
@@ -212,10 +218,30 @@ by repair, before any turn, has `turns: 0`.
 ([Ending a run from a tool](MODEL-AND-TOOLS.md#ending-a-run-from-a-tool)). `failed` covers a
 model call that threw and was not retried, a reply that broke the protocol, a
 stop reason of `error` or `content_filter`, an `authorizeAction` hook that
-threw or returned an invalid decision, a `recoverMalformedToolCalls.message`
-function that threw or returned no text, and a cost bound that met a call it
-could not price. A failure is not sticky: the next loop call starts from the
-journal and tries again.
+threw or returned an invalid decision, a `message` function of either
+cut-off option that threw or returned no text
+([CUTOFF.md](CUTOFF.md)), and a cost bound that met a call it could not
+price. A failure is not sticky: the next loop call starts from the journal
+and tries again.
+
+**Finding the model call a failed loop call ended on.** It is the nearest
+`model.call.completed` before the loop call's `run.completed`. What lies
+between the two says which kind of failure it was:
+
+| The failure                               | The journal ends with                                           | `error` is on        |
+| ----------------------------------------- | --------------------------------------------------------------- | -------------------- |
+| A model call threw and was not retried    | `model.call.completed`, `run.completed`                         | Both events          |
+| A reply broke the protocol                | `model.call.completed`, `model.protocol.error`, `run.completed` | All three events     |
+| A stop reason of `error`/`content_filter` | `model.call.completed`, the assistant message, `run.completed`  | `run.completed` only |
+| A hook or a cost bound failed             | Whatever the turn had journaled, then `run.completed`           | `run.completed` only |
+
+For the third row `error` is `provider returned an error termination` or
+`provider refused or filtered the response`. In the fourth row `error`
+starts with the option's name (`authorizeAction failed for tool call ...`,
+`budget.maxCostUsd cannot be enforced: ...`), and the nearest
+`model.call.completed` is the call whose turn was under way, not a call
+that failed. `turns: 0` means the failure came before this loop call made a
+model call of its own.
 
 A `checkpointed` outcome has one of these causes:
 
@@ -265,6 +291,7 @@ call or consults the gate. What an abort does depends on when it arrives.
 | The signal is aborted               | What the loop call does                                                                 |
 | ----------------------------------- | --------------------------------------------------------------------------------------- |
 | Before the loop call starts         | Starts no tool call, asks no gate, makes no model call; returns `cancelled`, `turns: 0` |
+| While repair is running a tool call | Lets that call finish and appends its result, starts no other; returns `cancelled`      |
 | While tool calls are running        | Lets the turn finish with its receipts and results, then returns `cancelled`            |
 | While waiting to retry a model call | Ends the wait at once and returns `cancelled`                                           |
 | During a model call                 | Whatever the invoker makes of it: a reply marked `aborted`, or a thrown error           |
@@ -350,9 +377,15 @@ makes no model call.
 The abort signal is the exception. A loop call that starts with its signal
 already aborted does not execute a never-started tool call and does not
 consult the gate. It returns `cancelled` with `turns: 0` and leaves the call
-for the next loop call. Repair that only appends to the journal (the error
-result of a cut-off tool call, the continue message, when those options are
-set) is still made.
+for the next loop call. An abort that arrives while repair is running one
+call stops repair before the next call starts. Repair that only appends to
+the journal is still made: the result message of a receipt that has none
+and, when those options are set, the error result of a cut-off tool call
+and the continue message.
+
+Repair appends a result where the journal ends, so a turn that a later loop
+call finished can hold its results in an order other than the one the model
+issued the calls in.
 
 **A loop call on a completed session makes a model call.** There is no
 "nothing to do" outcome. If the last event is `run.completed` with
@@ -433,43 +466,75 @@ A child inherits the parent's context up to the fork point, with one
 exception. The fork point defaults to the parent's last event at the moment
 of the fork. Inside a tool executor that is the call's own `action.started`:
 the middle of a turn, where the parent's last assistant message has a tool
-call with no result. Providers reject such a transcript, so the inherited
-context leaves out:
+call with no result. Providers reject such a transcript, so
+`sessions.project(child.id)` shows a tool call only with its result. For
+each inherited assistant message with tool calls:
 
-- an assistant message with a tool call that is answered neither at or
-  before the fork point nor by the child's own journal;
-- the results that message's other calls already have.
+| Its calls                                                  | The child is shown                                                         |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------- |
+| All have a result, inherited or in the child's own journal | The message and the results, as they are                                   |
+| Some have no result, and the child answers none of them    | Neither the message nor the results its other calls already had            |
+| Some have no result, and the child answers another of them | A copy of the message without the unanswered calls, and the results it has |
 
 Everything else is inherited. For a parent the loop wrote, only the turn
-that is open at the fork point can be affected, so the child starts from the
-context the parent's model was last sent. The result of
-`sessions.project(child.id)` names the messages it left out.
+that is open at the fork point can be affected, so a child that answers
+nothing starts from the context the parent's model was last sent.
 
-A child that answers the inherited call itself keeps the message: when the
-child's own journal holds a tool result for the open call (a host that
-writes "you are the sub-agent for this call" as that result, say), the
-transcript is whole and nothing is left out.
+**A child that answers the call that spawned it keeps the message.** When
+the child's own journal holds a tool result for the open call (a host that
+writes "you are the sub-agent for this call" as that result, say), the call
+and the result are shown, paired. If the same message issued other calls
+that are still running, the child is shown a copy of the message without
+them (the third row).
 
-| Fork point                                      | The child inherits                                                                                        |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Inside a tool call (the default in an executor) | The parent's context up to the turn that issued the call, not the turn, unless the child answers the call |
-| After the turn's last tool result, or any later | That turn whole, calls and results                                                                        |
-| While the gate holds a call of the turn         | That turn with the held call's placeholder as its result                                                  |
-| The parent's first event                        | Nothing                                                                                                   |
+The projection names what it changed. Both fields are absent when
+everything inherited is shown:
 
-Three consequences:
+| Field of the projection | Lists                                                              |
+| ----------------------- | ------------------------------------------------------------------ |
+| `omittedMessageIds`     | Inherited messages left out: the assistant message and its results |
+| `trimmedMessageIds`     | Inherited messages shown as a copy without their unanswered calls  |
 
-- The child does not see the text the parent's model wrote in the spawning
-  message ("I will delegate this"). Put what the child needs in its task.
-- A child forked while the gate holds a call inherits the placeholder as that
-  call's result, and keeps it after the parent's call is answered.
-- Only messages are left out. The inherited `evidenceRefs` are the parent's
-  through the fork point, unfiltered.
+What a few fork points give:
 
-`omitUnansweredToolCalls(messages)` applies the rule to one list of
-messages, for a host that assembles a child's context itself. Give it the
-inherited messages followed by the child's own, so that a call the child
-answered counts as answered.
+| Fork point                                      | The child inherits                                                         |
+| ----------------------------------------------- | -------------------------------------------------------------------------- |
+| Inside a tool call (the default in an executor) | The context up to the turn that issued the call, and that turn by the rule |
+| After the turn's last tool result, or any later | That turn whole, calls and results                                         |
+| While the gate holds a call of the turn         | That turn with the held call's placeholder as its result                   |
+| The parent's first event                        | Nothing                                                                    |
+
+Five consequences:
+
+- A child that does not answer its spawn call does not see the text the
+  parent's model wrote in the spawning message ("I will delegate this"). Put
+  what the child needs in its task.
+- A call is judged against the session that projects. A result counts when
+  it is in what that session inherits or in its own journal that the model
+  still sees. A grandchild forked before its parent answered the call does
+  not inherit the answer, and a child whose own compaction has summarized
+  its answer away no longer counts as having answered.
+- A placeholder stands for a held call's result only while the call is
+  held. A child forked between two loop calls of the parent, while a call
+  is held, inherits the turn with the placeholder and keeps it after the
+  parent's call is answered. A spawn call that was held and then allowed is
+  a started call: its placeholder is left out of the child with the message.
+- The `evidenceRefs` of a message that is left out are not inherited. A
+  ref that an inherited message also carries stays, and a message shown as
+  a copy keeps its refs.
+- Only what the child inherits is filtered. The child's own messages are
+  never left out, the parent's projection does not change, and no journal
+  is written.
+
+`sessions.inheritedMessages(child.id)` returns the inherited part alone,
+judged against everything the child has journaled, whatever the child has
+compacted since. `omitUnansweredToolCalls(messages, options)` applies the rule to one
+list of messages, for a host that assembles a child's context itself:
+
+| Option                  | Meaning                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------ |
+| `followedBy`            | The messages that come after: the child's own. A call they answer is not unanswered        |
+| `startedPlaceholderIds` | IDs of placeholder messages whose call has since started, which no longer count as results |
 
 ### Fork options
 

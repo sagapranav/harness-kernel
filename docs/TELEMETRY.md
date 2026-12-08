@@ -111,12 +111,14 @@ Each model call falls into one of three groups:
   with no usable cost, or a call lost to a crash. `unpricedModelCalls` counts
   these.
 - **Thrown.** The `ModelInvoker` threw, so no response arrived.
-  `thrownModelCalls` counts these. A thrown call is free unless the invoker
-  threw a `ModelCallError` with telemetry. A `costUsd` in that telemetry is
-  added to `costUsd`; usage without a `costUsd` makes the call unpriced
+  `thrownModelCalls` counts every one of these. A thrown call is free unless
+  the invoker threw a `ModelCallError` that said what the call used
   ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)).
-  If your provider bills for requests that fail in transit and you record no
-  cost for them, this is the number of calls to account for yourself.
+  A `costUsd` it reported is added to `costUsd`. A thrown call that reported
+  tokens and no cost, or a cost that cannot be read, is unpriced as well as
+  thrown: it adds 1 to both counts. If your provider bills for requests that
+  fail in transit and you record no cost for them, `thrownModelCalls` is the
+  number of calls to account for yourself.
 
 When `unpricedModelCalls` is 0, `costUsd` is every cost the journal can know.
 When it is above 0, `costUsd` is a lower bound, and a `costUsd` of 0 means the
@@ -131,7 +133,8 @@ non-negative finite number.
 | `model.call.completed`, no `error`, no `telemetry.costUsd`                             |           | +1                   |                    |
 | `model.call.completed` with `error`, no `responseTelemetry`: it threw                  |           |                      | +1                 |
 | The same, with `failure.telemetry.costUsd`: it threw and reported a cost               | adds it   |                      | +1                 |
-| The same, with usage in `failure.telemetry` and no `costUsd`                           |           | +1                   | +1                 |
+| The same, with tokens above 0 in `failure.telemetry.usage` and no `costUsd`            |           | +1                   | +1                 |
+| The same, with `failure.unpriced`: the cost it reported cannot be read                 |           | +1                   | +1                 |
 | `model.protocol.error` after that event: a response came and was rejected              |           | +1                   | -1                 |
 | `model.call.completed` with `error`, `responseTelemetry` has a `costUsd`               | adds it   |                      |                    |
 | `model.call.completed` with `error`, `responseTelemetry` is `null` or has no `costUsd` |           | +1                   |                    |

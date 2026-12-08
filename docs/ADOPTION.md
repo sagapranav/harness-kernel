@@ -30,11 +30,11 @@ import {
   runAgentLoop,
   toOpenAIChatInput,
   toOpenAIChatTools,
+  userMessage,
   type ActionExecutor,
   type ImmutableRunConfig,
   type ModelInvoker,
 } from "@sagapranav/harness-kernel";
-import { userMessage } from "@sagapranav/harness-kernel/testing";
 
 /** What your harness already has. */
 export interface ExistingHarness {
@@ -134,7 +134,8 @@ The loop returns an outcome: `completed`, `checkpointed`, `failed`,
 and call the loop again with the same session ID. `userMessage(text)` builds
 the append input for a plain text message; for a message with images or
 other blocks, build a `CanonicalMessage` and wrap it with `messageEvent()`.
-To test the wrapper without a provider, pass a `scriptedModel()` as `model`
+To test the wrapper without a provider, pass a `scriptedModel()` from the
+`/testing` subpath as `model`
 ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#testing-without-a-provider)). To
 recover after a crash, call it again without appending anything. The options,
 the outcomes and what the loop repairs when it starts are in

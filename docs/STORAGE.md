@@ -203,8 +203,9 @@ throws. An adapter needs a unique key plus a comparison of the stored value
 (the `jsonEqual` helper), or a hash of the canonical JSON (`canonicalJson`).
 
 A config is compared whole: every field counts, `createdAt` and `version`
-included. A different config under a stored ID throws an error that names
-the fields that differ:
+included. A different config under a stored ID throws
+`ImmutableConfigConflictError`, which names the top-level fields that
+differ:
 
 ```text
 immutable config conflict: support-agent-v1: createdAt differs from the config
@@ -212,11 +213,28 @@ already stored under this id. A config is stored once per id; keep its fields
 constant or give the changed config a new id.
 ```
 
+With more than one field the message lists them and the verb agrees:
+`version, createdAt differ from the config already stored under this id`.
+
+| On the error | Contents                                                           |
+| ------------ | ------------------------------------------------------------------ |
+| `configId`   | The ID both configs share                                          |
+| `fields`     | The top-level fields that differ, the stored config's fields first |
+| `name`       | `"ImmutableConfigConflictError"`                                   |
+
+A field one config has and the other lacks is named, also when the one that
+has it holds `null`. Test for the error with
+`isImmutableConfigConflictError(error)` and read `configId` and `fields`
+instead of parsing the message. The function also recognizes an error thrown
+by a second copy of the kernel, for which `instanceof` is false. A catalog
+adapter reports the conflict the same way:
+`throw new ImmutableConfigConflictError(stored, given)`.
+
 The usual cause is a config with a fixed `id` and `createdAt: nowIso()`. It
 works with memory storage and throws on the second start with file storage.
 Write a config with a fixed `id` as a constant, `createdAt` included, and
-give a changed config a new `id`. A different descriptor under a stored session ID throws
-`immutable session conflict: <id>`.
+give a changed config a new `id`. A different descriptor under a stored
+session ID throws a plain `Error`, `immutable session conflict: <id>`.
 
 ### Listing sessions
 

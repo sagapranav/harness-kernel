@@ -78,7 +78,9 @@ hook, which is an addition.
   hooks, new modules. Existing events, fields, and default behavior stay as
   they are.
 - **Opt-in behavior.** A new loop feature does nothing unless the host sets
-  its option. With no new option set, the event sequence is unchanged.
+  its option. With no guard option set, a loop call journals and returns
+  the same in every release ([CONCEPTS.md](CONCEPTS.md#invariants) has the
+  exact rule and the tests that pin it).
 - **Fail loud.** A new encoder path either encodes or throws. A new hook that
   throws ends the loop call `failed` with the error journaled.
 - **Absence is representable.** A new result type can say "nothing found" or

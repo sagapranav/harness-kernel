@@ -259,8 +259,11 @@ and a snapshot of the exact response.
 `preserveProviderMetadata: false` drops each block's `providerMetadata.raw`
 and nothing else: the canonical fields stay, a `provider` block keeps its
 raw JSON, and `telemetry.providerMetadata` and the snapshot are unaffected.
-It has one consequence that is easy to miss: reasoning normalized with the
-option off cannot be sent back to its provider ([Reasoning](#reasoning)).
+It has one consequence that is easy to miss: reasoning that
+`fromAnthropicMessage()` or `fromOpenAIResponse()` normalized with the
+option off cannot be sent back to its provider. The `reasoning_details` of
+a Chat Completions reply are kept in `details` and are not affected
+([Reasoning](#reasoning)).
 With `rawArtifact`, the snapshot is `{ provider, rawArtifact }` with no
 inline copy, whatever `preserveRawResponse` says.
 
@@ -329,6 +332,25 @@ every result that answers one assistant turn in a single user message, so
 `toAnthropicInput()` merges consecutive tool-role messages into one user
 message and keeps the results in order.
 
+### Empty assistant messages
+
+A journal can hold an assistant message with nothing to send: a model call
+that was aborted before any output, a reply that ended with none, or a
+message whose only content is reasoning the target provider does not take
+back. Providers reject an empty assistant message, so the encoders leave it
+out of the request. Such a message has no tool call, so no tool result
+depends on it. The journal and the context keep the message.
+
+| Encoder               | Leaves out an assistant message that                                            |
+| --------------------- | ------------------------------------------------------------------------------- |
+| `toAnthropicInput()`  | Encodes to nothing: no content blocks, or only reasoning it cannot send back    |
+| `toOpenAIInput()`     | Encodes to nothing: no content blocks, or only reasoning it cannot send back    |
+| `toOpenAIChatInput()` | Has no content blocks. One with blocks and no text is sent with `content: null` |
+
+Only assistant messages are left out. A message of another role that
+encodes to nothing is the host's to fix: `toAnthropicInput()` throws
+`Anthropic messages cannot be empty` for it.
+
 ### The encoders fail loudly
 
 An encoder that meets a block the target provider cannot express throws
@@ -366,7 +388,10 @@ With `malformedToolCalls: "encode"` the OpenAI encoders send
 `arguments: JSON.stringify(input)` and `toAnthropicInput()` sends `input` as
 journaled. `inputParseError` is not sent. The option exists for the loop's
 `recoverMalformedToolCalls`, which answers the call with an error tool result;
-the encoder does not check that the result is there, the provider does.
+the encoder does not check that the result is there, the provider does. The
+stored input is the whole unparsed text;
+[CUTOFF.md](CUTOFF.md#sending-the-malformed-call-back-to-the-provider) says
+what that costs and how to send less.
 
 The rule has one exception, and it is a rule of its own: **an encoder
 never throws for reasoning and never replaces it with a placeholder.** A
@@ -503,9 +528,9 @@ Each encoder sends such reasoning back to the provider it came from:
 
 Reasoning from a different provider (a signed Anthropic thinking block sent to
 OpenAI, for example) is left out of the request, by the rule in
-[The encoders fail loudly](#the-encoders-fail-loudly). If an assistant
-message held nothing but such reasoning, `toAnthropicInput()` throws
-`Anthropic messages cannot be empty`.
+[The encoders fail loudly](#the-encoders-fail-loudly). An assistant
+message that held nothing but such reasoning is left out too
+([Empty assistant messages](#empty-assistant-messages)).
 
 The encoders find what to send back in a block's `providerMetadata.raw` or
 its `details`. Reasoning normalized with `preserveProviderMetadata: false`

@@ -408,42 +408,25 @@ steps copied from another trajectory and which training pipelines must
 filter out:
 
 ```ts
-// Fragment: assumes journal, agent, childConfig, and child (the child's SessionDescriptor).
-const { parentSessionId, forkEventId } = child;
-if (parentSessionId === undefined) throw new Error("not a child session");
-
-// For a child of a root session: the parent's context at the fork event,
-// without a message whose tool calls neither the parent (by then) nor the
-// child answered.
-const parentEvents = await journal.read(parentSessionId);
-const fork = parentEvents.findIndex((event) => event.id === forkEventId);
-if (fork < 0) throw new Error("fork event not found");
-const childEvents = await journal.read(child.id);
-const fromParent = projectContext(
-  parentSessionId,
-  parentEvents.slice(0, fork + 1),
-).messages;
-const own = projectContext(child.id, childEvents).messages;
-const shown = new Set(
-  omitUnansweredToolCalls([...fromParent, ...own]).map((message) => message.id),
-);
-const inherited = fromParent.filter((message) => shown.has(message.id));
-
+// Fragment: assumes journal, sessions (a SessionManager), agent, childConfig,
+// and child (the child's SessionDescriptor).
 toAtifTrajectory({
   session: child,
-  events: childEvents,
+  events: await journal.read(child.id),
   config: childConfig,
   agent,
-  inherited,
+  inherited: await sessions.inheritedMessages(child.id),
 });
 ```
 
-`omitUnansweredToolCalls()` makes the list match what the child's model was
-shown: a child forked inside a parent's tool call does not inherit the
-assistant message that issued the call, unless the child's own journal
-answers that call
-([What a child inherits](LOOP.md#what-a-child-inherits)). Without it, the
-export of such a child could start with a tool call that has no result.
+`sessions.inheritedMessages()` returns what the child's model was shown of
+its ancestors' context before any compaction of the child's own, by the
+rule in
+[What a child inherits](LOOP.md#what-a-child-inherits): a child forked
+inside a parent's tool call does not inherit the assistant message that
+issued the call, unless the child's own journal answers that call. The
+copied steps of the export are then exactly the inherited part of the
+child's first context. It returns an empty list for a root session.
 
 Copied steps carry the message's `createdAt` as `timestamp` and its ID in
 `extra.harness_kernel.message_id`. They have no metrics.

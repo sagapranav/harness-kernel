@@ -58,10 +58,11 @@ first).
 import {
   SessionManager,
   runAgentLoop,
+  userMessage,
   type ActionExecutor,
 } from "@sagapranav/harness-kernel";
 import { createFileStorage } from "@sagapranav/harness-kernel/node";
-import { scriptedModel, userMessage } from "@sagapranav/harness-kernel/testing";
+import { scriptedModel } from "@sagapranav/harness-kernel/testing";
 
 const { journal, sessions: catalog } = createFileStorage("./harness-data");
 const sessions = new SessionManager(journal, catalog);
@@ -123,8 +124,9 @@ loop call:
 { status: 'completed', turns: 1 }
 ```
 
-`scriptedModel()` and `userMessage()` come from the `/testing` subpath, which
-holds stand-ins for tests and examples. To write a real `ModelInvoker`, see
+`scriptedModel()` comes from the `/testing` subpath, which holds stand-ins
+for tests and examples; it is the one line to replace. To write a real
+`ModelInvoker`, see
 [docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md) and
 [docs/PROVIDERS.md](docs/PROVIDERS.md).
 

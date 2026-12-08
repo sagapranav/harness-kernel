@@ -98,9 +98,10 @@ Four properties follow from how those steps are written.
   changes nothing. `maxTurns` is the one deliberate exception: it bounds a
   single loop call.
 - **Opt-in options.** The gate, the budget, and the other additions do
-  nothing until set, and with none set the event sequence is byte-for-byte
-  the same. Each is a host hook or flag plus journaled facts: the loop
-  records what was decided and holds no rule of its own.
+  nothing until set, and with none set a loop call journals the same in every release
+  ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the exact rule).
+  Each is a host hook or flag plus journaled facts: the loop records what
+  was decided and holds no rule of its own.
 
 Streaming does not touch durability. The invoker forwards partial output to
 the host's `onModelStream` hook, and the journal records only the complete
@@ -148,9 +149,10 @@ A child session has its own descriptor, its own config, its own journal,
 and a pointer to one event in its parent. No parent event is copied. The
 context a child inherits is computed: `SessionManager.project(child.id)`
 returns the parent's context as it stood at the fork event, followed by the
-child's own messages. A parent message whose tool calls nobody has answered
-is left out, so a child forked in the middle of a turn gets a transcript
-providers accept. Because nothing is copied, parent and child can
+child's own messages. A parent tool call that nobody has answered is not
+shown, with its message or without it
+([docs/LOOP.md](docs/LOOP.md#what-a-child-inherits)), so a child forked in
+the middle of a turn gets a transcript providers accept. Because nothing is copied, parent and child can
 each be compacted without touching the other.
 
 The loop computes context from the session's own journal, so a loop call on
@@ -208,8 +210,9 @@ case.
   ([docs/PROVIDERS.md](docs/PROVIDERS.md#the-encoders-fail-loudly)). Encoders return messages and tool definitions, never whole
   requests, so request-level fields stay with the host.
 - **Loop options.** Extend the loop with an optional hook or flag whose
-  absence leaves the event sequence unchanged and which journals what was
-  decided.
+  absence leaves the journal as it was
+  ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants)) and which journals what
+  was decided.
 - **Derived views.** Raise a projection's `version` when its state changes
   shape or meaning, so saved copies are rebuilt.
 

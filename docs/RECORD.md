@@ -171,9 +171,13 @@ rating scale; put the scale in `metadata` if readers need it.
 ### Evaluations
 
 One event is one verdict from one evaluator: a test suite, a rubric judged by
-a model, or a human reviewer. `evaluator.id` is its stable identity.
-`evaluator.version`, `model`, and `promptHash` exist so that two verdicts can
-be compared knowing whether the same judge produced them.
+a model, or a human reviewer. `evaluator.id` is its stable identity, and it
+is the whole of it: `kind`, `version`, `model`, and `promptHash` describe
+the evaluator, so that two verdicts can be compared knowing whether the
+same judge produced them, and are not part of who it is. Keep IDs unique
+across kinds, for example with the kind as a prefix (`code/outputs-exist`,
+`model/outputs-exist`). [The evaluation summary](#the-evaluation-summary)
+says what a shared ID does.
 
 `evidenceRefs` is required, so a verdict without evidence says so with an
 explicit `[]`. Treat such a verdict as a claim, not a verification. `passed`
@@ -273,13 +277,20 @@ the record plus where it came from: `eventId`, `sequence`, `timestamp`,
 `evaluator`, `target`, `outcome`, `passed` (`boolean | null`), `scores`,
 `explanation` when given, and `evidenceRefs`.
 
-Three rules decide the two maps and the overall verdict:
+Four rules decide the two maps and the overall verdict:
 
+- **An evaluator is its ID alone.** The maps are keyed by `evaluator.id`,
+  whatever the record's `kind` or `version`. A new version of a check
+  replaces the old version's verdict, which is the intent. A model judge
+  that reuses a code check's ID replaces the code check's verdict too, and
+  the overall `passed` then reads the judge's.
 - **A later verdict replaces an earlier one.** In `latestByEvaluator`, a later
   `evaluated` record from the same evaluator ID replaces the earlier one,
-  whatever its target, and also when it reports scores without `passed`. An
-  evaluator that scores many turns of one session separately should use one
-  ID per target, or fold its own summary.
+  whatever its target. A record that reports scores and no `passed` replaces
+  the entry as well, with `passed: null`: the evaluator then counts neither
+  as passed nor as failed, so such a record after a failure clears the
+  failure. An evaluator that scores many turns of one session separately
+  should use one ID per target, or fold its own summary.
 - **An abstention never replaces a verdict.** If a check fails and its
   re-run times out, the failure is still the last thing the check found, and
   it stays in `latestByEvaluator`. The abstention goes to

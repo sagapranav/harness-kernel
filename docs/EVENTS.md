@@ -68,8 +68,17 @@ export function requestedApprovalKeys(events: JournalEvent[]): string[] {
 ```
 
 The check is shallow: required fields and their kinds, with extra fields
-ignored. It never throws, and it returns the event's own data object, not a
-copy. Each event's data type is exported under the event's name:
+ignored. It returns the event's own data object, not a copy.
+
+- **It never throws.** An event of another type, a host event that reuses a
+  kernel type name with other data, a damaged event, and an event whose
+  properties throw when read all give `null`.
+- **A `switch` does not narrow.** `JournalEvent` is open on `type` and
+  `data`, so `case EVENT_TYPES.runCompleted:` leaves `event.data` untyped.
+  Call `eventData(event, <that type>)` inside the case, or use it in place
+  of the switch. It takes one call per type.
+
+Each event's data type is exported under the event's name:
 `RunCompletedData` for `run.completed`, `ModelCallStartedData` for
 `model.call.started`, and so on; `KernelEventDataMap` maps every type string
 to its data type ([API.md](API.md#events)). `eventData()` is exported from
@@ -208,10 +217,24 @@ not valid JSON; `input` then holds `{ raw }` with the text as it arrived.
 
 The loop appends three kinds of message, each with the `turnId` of its turn:
 the assistant message exactly as the host's `ModelInvoker` returned it, one
-`tool` message per tool call (in the order the model issued the calls, each
-holding one `tool_result`), and the continue message. A host appends user
-messages with `messageEvent(message)`. The system prompt is part of the
-config and is not journaled as a message.
+`tool` message per tool call (each holding one `tool_result`, in the order
+[LOOP.md](LOOP.md#what-a-loop-call-does) gives), and the continue message. The system prompt is
+part of the config and is not journaled as a message.
+
+A host appends messages with one of two builders, both exported from the
+package root:
+
+| Builder                          | Builds the append input for                                             |
+| -------------------------------- | ----------------------------------------------------------------------- |
+| `userMessage(text, options?)`    | A user message of one text block, with a null turn ID                   |
+| `messageEvent(message, turnId?)` | Any `CanonicalMessage`: another role, several blocks, images, a turn ID |
+
+`userMessage()` takes `{ runtime?, metadata? }`. The message ID and
+`createdAt` come from `runtime` (default `defaultRuntime`), so pass the
+runtime the journal and the loop were given. `metadata` becomes the
+message's `metadata`. It throws `TypeError` for a `text` that is not a
+string, for a second argument that is not an options object (a runtime
+passed bare is refused), and for a `metadata` that is not an object.
 
 #### Message metadata the loop writes
 
@@ -349,8 +372,10 @@ threw a `ModelCallError`
 | `latencyMs`     | `number`, optional       | How long the call ran before it failed                               |
 | `telemetry`     | partial `ModelTelemetry` | What the provider reported before the failure; any subset, optional  |
 | `invalid`       | `string[]`, optional     | One sentence per field the error carried that could not be journaled |
+| `unpriced`      | `string`, optional       | Why the cost the error reported cannot be read; the call is unpriced |
 
-An error that carried nothing journals `failure: {}`. A cost in
+An error that carried nothing journals `failure: {}`. A property of `detail`
+whose value is `undefined` is journaled as absent. A cost in
 `failure.telemetry.costUsd` and tokens in `failure.telemetry.usage` are
 counted by the budget and by the telemetry summary
 ([TELEMETRY.md](TELEMETRY.md#cost)).
@@ -504,12 +529,13 @@ turn's result never replaces another turn's.
 
 `projectToolCalls(events)` applies the two rules for a reader. It returns one
 `ToolCallFacts` for each tool call the journal's assistant messages issued,
-in journal order and then block order, with everything the journal records
-about that call:
+in the order the calls were issued (by `messageSequence`, then by block
+position), with everything the journal records about that call:
 
 | Field                               | Meaning                                                                |
 | ----------------------------------- | ---------------------------------------------------------------------- |
 | `callId`, `messageEventId`          | Together they identify the call; the pair is unique in a journal       |
+| `messageSequence`                   | The journal sequence number of the `messageEventId` event              |
 | `messageId`, `turnId`               | The assistant message that issued it, and its turn                     |
 | `ordinal`                           | 1 for the first use of this call ID in the journal, 2 for the second   |
 | `call`, `malformed`                 | The `tool_call` block, and whether it has `inputParseError`            |
@@ -517,6 +543,8 @@ about that call:
 | `idempotencyKey`                    | The key the gate and the executor see for this call                    |
 | `decisions`, `requests`             | Its `authorization.decided` and `authorization.requested` events       |
 | `openRequestEventId`                | The request it is waiting on, or `null`                                |
+| `openRequestSequence`               | That event's sequence number, or `null`                                |
+| `invocations`                       | One entry per invocation ID; zero or one in a journal the loop wrote   |
 | `started`, `completions`, `receipt` | Its `action.started`, every `action.completed`, and the latest receipt |
 | `denied`                            | Whether the gate denied it; a denial is final                          |
 | `results`, `result`                 | Every tool result, and the latest one that is not a placeholder        |
@@ -532,6 +560,31 @@ about that call:
 | `succeeded`, `failed`    | Has a final receipt with that status                                                   |
 | `pending`, `unknown`     | Has a receipt with that status and waits for reconciliation                            |
 | `answered`               | Has a tool result and no action or denial: written by the host or an importer          |
+
+**Every event ID has its sequence number beside it**, so facts can be put
+in journal order without reading the events again. An `eventId` has a
+`sequence` in the same object (each entry of `decisions`, `requests`,
+`completions` and `results`, and `started`), and a `<name>EventId` has a
+`<name>Sequence`. The inner lists are in journal order, oldest first. The
+entries themselves are in issuance order, which is not the order the tools
+finished in. To list calls in the order their receipts were journaled:
+
+```ts
+import {
+  projectToolCalls,
+  type JournalEvent,
+} from "@sagapranav/harness-kernel";
+
+/** The journal's tool calls, in the order their latest receipts were journaled. */
+export function byReceiptOrder(events: JournalEvent[]) {
+  const settled = (sequence: number | undefined) => sequence ?? Infinity;
+  return projectToolCalls(events).sort(
+    (a, b) =>
+      settled(a.completions.at(-1)?.sequence) -
+      settled(b.completions.at(-1)?.sequence),
+  );
+}
+```
 
 A malformed call that has no result yet is `unstarted` with `malformed:
 true`. An executor that threw shows as `failed`. The function is pure and

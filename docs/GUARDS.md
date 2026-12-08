@@ -69,10 +69,10 @@ the whole turn; return `ask` to defer instead. The hook is also called for
 tool calls that repair finds journaled but never started
 ([LOOP.md](LOOP.md#resuming)), except in a loop call whose signal is already
 aborted, which asks nothing and starts nothing. Under
-`recoverMalformedToolCalls`, the malformed calls of a turn get their error
-results before the gate is asked about the others, so a gate that holds or
-throws leaves no malformed call unanswered
-([CUTOFF.md](CUTOFF.md#cut-off-tool-calls)).
+`recoverMalformedToolCalls` the gate is never asked about a malformed call,
+and a gate that throws does not leave one unanswered: the loop appends the
+malformed calls' error results before it returns `failed`
+([CUTOFF.md](CUTOFF.md#when-a-turn-with-a-malformed-call-ends-early)).
 
 The hook receives a copy of the `ActionInvocation`. It decides; it cannot
 edit. Changing the tool name, the input, or any other field of the object has
@@ -355,7 +355,7 @@ spent.
 
 ### When the budget stops a loop call
 
-The bounds are read before each model call, and before each retry of one
+The bounds are read before each turn, and before each retry of a model call
 that threw. A bound is the amount that may be used: when measured usage has
 reached it (`measured >= limit`) at that point, no further model call
 starts. The loop appends `budget.exceeded` and returns:
@@ -378,7 +378,11 @@ Three consequences of checking before model calls and nowhere else:
 - **Retries are checked.** A model call that throws and is retried by
   `modelRetryDelayMs` is measured again before each retry, so
   `maxModelCalls`, and the cost and tokens a `ModelCallError` reports, stop
-  a run of retries at the bound.
+  a run of retries at the bound. The outcome is the same `limited` after a
+  `budget.exceeded` event, with the turn under way counted in `turns`. Under
+  `maxCostUsd`, a failed attempt whose cost is unknown ends the loop call
+  `failed` there instead
+  ([Calls that cannot be priced](#calls-that-cannot-be-priced)).
 - **Repair comes first.** Repair on entry runs before the first check. A
   tool call that was journaled but never started, including a held call the
   gate now allows, runs even when the budget is spent (with `maxActions: 1`
@@ -396,18 +400,22 @@ carries `kind: "turns"`.
 
 An unknown cost is never counted as zero. If `maxCostUsd` is set and the cost
 of any model call in scope cannot be established, the loop call returns
-`failed` at the next check, and `error` names the call. Without `maxCostUsd`,
-cost is not needed and its absence is not an error.
+`failed` at the next check, and `error` names the call and the reason:
 
-| The model call                                                      | Is priced by                                     |
-| ------------------------------------------------------------------- | ------------------------------------------------ |
-| Completed, and its telemetry has `costUsd`                          | That figure                                      |
-| Completed, with no `costUsd`                                        | `priceModelCall(telemetry)`                      |
-| Was lost to a crash before its reply was journaled                  | `priceInterruptedCall(call)`                     |
-| Got a reply the loop rejected as a protocol error                   | The reply's own telemetry, when it was journaled |
-| Threw a plain error, or a `ModelCallError` without telemetry        | Nothing: the call is free                        |
-| Threw a `ModelCallError` whose telemetry has a valid `costUsd`      | That figure                                      |
-| Threw a `ModelCallError` whose telemetry has usage and no `costUsd` | `priceModelCall(telemetry)`                      |
+```text
+budget.maxCostUsd cannot be enforced: the cost of model call <event ID> is unknown (<reason>)
+```
+
+Without `maxCostUsd`, cost is not needed and its absence is not an error.
+
+| The model call                                     | Is priced by                                     |
+| -------------------------------------------------- | ------------------------------------------------ |
+| Completed, and its telemetry has `costUsd`         | That figure                                      |
+| Completed, with no `costUsd`                       | `priceModelCall(telemetry)`                      |
+| Was lost to a crash before its reply was journaled | `priceInterruptedCall(call)`                     |
+| Got a reply the loop rejected as a protocol error  | The reply's own telemetry, when it was journaled |
+| Threw a plain error                                | Nothing: the call is free                        |
+| Threw a `ModelCallError`                           | What the error says the call used; see below     |
 
 - Supply `priceModelCall` whenever your provider's telemetry may lack
   `costUsd`. It receives the whole telemetry, so it can price cache reads
@@ -423,14 +431,15 @@ cost is not needed and its absence is not an error.
 - A rejected reply was produced and billed. The loop journals its real
   telemetry only when a `budget` is set at the time, so a session that might
   later get a cost bound should run with a `budget` from the start.
-- A call that threw is free when the error says nothing about usage: a
-  plain error, or a `ModelCallError` without `telemetry`. A `ModelCallError`
-  whose telemetry reports usage and no `costUsd` is a call that used tokens
-  at an unknown cost, so it is priced like a completed call without a
-  figure: by `priceModelCall`, and unpriced without the hook
-  ([MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)).
-  If your provider bills for requests that fail in transit, that is how to
-  account for them.
+- A call that threw is free when the error says nothing about what it used:
+  a plain error, or a `ModelCallError` that reports no cost and no tokens.
+  One that reports a `costUsd` costs that figure. One that reports tokens
+  and no `costUsd` is priced like a completed call without a figure: by
+  `priceModelCall`, and unpriced without the hook. One whose cost was given
+  and cannot be read is unpriced whatever hook there is.
+  [MODEL-AND-TOOLS.md](MODEL-AND-TOOLS.md#saying-what-failed-with-modelcallerror)
+  has the full table. If your provider bills for requests that fail in
+  transit, that is how to account for them.
 
 [TELEMETRY.md](TELEMETRY.md) explains how each case appears in the journal
 and in the telemetry summary, which uses the same definitions.
