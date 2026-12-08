@@ -291,7 +291,7 @@ test("a host can word the result of a malformed call; the default text is unchan
   assert.equal(worded.ran.length, 0);
 });
 
-test("a wording hook that fails ends the run failed before any call of the turn runs", async () => {
+test("a wording function that fails ends the run failed with the malformed call answered in the default text", async () => {
   const turn = {
     toolCalls: [{ id: "call-ok", name: "beta" }, ...CUT_CALL.toolCalls],
     stopReason: "length" as const,
@@ -315,67 +315,83 @@ test("a wording hook that fails ends the run failed before any call of the turn 
       "recoverMalformedToolCalls.message returned an invalid text for tool call call-cut (alpha): it must be a non-empty string",
     ],
   ] as const) {
-    const h = await harness(`malformed-hook-${label}`, [turn, "done"]);
-    const gated: string[] = [];
-    const authorizeAction: AgentLoopOptions["authorizeAction"] = async (
-      invocation,
-    ) => {
-      gated.push(invocation.call.id);
-      return { decision: "allow" };
-    };
-    assert.deepEqual(
-      await h.run({ recoverMalformedToolCalls: { message }, authorizeAction }),
-      { status: "failed", turns: 1, error: problem },
-    );
-    // Nothing of the turn ran or was even shown to the gate.
-    assert.deepEqual(gated, []);
-    assert.equal(h.ran.length, 0);
-    const types = (await h.events()).map((event) => event.type);
-    assert.deepEqual(types.slice(-3), [
-      "model.call.completed",
-      "message.appended",
-      "run.completed",
-    ]);
+    for (const resume of ["with the option", "without the option"] as const) {
+      const h = await harness(`malformed-hook-${label}`, [turn, "done"]);
+      const gated: string[] = [];
+      const authorizeAction: AgentLoopOptions["authorizeAction"] = async (
+        invocation,
+      ) => {
+        gated.push(invocation.call.id);
+        return { decision: "allow" };
+      };
+      assert.deepEqual(
+        await h.run({
+          recoverMalformedToolCalls: { message },
+          authorizeAction,
+        }),
+        { status: "failed", turns: 1, error: problem },
+      );
+      // No call of the turn ran or was shown to the gate. The malformed
+      // call has its result all the same, in the default text: left
+      // unanswered, a later run without the option would execute it.
+      assert.deepEqual(gated, []);
+      assert.equal(h.ran.length, 0);
+      const types = (await h.events()).map((event) => event.type);
+      assert.deepEqual(types.slice(-4), [
+        "model.call.completed",
+        "message.appended",
+        "message.appended",
+        "run.completed",
+      ]);
+      const answered = (await h.messages()).at(-1)!;
+      assert.equal(answered.metadata?.status, MALFORMED_CALL_STATUS);
+      assert.equal(textOf(answered), DEFAULT_MALFORMED_TEXT);
 
-    // The failure is the crash table's "journal ends after the assistant
-    // message" row. A later run repairs it, and a hook that still fails
-    // fails again without running the sibling call.
-    assert.deepEqual(
-      await h.run({ recoverMalformedToolCalls: { message }, authorizeAction }),
-      { status: "failed", turns: 0, error: problem },
-    );
-    assert.equal(h.ran.length, 0);
-    const repaired: MalformedToolCallDescription[] = [];
-    assert.deepEqual(
-      await h.run({
-        authorizeAction,
-        recoverMalformedToolCalls: {
-          message: (description) => {
-            repaired.push(description);
-            return "send it again";
-          },
-        },
-      }),
-      { status: "completed", turns: 1 },
-    );
-    // Crash repair reads the stop reason from the journal.
-    assert.equal(repaired.length, 1);
-    assert.equal(repaired[0]!.stopReason, "length");
-    assert.deepEqual(gated, ["call-ok"]);
-    assert.deepEqual(
-      h.ran.map((invocation) => invocation.call.id),
-      ["call-ok"],
-    );
-    const results = (await h.messages()).filter(
-      (candidate) => candidate.role === "tool",
-    );
-    assert.deepEqual(
-      results.map((result) => [result.metadata?.status, textOf(result)]),
-      [
-        ["succeeded", "ran beta"],
-        ["malformed_call", "send it again"],
-      ],
-    );
+      // The next run finds one call left: the well-formed one. It is
+      // authorized and executed whether or not the option is still set, the
+      // function is not asked again, and the malformed call never runs.
+      let asked = 0;
+      assert.deepEqual(
+        await h.run({
+          authorizeAction,
+          ...(resume === "with the option"
+            ? {
+                recoverMalformedToolCalls: {
+                  message: () => {
+                    asked += 1;
+                    return "send it again";
+                  },
+                },
+              }
+            : {}),
+        }),
+        { status: "completed", turns: 1 },
+      );
+      assert.equal(asked, 0);
+      assert.deepEqual(gated, ["call-ok"]);
+      assert.deepEqual(
+        h.ran.map((invocation) => invocation.call.id),
+        ["call-ok"],
+      );
+      // The malformed call's result was written first, so here the two
+      // results are not in source order; each still names its own call.
+      const results = (await h.messages()).filter(
+        (candidate) => candidate.role === "tool",
+      );
+      assert.deepEqual(
+        results.map((result) => [result.metadata?.status, textOf(result)]),
+        [
+          ["malformed_call", DEFAULT_MALFORMED_TEXT],
+          ["succeeded", "ran beta"],
+        ],
+      );
+      assert.deepEqual(
+        results.map(
+          (result) => (result.content[0] as { toolCallId: string }).toolCallId,
+        ),
+        ["call-cut", "call-ok"],
+      );
+    }
   }
 });
 

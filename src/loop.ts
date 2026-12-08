@@ -59,12 +59,18 @@ export interface MalformedToolCallRecovery {
    *
    * Called once for each malformed call, live and in crash repair, before
    * any call of that turn is authorized or executed. It receives a copy and
-   * must return a non-empty string synchronously. If it throws or returns
-   * anything else the run ends `failed` with the problem in the journaled
-   * outcome and no call of the turn is run; the next invocation finds the
-   * calls unanswered and asks again. Only the text changes: the result is
-   * still an error result with `metadata.status: "malformed_call"`,
-   * `metadata.parseError` and `metadata.stopReason`.
+   * must return a non-empty string synchronously. Only the text changes: the
+   * result is still an error result with `metadata.status:
+   * "malformed_call"`, `metadata.parseError` and `metadata.stopReason`.
+   *
+   * If it throws or returns anything else, the loop call ends `failed` with
+   * the problem in the journaled outcome, and every malformed call of that
+   * turn is answered with the default text below instead. A malformed call
+   * is never left without its result, because a later loop call that does
+   * not set this option would execute it. No other call of the turn is
+   * authorized or run: they stay never-started, and crash repair runs them
+   * at the start of the next loop call, which does not ask this function
+   * about the calls already answered.
    *
    * Unset, the text is: `Tool "<name>" was not run: its arguments were
    * incomplete or not valid JSON (<parse error>).`, then ` The model output
@@ -467,6 +473,19 @@ export interface AgentLoopOptions {
    * The other calls of the turn run as usual. `maxConsecutive` bounds how
    * many cut-off turns in a row are answered this way; `true` uses the
    * default of 3. `message` lets the host word the error result.
+   *
+   * A loop call that ends before the turn is settled still answers the
+   * malformed calls: when the gate or `message` fails (`failed`), and when
+   * crash repair is stopped by the signal (`cancelled`). The results of
+   * that one turn can then be out of source order, since the malformed
+   * calls are answered ahead of the calls left for crash repair. Each
+   * result still names its call.
+   *
+   * Keep the option set on every later loop call of the session. A crash
+   * between the assistant message and its results is the one thing that
+   * leaves a malformed call unanswered; a loop call with the option answers
+   * it, and one without executes it like any other call that never started,
+   * with whatever input the normalizer kept.
    */
   recoverMalformedToolCalls?: boolean | MalformedToolCallRecovery;
   /**
@@ -2246,11 +2265,24 @@ function isMalformedCall(call: ToolCallBlock): boolean {
   return typeof call.inputParseError === "string";
 }
 
+/** The kernel's own wording of a malformed call's error result. */
+function defaultMalformedCallText(
+  call: ToolCallBlock,
+  stopReason: string | null,
+): string {
+  return (
+    `Tool "${call.name}" was not run: its arguments were incomplete or not valid JSON (${call.inputParseError}).` +
+    (stopReason === null
+      ? ""
+      : ` The model output stopped with reason "${stopReason}".`) +
+    " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps."
+  );
+}
+
 /**
  * The text of a malformed call's error result: the host's wording when
  * `recoverMalformedToolCalls.message` is set, otherwise the default. A hook
- * that throws or returns anything but a non-empty string is a guard failure;
- * the loop never falls back to the default behind the host's back.
+ * that throws or returns anything but a non-empty string is a guard failure.
  */
 function malformedCallText(
   recovery: CutOffRecovery,
@@ -2258,13 +2290,7 @@ function malformedCallText(
   stopReason: string | null,
 ): string {
   if (recovery.describe === null) {
-    return (
-      `Tool "${call.name}" was not run: its arguments were incomplete or not valid JSON (${call.inputParseError}).` +
-      (stopReason === null
-        ? ""
-        : ` The model output stopped with reason "${stopReason}".`) +
-      " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps."
-    );
+    return defaultMalformedCallText(call, stopReason);
   }
   const label = `tool call ${call.id} (${call.name})`;
   let text: unknown;
@@ -2285,6 +2311,33 @@ function malformedCallText(
     );
   }
   return text;
+}
+
+/**
+ * Words the result of every malformed call of one turn. A malformed call is
+ * never left without its result once the loop has seen it, because a later
+ * loop call without `recoverMalformedToolCalls` would execute it with its
+ * unparsed input. So when the host's wording fails, every malformed call of
+ * the turn gets the default text and `failure` says what went wrong; the
+ * caller writes the results and ends the loop call `failed`.
+ */
+function malformedCallTexts<Key>(
+  recovery: CutOffRecovery,
+  calls: Array<{ key: Key; call: ToolCallBlock; stopReason: string | null }>,
+): { texts: Map<Key, string>; failure: string | null } {
+  const texts = new Map<Key, string>();
+  try {
+    for (const { key, call, stopReason } of calls) {
+      texts.set(key, malformedCallText(recovery, call, stopReason));
+    }
+    return { texts, failure: null };
+  } catch (error) {
+    if (!(error instanceof GuardFailure)) throw error;
+    for (const { key, call, stopReason } of calls) {
+      texts.set(key, defaultMalformedCallText(call, stopReason));
+    }
+    return { texts, failure: error.message };
+  }
 }
 
 /**
@@ -3385,32 +3438,65 @@ async function recoverCrashBoundary(
   // first, all of them before any runs: an allow that never reached
   // action.started is not carried across the crash, while a journaled denial
   // is terminal and only needs its model-visible result.
-  // The wording of every malformed call's result is settled first, so a
-  // wording hook that fails leaves no call of the turn half-run.
-  const malformedTexts = new Map<GatePendingCall, string>();
-  try {
+  // The wording of every malformed call's result is settled first.
+  const malformedTexts =
+    malformed === null
+      ? { texts: new Map<GatePendingCall, string>(), failure: null }
+      : malformedCallTexts(
+          malformed,
+          actionState.neverStarted
+            .filter(
+              (unstarted) =>
+                unstarted.denied === null && isMalformedCall(unstarted.call),
+            )
+            .map((unstarted) => ({
+              key: unstarted,
+              call: unstarted.call,
+              stopReason: unstarted.stopReason,
+            })),
+        );
+  const answeredMalformed = new Set<GatePendingCall>();
+  const answerMalformed = async (unstarted: GatePendingCall): Promise<void> => {
+    answeredMalformed.add(unstarted);
+    await appender.append(
+      messageEvent(
+        malformedCallMessage(
+          unstarted.call,
+          unstarted.stopReason,
+          malformedTexts.texts.get(unstarted)!,
+          runtime,
+        ),
+        unstarted.turnId,
+      ),
+    );
+  };
+  // Repair that stops before every call is settled (a guard that failed, a
+  // host that has said stop) still answers the malformed calls: one left
+  // unanswered would be executed, with its unparsed input, by a later loop
+  // call that does not set recoverMalformedToolCalls.
+  const stopRepair = async (outcome: LoopOutcome): Promise<LoopOutcome> => {
     for (const unstarted of actionState.neverStarted) {
-      if (unstarted.denied !== null || !repairsAsMalformed(unstarted.call)) {
-        continue;
+      if (
+        malformedTexts.texts.has(unstarted) &&
+        !answeredMalformed.has(unstarted)
+      ) {
+        await answerMalformed(unstarted);
       }
-      malformedTexts.set(
-        unstarted,
-        malformedCallText(malformed!, unstarted.call, unstarted.stopReason),
-      );
     }
-  } catch (error) {
-    if (!(error instanceof GuardFailure)) throw error;
-    return appendOutcome(appender, {
+    return appendOutcome(appender, outcome);
+  };
+  if (malformedTexts.failure !== null) {
+    return stopRepair({
       status: "failed",
       turns: 0,
-      error: error.message,
+      error: malformedTexts.failure,
     });
   }
   // A host that has already said stop is not asked to decide a call and gets
   // no new side effect: the call stays never-started for the next loop call.
   // What needs neither the gate nor the executor is still written.
   const cancelled = (): Promise<LoopOutcome> =>
-    appendOutcome(appender, { status: "cancelled", turns: 0 });
+    stopRepair({ status: "cancelled", turns: 0 });
   const gates = new Map<GatePendingCall, GateOutcome>();
   if (options.authorizeAction !== undefined) {
     for (const unstarted of actionState.neverStarted) {
@@ -3432,7 +3518,7 @@ async function recoverCrashBoundary(
         );
       } catch (error) {
         if (!(error instanceof GuardFailure)) throw error;
-        return appendOutcome(appender, {
+        return stopRepair({
           status: "failed",
           turns: 0,
           error: error.message,
@@ -3454,17 +3540,7 @@ async function recoverCrashBoundary(
       continue;
     }
     if (repairsAsMalformed(call)) {
-      await appender.append(
-        messageEvent(
-          malformedCallMessage(
-            call,
-            unstarted.stopReason,
-            malformedTexts.get(unstarted)!,
-            runtime,
-          ),
-          turnId,
-        ),
-      );
+      await answerMalformed(unstarted);
       continue;
     }
     // Without a gate a deferred call cannot be answered; executing it would
@@ -3625,7 +3701,11 @@ async function recoverCrashBoundary(
  * - Every append is an expected-head compare-and-append; a concurrent foreign
  *   writer surfaces as a JournalConflictError and stops the loop from writing.
  * - Action completion traces may be in completion order.
- * - Tool-result context messages are appended in source-call order.
+ * - Tool-result context messages are appended in source-call order. Two
+ *   things can put one turn's results out of that order: crash repair,
+ *   which writes a result as each call is settled, and a loop call that a
+ *   failed guard or the signal ends early, which answers the turn's
+ *   malformed calls first.
  * - Provider and action failures become events and outcomes.
  * - Crash boundaries are repaired on startup: never-started calls execute
  *   (unless the signal is already aborted, which leaves them for the next
@@ -4027,37 +4107,41 @@ export async function runAgentLoop(
     const malformedCalls = calls.filter(
       (call) => malformedRecovery !== null && isMalformedCall(call),
     );
-    // Worded before any call of the turn is authorized or executed, so a
-    // wording hook that fails leaves nothing half-run.
-    const malformedTexts = new Map<ToolCallBlock, string>();
-    try {
-      for (const call of malformedCalls) {
-        malformedTexts.set(
-          call,
-          malformedCallText(
-            malformedRecovery!,
-            call,
-            response.telemetry.stopReason,
-          ),
-        );
-      }
-    } catch (error) {
-      if (!(error instanceof GuardFailure)) throw error;
-      return appendOutcome(appender, {
-        status: "failed",
-        turns,
-        error: error.message,
-      });
-    }
+    // Worded before any call of the turn is authorized or executed.
+    const malformedTexts =
+      malformedRecovery === null
+        ? { texts: new Map<ToolCallBlock, string>(), failure: null }
+        : malformedCallTexts(
+            malformedRecovery,
+            malformedCalls.map((call) => ({
+              key: call,
+              call,
+              stopReason: response.telemetry.stopReason,
+            })),
+          );
     const malformedResult = (call: ToolCallBlock): CanonicalMessage | null =>
       malformedCalls.includes(call)
         ? malformedCallMessage(
             call,
             response.telemetry.stopReason,
-            malformedTexts.get(call)!,
+            malformedTexts.texts.get(call)!,
             runtime,
           )
         : null;
+    // A guard that fails ends the turn before any of its calls runs. The
+    // malformed calls are answered all the same: one left unanswered would
+    // be executed, with its unparsed input, by a later loop call that does
+    // not set recoverMalformedToolCalls. The other calls stay never-started
+    // for crash repair.
+    const failTurn = async (error: string): Promise<LoopOutcome> => {
+      for (const call of malformedCalls) {
+        await appender.append(messageEvent(malformedResult(call)!, turnId));
+      }
+      return appendOutcome(appender, { status: "failed", turns, error });
+    };
+    if (malformedTexts.failure !== null) {
+      return failTurn(malformedTexts.failure);
+    }
     if (options.authorizeAction === undefined) {
       const settled = await Promise.all(
         calls.map((call, index) =>
@@ -4102,11 +4186,7 @@ export async function runAgentLoop(
           );
         } catch (error) {
           if (!(error instanceof GuardFailure)) throw error;
-          return appendOutcome(appender, {
-            status: "failed",
-            turns,
-            error: error.message,
-          });
+          return failTurn(error.message);
         }
       }
       const settled = await Promise.all(

@@ -705,26 +705,36 @@ test("known limitation: a call left unstarted is still executed when the budget 
   });
 });
 
-test("a gate that throws on a turn with a malformed call leaves both calls unanswered", async () => {
+const CUT_AND_OK_TURN = {
+  toolCalls: [
+    {
+      id: "call-cut",
+      name: "alpha",
+      input: { raw: '{"a":' },
+      inputParseError: "Unexpected end of JSON input",
+    },
+    { id: "call-ok", name: "alpha" },
+  ],
+  stopReason: "length" as const,
+};
+
+const statusesOf = (events: JournalEvent[]) =>
+  events
+    .filter((event) => event.type === "message.appended")
+    .map(
+      (event) =>
+        (event.data as { message: { metadata?: { status?: string } } }).message
+          .metadata?.status,
+    );
+
+test("a gate that throws on a turn with a malformed call answers the malformed call and leaves the other for repair", async () => {
   const h = await harness();
   let gateWorks = false;
   const gate: AgentLoopOptions["authorizeAction"] = async () => {
     if (!gateWorks) throw new Error("policy service down");
     return { decision: "allow" };
   };
-  const turn = {
-    toolCalls: [
-      {
-        id: "call-cut",
-        name: "alpha",
-        input: { raw: '{"a":' },
-        inputParseError: "Unexpected end of JSON input",
-      },
-      { id: "call-ok", name: "alpha" },
-    ],
-    stopReason: "length" as const,
-  };
-  const failed = await h.run([turn], {
+  const failed = await h.run([CUT_AND_OK_TURN], {
     authorizeAction: gate,
     recoverMalformedToolCalls: true,
   });
@@ -733,14 +743,19 @@ test("a gate that throws on a turn with a malformed call leaves both calls unans
     failed.status === "failed" ? failed.error : "",
     /policy service down/,
   );
-  // Nothing ran, and neither call has a result: not even the malformed
-  // one, whose result needs no gate. The turn is left whole for repair.
+  // Nothing ran. The malformed call, whose result needs no gate, has it;
+  // the call the gate could not decide has none and never started.
   assert.deepEqual(h.executed, []);
   assert.deepEqual(await h.types(1), [
     "model.call.started",
     "model.call.completed",
     "message.appended",
+    "message.appended",
     "run.completed",
+  ]);
+  assert.deepEqual(statusesOf((await h.events()).slice(1)), [
+    undefined,
+    "malformed_call",
   ]);
 
   // While the gate keeps failing, so does every run, before any model call.
@@ -755,8 +770,7 @@ test("a gate that throws on a turn with a malformed call leaves both calls unans
   assert.equal(model.seen.length, 0);
   assert.deepEqual(await h.types(before), ["run.completed"]);
 
-  // Once it answers, repair settles both calls in source order and the
-  // run goes on.
+  // Once it answers, repair runs the call that was left and the run goes on.
   gateWorks = true;
   const mid = (await h.events()).length;
   const outcome = await h.run(model, {
@@ -770,7 +784,6 @@ test("a gate that throws on a turn with a malformed call leaves both calls unans
     repaired.map((event) => event.type),
     [
       "authorization.decided",
-      "message.appended",
       "action.started",
       "action.completed",
       "message.appended",
@@ -780,14 +793,80 @@ test("a gate that throws on a turn with a malformed call leaves both calls unans
       "run.completed",
     ],
   );
-  const statuses = repaired
-    .filter((event) => event.type === "message.appended")
-    .map(
-      (event) =>
-        (event.data as { message: { metadata?: { status?: string } } }).message
-          .metadata?.status,
-    );
-  assert.deepEqual(statuses, ["malformed_call", "succeeded", undefined]);
+  assert.deepEqual(statusesOf(repaired), ["succeeded", undefined]);
+});
+
+test("a malformed call that a failed or cancelled run answered is not executed by a run without the option", async () => {
+  // The gate failed on the turn: the next run drops the option.
+  const failing = await harness("after-gate-failure");
+  await failing.run([CUT_AND_OK_TURN], {
+    authorizeAction: async () => {
+      throw new Error("policy service down");
+    },
+    recoverMalformedToolCalls: true,
+  });
+  assert.deepEqual(await failing.run(["done"]), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.deepEqual(failing.executed, ["call-ok"]);
+
+  // A crash left the turn with no result at all, and the run that finds it
+  // starts aborted: it answers the malformed call and leaves the other.
+  const stopped = await harness("after-abort");
+  await stopped.journal.append(
+    stopped.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-ok", name: "alpha", input: {} },
+      {
+        type: "tool_call",
+        id: "call-cut",
+        name: "alpha",
+        input: { raw: '{"a":' },
+        inputParseError: "Unexpected end of JSON input",
+      },
+    ]),
+  );
+  assert.deepEqual(
+    await stopped.run([], {
+      signal: aborted(),
+      recoverMalformedToolCalls: true,
+    }),
+    { status: "cancelled", turns: 0 },
+  );
+  assert.deepEqual(stopped.executed, []);
+  assert.deepEqual(statusesOf((await stopped.events()).slice(2)), [
+    "malformed_call",
+  ]);
+  assert.deepEqual(await stopped.run(["done"]), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.deepEqual(stopped.executed, ["call-ok"]);
+});
+
+test("known limitation: a malformed call left by a crash is executed by a run without recoverMalformedToolCalls", async () => {
+  // Only a crash (or a thrown journal error) between the assistant message
+  // and its results leaves a malformed call unanswered. A run that sets the
+  // option answers it; one that does not treats it as any call that never
+  // started and executes it with whatever input the normalizer kept. Pinned
+  // so that a change is deliberate: refusing to execute it would change
+  // what a run with no new option does with such a journal.
+  const h = await harness();
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      {
+        type: "tool_call",
+        id: "call-cut",
+        name: "alpha",
+        input: { raw: '{"a":' },
+        inputParseError: "Unexpected end of JSON input",
+      },
+    ]),
+  );
+  assert.deepEqual(await h.run(["done"]), { status: "completed", turns: 1 });
+  assert.deepEqual(h.executed, ["call-cut"]);
 });
 
 // ---------------------------------------------------------------------------
