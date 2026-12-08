@@ -427,6 +427,84 @@ export function isImmutableConfigConflictError(
   }
 }
 
+/**
+ * The error `SessionManager.create()` and `SessionManager.fork()` throw
+ * when the session id they were given is already taken: the catalog holds
+ * another descriptor under it, or its journal is not empty. It is the one
+ * error for this whichever adapter stores the session and however close
+ * together the two calls were, so a host that derives the id from
+ * something stable can tell "this session was already created" from every
+ * other failure and go on with the session that exists:
+ *
+ * ```ts
+ * try {
+ *   child = await sessions.fork(parentId, config, { id });
+ * } catch (error) {
+ *   if (!isImmutableSessionConflictError(error)) throw error;
+ *   child = await sessions.catalog.getSession(error.sessionId);
+ * }
+ * ```
+ *
+ * The message is `immutable session conflict: <id>`. `cause` holds what the
+ * catalog or the journal threw. Test for it with
+ * `isImmutableSessionConflictError()`, which also recognises one thrown by
+ * another copy of the kernel, and read `sessionId` instead of parsing the
+ * message. Exported so that a catalog adapter can report a taken id the
+ * same way: `throw new ImmutableSessionConflictError(session.id)`.
+ *
+ * The constructor throws `TypeError` for a session id that is not a
+ * non-empty string (`ImmutableSessionConflictError takes the session id, a
+ * non-empty string`).
+ */
+export class ImmutableSessionConflictError extends Error {
+  /** The session id that is already taken. */
+  readonly sessionId: string;
+
+  constructor(sessionId: string, options?: { cause?: unknown }) {
+    if (typeof sessionId !== "string" || sessionId === "") {
+      throw new TypeError(
+        "ImmutableSessionConflictError takes the session id, a non-empty string",
+      );
+    }
+    super(`immutable session conflict: ${sessionId}`, options);
+    this.name = "ImmutableSessionConflictError";
+    this.sessionId = sessionId;
+  }
+}
+
+const IMMUTABLE_SESSION_CONFLICT_BRAND = Symbol.for(
+  "@sagapranav/harness-kernel/ImmutableSessionConflictError",
+);
+Object.defineProperty(
+  ImmutableSessionConflictError.prototype,
+  IMMUTABLE_SESSION_CONFLICT_BRAND,
+  { value: true },
+);
+
+/**
+ * Whether `value` is an `ImmutableSessionConflictError`, from this copy of
+ * the kernel or from another one, where `instanceof` is false. The class is
+ * recognised by a `Symbol.for()` mark on its prototype, which every copy
+ * shares. Never throws.
+ *
+ * Any object that carries the mark is accepted, by design, as for
+ * `isImmutableConfigConflictError()`.
+ */
+export function isImmutableSessionConflictError(
+  value: unknown,
+): value is ImmutableSessionConflictError {
+  try {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      (value as Record<symbol, unknown>)[IMMUTABLE_SESSION_CONFLICT_BRAND] ===
+        true
+    );
+  } catch {
+    return false;
+  }
+}
+
 interface LineageLevel {
   session: SessionDescriptor;
   events: JournalEvent[];
@@ -723,9 +801,10 @@ export interface CreateSessionOptions {
   /**
    * The session id. Default: `runtime.createId("session")`. It must be new:
    * the catalog stores a descriptor once, and the first journal append
-   * expects an empty journal, so reusing an id fails. Derive it from
-   * something stable (a tool call's idempotency key, a work item id) when a
-   * retried creation must find the same session.
+   * expects an empty journal, so reusing an id fails with
+   * `ImmutableSessionConflictError`. Derive it from something stable (a
+   * tool call's idempotency key, a work item id) when a retried creation
+   * must find the same session, and catch that error to go on with it.
    */
   id?: string;
   /**
@@ -785,6 +864,31 @@ export class SessionManager {
     readonly runtime: RuntimeServices = defaultRuntime,
   ) {}
 
+  /**
+   * Creates a session. Writes, in order: the config (once per id), the
+   * session descriptor, and `session.started` as the first event of the
+   * session's journal. Returns the descriptor.
+   *
+   * Throws `ImmutableConfigConflictError` when a different config is stored
+   * under the config's id, and `ImmutableSessionConflictError` (`immutable
+   * session conflict: <id>`) when `options.id` is already taken. The second
+   * is the one error for a taken id whichever adapter stores the session:
+   *
+   * - the catalog refused the descriptor and holds a different one under
+   *   the id. A descriptor carries its `createdAt`, so a second `create()`
+   *   with the same id at a later clock reading is this case;
+   * - the catalog accepted the descriptor (an identical one is a no-op for
+   *   it, which a second call within the same clock reading produces) and
+   *   the journal is not empty. A session is not created twice: the second
+   *   call throws and writes no second `session.started`.
+   *
+   * The manager does not read the adapter's error to decide this. After a
+   * failed put it asks the catalog for the descriptor under the id; after a
+   * failed first append it accepts a `JournalConflictError` or asks the
+   * journal for the session's head. What the adapter threw is the error's
+   * `cause`. When neither read shows the id taken, or the read itself
+   * fails, the adapter's error is rethrown as it is.
+   */
   async create(
     config: ImmutableRunConfig,
     options: CreateSessionOptions = {},
@@ -797,17 +901,54 @@ export class SessionManager {
       ...(options.purpose === undefined ? {} : { purpose: options.purpose }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
     };
-    await this.catalog.putSession(session);
-    await this.journal.append(
-      session.id,
-      {
-        category: "control",
-        type: EVENT_TYPES.sessionStarted,
-        data: { session },
-      },
-      { expectedHeadId: null },
-    );
+    await this.start(session);
     return session;
+  }
+
+  /**
+   * Stores a new session's descriptor and appends its `session.started`.
+   * An id that is already taken is reported as one error, whatever the
+   * catalog or the journal threw for it; see `create()`.
+   */
+  private async start(session: SessionDescriptor): Promise<void> {
+    try {
+      await this.catalog.putSession(session);
+    } catch (error) {
+      let stored: SessionDescriptor | null = null;
+      try {
+        stored = await this.catalog.getSession(session.id);
+      } catch {
+        // The put's own error is the one to report.
+      }
+      if (stored !== null && !jsonEqual(stored, session)) {
+        throw new ImmutableSessionConflictError(session.id, { cause: error });
+      }
+      throw error;
+    }
+    try {
+      await this.journal.append(
+        session.id,
+        {
+          category: "control",
+          type: EVENT_TYPES.sessionStarted,
+          data: { session },
+        },
+        { expectedHeadId: null },
+      );
+    } catch (error) {
+      let taken = error instanceof JournalConflictError;
+      if (!taken) {
+        try {
+          taken = (await this.journal.head(session.id)) !== null;
+        } catch {
+          // The append's own error is the one to report.
+        }
+      }
+      if (taken) {
+        throw new ImmutableSessionConflictError(session.id, { cause: error });
+      }
+      throw error;
+    }
   }
 
   /**
@@ -822,6 +963,14 @@ export class SessionManager {
    * `child.started` trace on the parent. Throws `session not found: <id>`
    * for an unknown parent and `fork event not found in <parent id>` for a
    * fork point the parent's journal does not have; neither writes anything.
+   *
+   * Throws `ImmutableSessionConflictError` (`immutable session conflict:
+   * <id>`) when `options.id` is already taken, under the same rule as
+   * `create()` and for every adapter; nothing is then appended to the
+   * parent. A host that derives the child's id from something stable (a
+   * tool call's idempotency key) catches it with
+   * `isImmutableSessionConflictError()` and goes on with the child that
+   * exists.
    */
   async fork(
     parentSessionId: string,
@@ -847,16 +996,7 @@ export class SessionManager {
       ...(options.purpose === undefined ? {} : { purpose: options.purpose }),
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
     };
-    await this.catalog.putSession(child);
-    await this.journal.append(
-      child.id,
-      {
-        category: "control",
-        type: EVENT_TYPES.sessionStarted,
-        data: { session: child },
-      },
-      { expectedHeadId: null },
-    );
+    await this.start(child);
     if (options.linkInParent !== false) {
       await this.journal.append(parent.id, {
         category: "trace",
