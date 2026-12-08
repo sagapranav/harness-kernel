@@ -531,6 +531,28 @@ test("a config conflict names the top-level fields that differ", async () => {
     ]) {
       assert.equal(isImmutableConfigConflictError(other), false);
     }
+    // The mark is the whole test, by design: any object that carries it is
+    // accepted, which is what lets one copy recognise another's error.
+    const marked = {
+      [Symbol.for("@sagapranav/harness-kernel/ImmutableConfigConflictError")]:
+        true,
+    };
+    assert.equal(isImmutableConfigConflictError(marked), true);
+    // The constructor refuses to build an error that names nothing.
+    assert.throws(
+      () => new ImmutableConfigConflictError(stored, { ...stored }),
+      /^TypeError: ImmutableConfigConflictError: the two configs are equal, so there is no conflict to report$/,
+    );
+    for (const bad of [null, undefined, "fixed-id", [stored]]) {
+      assert.throws(
+        () => new ImmutableConfigConflictError(stored, bad as never),
+        /^TypeError: ImmutableConfigConflictError takes the stored config and the given config, both objects$/,
+      );
+      assert.throws(
+        () => new ImmutableConfigConflictError(bad as never, stored),
+        /^TypeError: ImmutableConfigConflictError takes the stored config and the given config, both objects$/,
+      );
+    }
     // A second SessionManager on the same file root, as after a restart.
     const journal = new MemoryJournalStore();
     await assert.rejects(

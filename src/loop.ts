@@ -372,6 +372,14 @@ Object.defineProperty(ModelCallError.prototype, MODEL_CALL_ERROR_BRAND, {
  * `Symbol.for()` mark on its prototype, which every copy shares. The loop
  * uses this check, so a `ModelCallError` from any copy journals its
  * `failure`; use it in a retry hook for the same reason. Never throws.
+ *
+ * Any object that carries the mark is accepted, by design: that is what
+ * lets one copy recognise another's error, and it means the check is a
+ * recognition of intent, not a proof of origin. A value an invoker throws
+ * with the mark on it is read as a `ModelCallError`, so its `telemetry` is
+ * journaled and its cost and tokens are counted, field by field under the
+ * same checks as for the class itself. An invoker is the host's own code
+ * and can already report any cost by returning a response.
  */
 export function isModelCallError(value: unknown): value is ModelCallError {
   try {

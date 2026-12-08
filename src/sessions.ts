@@ -332,6 +332,14 @@ export class MemorySessionCatalog implements SessionCatalog {
  * and `fields` instead of parsing the message. Exported so that other
  * catalog adapters report the conflict the same way:
  * `throw new ImmutableConfigConflictError(stored, given)`.
+ *
+ * The constructor throws `TypeError` instead of building an error that
+ * names nothing: when either argument is not an object
+ * (`ImmutableConfigConflictError takes the stored config and the given
+ * config, both objects`), and when the two are equal as JSON
+ * (`ImmutableConfigConflictError: the two configs are equal, so there is
+ * no conflict to report`). Compare before constructing, as the shipped
+ * catalogs do.
  */
 export class ImmutableConfigConflictError extends Error {
   /** The id both configs share. */
@@ -345,6 +353,13 @@ export class ImmutableConfigConflictError extends Error {
   readonly fields: string[];
 
   constructor(existing: ImmutableRunConfig, incoming: ImmutableRunConfig) {
+    const isObject = (value: unknown) =>
+      typeof value === "object" && value !== null && !Array.isArray(value);
+    if (!isObject(existing) || !isObject(incoming)) {
+      throw new TypeError(
+        "ImmutableConfigConflictError takes the stored config and the given config, both objects",
+      );
+    }
     const stored = existing as unknown as Record<string, unknown>;
     const given = incoming as unknown as Record<string, unknown>;
     // As JSON a key holding `undefined` is absent; one holding `null` is not.
@@ -357,6 +372,11 @@ export class ImmutableConfigConflictError extends Error {
         ? !jsonEqual(stored[key], given[key])
         : has(stored, key) !== has(given, key),
     );
+    if (fields.length === 0) {
+      throw new TypeError(
+        "ImmutableConfigConflictError: the two configs are equal, so there is no conflict to report",
+      );
+    }
     super(
       `immutable config conflict: ${incoming.id}: ${fields.join(", ")} ` +
         `${fields.length === 1 ? "differs" : "differ"} from the config already stored under this id. ` +
@@ -384,6 +404,13 @@ Object.defineProperty(
  * `instanceof` is false for an error the other copy threw. The class is
  * recognised by a `Symbol.for()` mark on its prototype, which every copy
  * shares. Never throws.
+ *
+ * Any object that carries the mark is accepted, by design: that is what
+ * lets one copy recognise another's error, and it means the check is a
+ * recognition of intent, not a proof of origin. Code that puts the mark on
+ * an object of its own gets that object treated as this error, so read
+ * `configId` and `fields` defensively where the thrown value can come from
+ * code the host does not trust.
  */
 export function isImmutableConfigConflictError(
   value: unknown,

@@ -580,9 +580,24 @@ export interface UserMessageOptions {
  * For any other role, several blocks, or a turn id, build the message and
  * call `messageEvent()`.
  *
- * Throws `TypeError` for a `text` that is not a string, for a second
- * argument that is not an options object (a runtime passed bare is refused
- * instead of being ignored), and for a `metadata` that is not an object.
+ * Throws `TypeError`, before anything is taken from the runtime, for:
+ *
+ * - a `text` that is not a string (`userMessage text must be a string`) or
+ *   is empty (`userMessage text must not be empty`): an empty text block is
+ *   one a provider refuses, so it is refused here and not at the next model
+ *   call;
+ * - a second argument that is not a plain options object: `null`, an
+ *   array, a string, or a runtime passed bare, which is refused instead of
+ *   being ignored (`userMessage options must be an object such as
+ *   { runtime }`);
+ * - an option key other than `runtime` and `metadata`
+ *   (`userMessage options.<key> is not an option`), so a misspelt key or a
+ *   field of the event such as `turnId` is not silently dropped;
+ * - a `runtime` without `createId` and `nowIso` functions
+ *   (`userMessage options.runtime must have createId and nowIso
+ *   functions`);
+ * - a `metadata` that is not an object (`userMessage metadata must be an
+ *   object`).
  */
 export function userMessage(
   text: string,
@@ -591,14 +606,23 @@ export function userMessage(
   if (typeof text !== "string") {
     throw new TypeError("userMessage text must be a string");
   }
+  if (text === "") {
+    throw new TypeError("userMessage text must not be empty");
+  }
   if (
     typeof options !== "object" ||
     options === null ||
+    Array.isArray(options) ||
     typeof (options as Partial<RuntimeServices>).createId === "function"
   ) {
     throw new TypeError(
       "userMessage options must be an object such as { runtime }",
     );
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== "runtime" && key !== "metadata") {
+      throw new TypeError(`userMessage options.${key} is not an option`);
+    }
   }
   const { metadata } = options;
   if (
@@ -608,6 +632,18 @@ export function userMessage(
       Array.isArray(metadata))
   ) {
     throw new TypeError("userMessage metadata must be an object");
+  }
+  const given: unknown = options.runtime;
+  if (
+    given !== undefined &&
+    (typeof given !== "object" ||
+      given === null ||
+      typeof (given as Partial<RuntimeServices>).createId !== "function" ||
+      typeof (given as Partial<RuntimeServices>).nowIso !== "function")
+  ) {
+    throw new TypeError(
+      "userMessage options.runtime must have createId and nowIso functions",
+    );
   }
   const runtime = options.runtime ?? defaultRuntime;
   return messageEvent({
