@@ -407,6 +407,165 @@ test("userMessage is a context-visible user text message from the runtime, with 
   }
 });
 
+test("userMessage refuses empty text, an options array, an unknown option key and a runtime that is not one", () => {
+  const runtime = fixedRuntime();
+  assert.throws(
+    () => userMessage("", { runtime }),
+    /^TypeError: userMessage text must not be empty$/,
+  );
+  assert.throws(
+    () => userMessage("hi", [] as never),
+    /^TypeError: userMessage options must be an object such as \{ runtime \}$/,
+  );
+  // A misspelt key, or a field of the event, is named and not dropped.
+  assert.throws(
+    () => userMessage("hi", { runtime, nowIso: () => "x" } as never),
+    /^TypeError: userMessage options\.nowIso is not an option$/,
+  );
+  assert.throws(
+    () => userMessage("hi", { runtime, turnId: "t1" } as never),
+    /^TypeError: userMessage options\.turnId is not an option$/,
+  );
+  for (const bad of [{}, { createId: () => "m" }, null, "runtime"]) {
+    assert.throws(
+      () => userMessage("hi", { runtime: bad as never }),
+      /^TypeError: userMessage options\.runtime must have createId and nowIso functions$/,
+    );
+  }
+  // Nothing was taken from the runtime by a refused call.
+  assert.equal(runtime.createId("msg"), "msg_1");
+  // A key holding undefined is an option left out, as everywhere else.
+  assert.equal(
+    userMessage("hi", { runtime, metadata: undefined }).data.message.id,
+    "msg_2",
+  );
+});
+
+test("fixedRuntime refuses a bare timestamp and an unknown option key", () => {
+  assert.throws(
+    () => fixedRuntime("2020-01-01T00:00:00.000Z" as never),
+    /^TypeError: fixedRuntime options must be an object such as \{ now \}$/,
+  );
+  for (const bad of [null, ["2020-01-01T00:00:00.000Z"], 5]) {
+    assert.throws(
+      () => fixedRuntime(bad as never),
+      /^TypeError: fixedRuntime options must be an object such as \{ now \}$/,
+    );
+  }
+  assert.throws(
+    () => fixedRuntime({ nowIso: "2020-01-01T00:00:00.000Z" } as never),
+    /^TypeError: fixedRuntime options\.nowIso is not an option$/,
+  );
+  assert.throws(
+    () => fixedRuntime({ now: "yesterday" }),
+    /^TypeError: fixedRuntime now must be an ISO-compatible timestamp$/,
+  );
+  assert.equal(fixedRuntime().nowIso(), FIXED_RUNTIME_NOW);
+  assert.equal(fixedRuntime({}).nowIso(), FIXED_RUNTIME_NOW);
+});
+
+test("scriptedModel refuses an entry that is not a string, an object or a function, and a function that returns none of them", async () => {
+  const runtime = fixedRuntime();
+  // The form of a list is checked when the model is made.
+  for (const [entry, what] of [
+    [null, "null"],
+    [undefined, "undefined"],
+    [5, "a number"],
+    [true, "a boolean"],
+  ] as const) {
+    assert.throws(
+      () => scriptedModel(["first", entry as never], { runtime }),
+      new RegExp(
+        `^TypeError: scriptedModel script entry 1 must be a string, a reply object or a function, not ${what}$`,
+      ),
+    );
+  }
+  // An undefined entry before later ones is a bad entry, not an exhausted
+  // script.
+  assert.throws(
+    () => scriptedModel([undefined as never, "b"], { runtime }),
+    /^TypeError: scriptedModel script entry 0 must be .*, not undefined$/,
+  );
+  for (const script of [null, "reply", { text: "reply" }, 5]) {
+    assert.throws(
+      () => scriptedModel(script as never, { runtime }),
+      /^TypeError: scriptedModel script must be a list of entries or a function$/,
+    );
+  }
+  // What a function returns can only be checked when it is called.
+  for (const [returned, what] of [
+    [undefined, "undefined"],
+    [null, "null"],
+    [5, "a number"],
+  ] as const) {
+    const inList = scriptedModel(["first", () => returned as never], {
+      runtime,
+    });
+    await inList.invoke(request());
+    await assert.rejects(
+      inList.invoke(request()),
+      new RegExp(
+        `^TypeError: scriptedModel script entry 1 returned ${what}; a script function must return a string, a reply object or a complete response$`,
+      ),
+    );
+    // The invocation still counts and was still recorded.
+    assert.equal(inList.seen.length, 2);
+    await assert.rejects(
+      scriptedModel(async () => returned as never, { runtime }).invoke(
+        request(),
+      ),
+      new RegExp(
+        `^TypeError: scriptedModel the script function returned ${what}; `,
+      ),
+    );
+  }
+  // Exhaustion is reported only past the end, with the true count.
+  const two = scriptedModel(["a", "b"], { runtime });
+  await two.invoke(request());
+  await two.invoke(request());
+  await assert.rejects(
+    two.invoke(request()),
+    /^Error: model script exhausted: the script has 2 entries and this is invocation 3$/,
+  );
+  await assert.rejects(
+    scriptedModel([], { runtime }).invoke(request()),
+    /^Error: model script exhausted: the script has 0 entries and this is invocation 1$/,
+  );
+  // What an entry answers with is still not validated: a reply may be
+  // malformed on purpose.
+  const odd = await scriptedModel(
+    [{ toolCalls: [{ name: 5 as never, input: "not an object" }] }],
+    { runtime },
+  ).invoke(request());
+  assert.deepEqual(
+    odd.message.content.map((block) =>
+      block.type === "tool_call" ? [block.name, block.input] : block.type,
+    ),
+    [[5, "not an object"]],
+  );
+});
+
+test("what scriptedModel records keeps an own __proto__ key as an own key", async () => {
+  const parsed = JSON.parse('{"__proto__": {"x": 1}, "k": 2}') as object;
+  const message = {
+    id: "m1",
+    role: "user" as const,
+    createdAt: FIXED_RUNTIME_NOW,
+    content: [{ type: "text" as const, text: "hello" }],
+    metadata: { parsed } as never,
+  };
+  const model = scriptedModel(["ok"], { runtime: fixedRuntime() });
+  await model.invoke(
+    request({ context: { ...request().context, messages: [message] } }),
+  );
+  const copy = (model.seen[0]![0]!.metadata as { parsed: object }).parsed;
+  assert.notEqual(copy, parsed);
+  assert.equal(Object.hasOwn(copy, "__proto__"), true);
+  assert.equal(Object.getPrototypeOf(copy), Object.prototype);
+  assert.equal((copy as { x?: unknown }).x, undefined);
+  assert.equal(JSON.stringify(copy), JSON.stringify(parsed));
+});
+
 test("a scripted reply's content is copied, and a context no cloner accepts is still recorded", async () => {
   const runtime = fixedRuntime();
   const shared = [{ type: "text" as const, text: "same words" }];

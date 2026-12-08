@@ -15,6 +15,7 @@ import {
   userMessage,
   type ActionExecutor,
   type AgentLoopOptions,
+  type CanonicalMessage,
   type ImmutableRunConfig,
   type JournalEvent,
   type ModelInvoker,
@@ -124,6 +125,83 @@ test("a run that starts aborted ends cancelled before any model call", async () 
   assert.deepEqual(await h.types(2), ["run.completed"]);
   // Nothing sticks: the same session runs normally without the signal.
   assert.deepEqual(await h.run(["done"]), { status: "completed", turns: 1 });
+});
+
+test("with maxTurns unset a loop call has no turn limit and runs past 100 turns", async () => {
+  const h = await harness();
+  // 149 turns with a tool call each, then the answer.
+  const model = scriptedModel(
+    [
+      ...Array.from({ length: 149 }, (_unused, turn) => ({
+        toolCalls: [{ id: `call-${turn}`, name: "alpha" }],
+      })),
+      "done at last",
+    ],
+    { runtime: h.runtime, recordSeen: false },
+  );
+  assert.deepEqual(await h.run(model), { status: "completed", turns: 150 });
+  assert.equal(h.executed.length, 149);
+  const types = await h.types();
+  assert.equal(
+    types.filter((type) => type === "model.call.started").length,
+    150,
+  );
+  assert.deepEqual(outcomes(await h.events()), [
+    { status: "completed", turns: 150 },
+  ]);
+});
+
+test("maxTurns set ends the loop call limited at that turn, with the events it always wrote", async () => {
+  const endless = (runtime: ReturnType<typeof fixedRuntime>) =>
+    scriptedModel(
+      (_request, call) => ({
+        toolCalls: [{ id: `call-${call}`, name: "alpha" }],
+      }),
+      { runtime, recordSeen: false },
+    );
+  // The value that used to be the default.
+  const hundred = await harness("limit-100");
+  assert.deepEqual(
+    await hundred.run(endless(hundred.runtime), { maxTurns: 100 }),
+    { status: "limited", turns: 100, limit: 100 },
+  );
+  assert.equal(hundred.executed.length, 100);
+  // The hundredth turn is settled, then the outcome: no model call follows.
+  assert.deepEqual((await hundred.types()).slice(-6), [
+    "model.call.completed",
+    "message.appended",
+    "action.started",
+    "action.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+  assert.deepEqual(outcomes(await hundred.events()), [
+    { status: "limited", turns: 100, limit: 100 },
+  ]);
+  // With a budget configured the outcome names the bound.
+  const named = await harness("limit-kind");
+  assert.deepEqual(
+    await named.run(endless(named.runtime), {
+      maxTurns: 2,
+      budget: { maxModelCalls: 50 },
+    }),
+    { status: "limited", turns: 2, limit: 2, kind: "turns" },
+  );
+  // 0 makes no model call.
+  const none = await harness("limit-0");
+  assert.deepEqual(await none.run(endless(none.runtime), { maxTurns: 0 }), {
+    status: "limited",
+    turns: 0,
+    limit: 0,
+  });
+  assert.deepEqual(await none.types(), ["message.appended", "run.completed"]);
+  // The option is still validated.
+  for (const maxTurns of [-1, 1.5, Number.POSITIVE_INFINITY, Number.NaN]) {
+    await assert.rejects(
+      none.run(endless(none.runtime), { maxTurns }),
+      /maxTurns must be a non-negative safe integer/,
+    );
+  }
 });
 
 test("a run that starts aborted leaves a call that never started for the next run", async () => {
@@ -339,6 +417,162 @@ test("a run that starts aborted answers a malformed call left by a crash, withou
       .metadata.status,
     "malformed_call",
   );
+});
+
+test("a run that starts aborted calls no host function during repair and leaves that repair for the next run", async () => {
+  // 1. An action that started and has no receipt: `reconcileAction` is the
+  // host's own lookup, so it is not asked.
+  const pending = await harness("aborted-reconcile");
+  await pending.journal.append(
+    pending.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-open", name: "alpha", input: {} },
+    ]),
+  );
+  const invocation = {
+    invocationId: "inv-open",
+    sessionId: pending.sessionId,
+    turnId: "turn-crashed",
+    call: { type: "tool_call", id: "call-open", name: "alpha", input: {} },
+  };
+  await pending.journal.append(pending.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.actionStarted,
+    turnId: "turn-crashed",
+    data: { invocation },
+  });
+  let reconciled = 0;
+  const reconcileAction: AgentLoopOptions["reconcileAction"] = async (item) => {
+    reconciled += 1;
+    return {
+      invocationId: item.invocation.invocationId,
+      status: "succeeded",
+      content: [{ type: "text", text: "it had happened" }],
+    };
+  };
+  let before = (await pending.events()).length;
+  assert.deepEqual(
+    await pending.run([], { signal: aborted(), reconcileAction }),
+    { status: "cancelled", turns: 0 },
+  );
+  assert.equal(reconciled, 0);
+  assert.deepEqual(await pending.types(before), ["run.completed"]);
+  // The next run reconciles it.
+  assert.deepEqual(await pending.run(["done"], { reconcileAction }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(reconciled, 1);
+  // Without the option nobody is asked, and the outcome is the checkpoint
+  // it always was.
+  const unasked = await harness("aborted-no-reconcile");
+  await unasked.journal.append(
+    unasked.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-open", name: "alpha", input: {} },
+    ]),
+  );
+  await unasked.journal.append(unasked.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.actionStarted,
+    turnId: "turn-crashed",
+    data: { invocation: { ...invocation, sessionId: unasked.sessionId } },
+  });
+  assert.equal(
+    (await unasked.run([], { signal: aborted() })).status,
+    "checkpointed",
+  );
+
+  // 2. A malformed call left by a crash, with a function for its wording.
+  const cut = await harness("aborted-wording");
+  await cut.journal.append(
+    cut.sessionId,
+    crashedAssistant([
+      {
+        type: "tool_call",
+        id: "call-cut",
+        name: "alpha",
+        input: { raw: '{"a":' },
+        inputParseError: "Unexpected end of JSON input",
+      },
+    ]),
+  );
+  let worded = 0;
+  const recoverMalformedToolCalls = {
+    message: () => {
+      worded += 1;
+      return "send it again";
+    },
+  };
+  before = (await cut.events()).length;
+  assert.deepEqual(
+    await cut.run([], { signal: aborted(), recoverMalformedToolCalls }),
+    { status: "cancelled", turns: 0 },
+  );
+  assert.equal(worded, 0);
+  assert.deepEqual(await cut.types(before), ["run.completed"]);
+  assert.deepEqual(await cut.run(["done"], { recoverMalformedToolCalls }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(worded, 1);
+  assert.deepEqual(cut.executed, []);
+
+  // 3. An answer cut off at the output limit, with a function for the
+  // request that continues it.
+  const long = await harness("aborted-continuation");
+  await long.run([{ text: "a long answer", stopReason: "length" }]);
+  let asked = 0;
+  const continueAfterOutputLimit = {
+    message: () => {
+      asked += 1;
+      return "go on";
+    },
+  };
+  before = (await long.events()).length;
+  assert.deepEqual(
+    await long.run([], { signal: aborted(), continueAfterOutputLimit }),
+    { status: "cancelled", turns: 0 },
+  );
+  assert.equal(asked, 0);
+  assert.deepEqual(await long.types(before), ["run.completed"]);
+  assert.deepEqual(await long.run(["the rest"], { continueAfterOutputLimit }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.equal(asked, 1);
+});
+
+test("a run that starts aborted leaves a journaled denial after the first executable call for the next run", async () => {
+  // Repair settles the calls of a turn in source order and stops at the
+  // first one that needs the executor. What stands after it waits.
+  const h = await harness();
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-run", name: "alpha", input: {} },
+      { type: "tool_call", id: "call-denied", name: "alpha", input: {} },
+    ]),
+  );
+  await h.journal.append(h.sessionId, {
+    category: "control",
+    type: EVENT_TYPES.authorizationDecided,
+    turnId: "turn-crashed",
+    data: { callId: "call-denied", decision: "deny", reason: "not allowed" },
+  });
+  const before = (await h.events()).length;
+  assert.deepEqual(await h.run([], { signal: aborted() }), {
+    status: "cancelled",
+    turns: 0,
+  });
+  assert.deepEqual(await h.types(before), ["run.completed"]);
+  assert.deepEqual(await h.run(["done"]), { status: "completed", turns: 1 });
+  assert.deepEqual(h.executed, ["call-run"]);
+  const statuses = (await h.events()).slice(before).flatMap((event) => {
+    const message = (event.data as { message?: CanonicalMessage }).message;
+    return message?.role === "tool" ? [message.metadata?.status] : [];
+  });
+  assert.deepEqual(statuses, ["succeeded", "denied"]);
 });
 
 test("an abort during a tool turn lets the turn finish and cancels at the next boundary", async () => {
@@ -1010,17 +1244,16 @@ test("a malformed call that a failed or cancelled run answered is not executed b
   assert.deepEqual(stopped.executed, ["call-ok"]);
 });
 
-test("known limitation: a malformed call left by a crash is executed by a run without recoverMalformedToolCalls", async () => {
+test("a malformed call left by a crash is not executed by a run without recoverMalformedToolCalls", async () => {
   // Only a crash (or a thrown journal error) between the assistant message
-  // and its results leaves a malformed call unanswered. A run that sets the
-  // option answers it; one that does not treats it as any call that never
-  // started and executes it with whatever input the normalizer kept. Pinned
-  // so that a change is deliberate: refusing to execute it would change
-  // what a run with no new option does with such a journal.
+  // and its results leaves a malformed call unanswered. A run without the
+  // option does not execute it with whatever input the normalizer kept: it
+  // ends as the live loop ends on a response that carries such a call.
   const h = await harness();
   await h.journal.append(
     h.sessionId,
     crashedAssistant([
+      { type: "tool_call", id: "call-ok", name: "alpha", input: {} },
       {
         type: "tool_call",
         id: "call-cut",
@@ -1030,8 +1263,34 @@ test("known limitation: a malformed call left by a crash is executed by a run wi
       },
     ]),
   );
-  assert.deepEqual(await h.run(["done"]), { status: "completed", turns: 1 });
-  assert.deepEqual(h.executed, ["call-cut"]);
+  let gateAsked = 0;
+  assert.deepEqual(
+    await h.run(["done"], {
+      authorizeAction: async () => {
+        gateAsked += 1;
+        return { decision: "allow" };
+      },
+    }),
+    {
+      status: "failed",
+      turns: 0,
+      error:
+        "tool call call-cut has invalid JSON arguments: Unexpected end of JSON input",
+    },
+  );
+  // Nothing of the turn ran and the gate was not asked.
+  assert.deepEqual(h.executed, []);
+  assert.equal(gateAsked, 0);
+  assert.deepEqual((await h.types()).slice(-2), [
+    "message.appended",
+    "run.completed",
+  ]);
+  // A run with the option answers it and runs the other call.
+  assert.deepEqual(await h.run(["done"], { recoverMalformedToolCalls: true }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.deepEqual(h.executed, ["call-ok"]);
 });
 
 // ---------------------------------------------------------------------------

@@ -135,6 +135,124 @@ test("eventData returns null for data that is not the type's shape", async () =>
   (outcome.data.outcome as Record<string, unknown>).status = "limited";
   assert.equal(eventData(outcome, "run.completed"), null);
 
+  // Optional fields the kernel writes inside the values an event carries
+  // are checked too: each of these is one field of the wrong kind.
+  const nested: Array<[KernelEventType, (data: any) => void]> = [
+    ["run.completed", (data) => (data.outcome.turns = -1.5)],
+    [
+      "run.completed",
+      (data) =>
+        (data.outcome = {
+          status: "checkpointed",
+          turns: 1,
+          reason: "r",
+          heldCalls: "call-1",
+        }),
+    ],
+    [
+      "run.completed",
+      (data) =>
+        (data.outcome = {
+          status: "checkpointed",
+          turns: 1,
+          reason: "r",
+          heldCalls: [{ callId: "c", idempotencyKey: 5, requestEventId: "e" }],
+        }),
+    ],
+    [
+      "run.completed",
+      (data) =>
+        (data.outcome = {
+          status: "checkpointed",
+          turns: 1,
+          reason: "r",
+          heldCallIds: [7],
+        }),
+    ],
+    [
+      "run.completed",
+      (data) =>
+        (data.outcome = {
+          status: "completed",
+          turns: 1,
+          completedByCallIds: { a: 1 },
+        }),
+    ],
+    [
+      "run.completed",
+      (data) =>
+        (data.outcome = { status: "limited", turns: 1, limit: 3, kind: 42 }),
+    ],
+    ["model.call.completed", (data) => (data.telemetry.costUsd = "1")],
+    ["model.call.completed", (data) => (data.telemetry.requestId = 5)],
+    ["model.call.completed", (data) => (data.failure = { invalid: 5 })],
+    ["model.call.completed", (data) => (data.failure = { invalid: [5] })],
+    ["model.call.completed", (data) => (data.failure = { latencyMs: "9" })],
+    ["model.call.completed", (data) => (data.failure = { telemetry: "x" })],
+    ["model.call.completed", (data) => (data.failure = { unpriced: {} })],
+    [
+      "model.call.completed",
+      (data) => (data.providerSnapshot = { provider: "p", rawArtifact: 5 }),
+    ],
+    ["message.appended", (data) => (data.message.metadata = "x")],
+    ["action.started", (data) => (data.invocation.idempotencyKey = 5)],
+    ["action.started", (data) => delete data.invocation.call.type],
+    ["action.completed", (data) => (data.receipt.completesRun = "yes")],
+    ["action.completed", (data) => (data.receipt.evidenceRefs = "x")],
+    ["action.completed", (data) => (data.receipt.invocationId = "other")],
+    ["session.started", (data) => (data.session.parentSessionId = 5)],
+    ["session.started", (data) => (data.session.forkEventId = null)],
+    ["context.compacted", (data) => (data.evidenceRefs = [5])],
+    ["context.compacted", (data) => (data.model = 7)],
+    ["budget.exceeded", (data) => (data.limit = -1)],
+    ["budget.exceeded", (data) => (data.usage.costUsd = -5)],
+    [
+      "model.call.started",
+      (data) =>
+        (data.fingerprintChange = {
+          layer: "x",
+          history: "y",
+          previousEventId: "e",
+          expectedRebuild: 5,
+        }),
+    ],
+    ["child.completed", (data) => (data.result.evidenceRefs = [1])],
+    ["child.completed", (data) => (data.result.confidence = "high")],
+    ["workspace.changed", (data) => (data.change.afterSha256 = 5)],
+  ];
+  nested.forEach(([type, harm], index) => {
+    const event = sample(type);
+    harm(event.data);
+    assert.equal(eventData(event, type), null, `nested ${index}: ${type}`);
+  });
+  // Good values of the same fields read, and so do a failure's free-form
+  // `detail` and a field this version does not know.
+  const failed = sample("model.call.completed");
+  Object.assign(failed.data as object, {
+    error: "x",
+    failure: {
+      detail: 5,
+      latencyMs: 9,
+      telemetry: { requestId: "r" },
+      invalid: ["one"],
+      unpriced: "why",
+      added: true,
+    },
+  });
+  assert.notEqual(eventData(failed, "model.call.completed"), null);
+  const held = sample("run.completed");
+  Object.assign(held.data as object, {
+    outcome: {
+      status: "checkpointed",
+      turns: 0,
+      reason: "r",
+      awaiting: "authorization",
+      heldCallIds: ["c"],
+      heldCalls: [{ callId: "c", idempotencyKey: "s:c", requestEventId: "e" }],
+    },
+  });
+  assert.notEqual(eventData(held, "run.completed"), null);
+
   // An unknown type, a host event, and a non-event never throw.
   const host = { type: "browser.navigation.completed", data: { url: "x" } };
   assert.equal(eventData(host, "run.completed"), null);

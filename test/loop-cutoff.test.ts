@@ -624,9 +624,11 @@ test("only an unparsed argument string is tolerated, and a stop reason is never 
 });
 
 test("a bound on consecutive cut-off turns ends the run limited and is journaled", async () => {
-  // Default: three cut-off turns in a row are answered, the fourth ends it.
+  // Three cut-off turns in a row are answered, the fourth ends it.
   const h = await harness("bound", () => CUT_CALL);
-  const outcome = await h.run({ recoverMalformedToolCalls: true });
+  const outcome = await h.run({
+    recoverMalformedToolCalls: { maxConsecutive: 3 },
+  });
   assert.deepEqual(outcome, {
     status: "limited",
     turns: 4,
@@ -671,6 +673,101 @@ test("a bound on consecutive cut-off turns ends the run limited and is journaled
   assert.deepEqual(
     await turns.run({ recoverMalformedToolCalls: true, maxTurns: 2 }),
     { status: "limited", turns: 2, limit: 2 },
+  );
+});
+
+test("with no maxConsecutive a cut-off turn is recovered however many came before, until the model stops being cut off", async () => {
+  for (const [option, step, status] of [
+    ["recoverMalformedToolCalls", CUT_CALL, "malformed_call"],
+    ["continueAfterOutputLimit", CUT_TEXT, "output_limit_continuation"],
+  ] as const) {
+    // `true` and an object without the bound are the same: no bound.
+    for (const value of [true, {}, { message: "again" }]) {
+      const h = await harness(`unbounded-${status}`, (_messages, call) =>
+        call < 7 ? step : { text: "all of it" },
+      );
+      assert.deepEqual(
+        await h.run({ [option]: value }),
+        { status: "completed", turns: 8 },
+        `${option}: ${JSON.stringify(value)}`,
+      );
+      assert.equal(h.model.seen.length, 8);
+      assert.equal(withStatus(await h.events(), status).length, 7);
+      assertPaired(projectContext(h.sessionId, await h.events()).messages);
+    }
+  }
+});
+
+test("a budget stops a streak of cut-off turns that has no bound of its own", async () => {
+  for (const [option, step] of [
+    ["recoverMalformedToolCalls", CUT_CALL],
+    ["continueAfterOutputLimit", CUT_TEXT],
+  ] as const) {
+    const h = await harness(`unbounded-budget-${option}`, () => step);
+    assert.deepEqual(
+      await h.run({ [option]: true, budget: { maxModelCalls: 6 } }),
+      { status: "limited", turns: 6, limit: 6, kind: "model_calls" },
+      option,
+    );
+    assert.equal(h.model.seen.length, 6);
+    // So does the host's turn limit, and its signal.
+    const turns = await harness(`unbounded-turns-${option}`, () => step);
+    assert.deepEqual(await turns.run({ [option]: true, maxTurns: 5 }), {
+      status: "limited",
+      turns: 5,
+      limit: 5,
+    });
+    const controller = new AbortController();
+    const cancelled = await harness(
+      `unbounded-signal-${option}`,
+      (_messages, call) => {
+        if (call === 4) controller.abort();
+        return step;
+      },
+    );
+    assert.deepEqual(
+      await cancelled.run({ [option]: true, signal: controller.signal }),
+      { status: "cancelled", turns: 5 },
+    );
+  }
+});
+
+test("when only one option sets a bound, it applies to turns of its own kind and counts turns of both", async () => {
+  // Two answers cut off at the output limit, then a call cut off: the
+  // malformed-call bound of 2 counts the two continued answers.
+  const mixed = (): Step[] => [CUT_TEXT, CUT_TEXT, CUT_CALL, { text: "done" }];
+  const bounded = await harness("one-bound-malformed", mixed());
+  assert.deepEqual(
+    await bounded.run({
+      recoverMalformedToolCalls: { maxConsecutive: 2 },
+      continueAfterOutputLimit: true,
+    }),
+    { status: "limited", turns: 3, limit: 2, kind: "malformed_tool_calls" },
+  );
+  // The unbounded kind is never stopped, whatever the streak.
+  const answers = await harness("one-bound-answers", (_messages, call) =>
+    call < 6 ? CUT_TEXT : { text: "done" },
+  );
+  assert.deepEqual(
+    await answers.run({
+      recoverMalformedToolCalls: { maxConsecutive: 2 },
+      continueAfterOutputLimit: true,
+    }),
+    { status: "completed", turns: 7 },
+  );
+  // The other way round: the continuation bound counts malformed turns.
+  const other = await harness("one-bound-continuation", [
+    CUT_CALL,
+    CUT_CALL,
+    CUT_TEXT,
+    { text: "done" },
+  ]);
+  assert.deepEqual(
+    await other.run({
+      recoverMalformedToolCalls: true,
+      continueAfterOutputLimit: { maxConsecutive: 2 },
+    }),
+    { status: "limited", turns: 3, limit: 2, kind: "output_limit" },
   );
 });
 
@@ -1208,9 +1305,9 @@ test("a crash around the bound replays the limited outcome without another model
   });
 });
 
-test("a journaled malformed call resumed without the option is treated as it was before the option existed", async () => {
-  // The fact is on the journaled block, but acting on it is opt-in: with
-  // the option unset a never-started call is executed, as in 0.3.1.
+test("a journaled malformed call resumed without the option is not executed: the loop call fails until one with the option answers it", async () => {
+  // Only a loop call with the option journals such a call, and only a crash
+  // between the assistant message and its results leaves it unanswered.
   const h = await harness("crash-off", [MIXED, { text: "done" }]);
   await assert.rejects(
     h.run({
@@ -1229,12 +1326,35 @@ test("a journaled malformed call resumed without the option is treated as it was
       ["call-b", PARSE_ERROR],
     ],
   );
-  assert.deepEqual(await h.run(), { status: "completed", turns: 1 });
+  // Without the option nothing of the turn runs, and the error is the one
+  // the live loop gives a response that carries such a call.
+  const before = (await h.events()).length;
+  const modelCalls = h.model.seen.length;
+  const refused = {
+    status: "failed",
+    turns: 0,
+    error: `tool call call-b has invalid JSON arguments: ${PARSE_ERROR}`,
+  };
+  assert.deepEqual(await h.run(), refused);
+  assert.deepEqual(await h.run(), refused);
+  assert.equal(h.actions.ran.length, 0);
+  assert.equal(h.model.seen.length, modelCalls);
+  assert.deepEqual(
+    (await h.events()).slice(before).map((event) => event.type),
+    ["run.completed", "run.completed"],
+  );
+  // A loop call with the option answers the call and runs its sibling.
+  assert.deepEqual(await h.run({ recoverMalformedToolCalls: true }), {
+    status: "completed",
+    turns: 1,
+  });
   assert.deepEqual(
     h.actions.ran.map((invocation) => invocation.call.id),
-    ["call-a", "call-b"],
+    ["call-a"],
   );
-  assert.equal(withStatus(await h.events(), "malformed_call").length, 0);
+  assert.equal(withStatus(await h.events(), "malformed_call").length, 1);
+  // From then on the option is not needed.
+  assert.equal(inspectActionState(await h.events()).unstartedCalls.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -1304,7 +1424,9 @@ test("an answer cut off at the output limit is continued with a user message", a
 
 test("continuations are bounded and share one streak with malformed calls", async () => {
   const h = await harness("continue-bound", () => CUT_TEXT);
-  const outcome = await h.run({ continueAfterOutputLimit: true });
+  const outcome = await h.run({
+    continueAfterOutputLimit: { maxConsecutive: 3 },
+  });
   assert.deepEqual(outcome, {
     status: "limited",
     turns: 4,

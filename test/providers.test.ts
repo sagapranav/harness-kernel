@@ -2175,3 +2175,96 @@ test("toOpenAIInput leaves out an assistant message that encodes to nothing", ()
     }
   }
 });
+
+test("the encoders leave out an assistant message whose blocks are all empty text, and can return no messages", () => {
+  const message = (
+    id: string,
+    role: CanonicalMessage["role"],
+    content: CanonicalMessage["content"],
+  ): CanonicalMessage => ({ id, role, createdAt: EMPTY_AT, content });
+  const emptyText = message("e1", "assistant", [{ type: "text", text: "" }]);
+  const twoEmpty = message("e2", "assistant", [
+    { type: "text", text: "" },
+    { type: "text", text: "" },
+  ]);
+  const context = [
+    message("u1", "user", [{ type: "text", text: "task" }]),
+    emptyText,
+    message("u2", "user", [{ type: "text", text: "go on" }]),
+    twoEmpty,
+    message("a1", "assistant", [{ type: "text", text: "done" }]),
+  ];
+  const anthropic = toAnthropicInput(context) as {
+    messages: Array<{ role: string; content: Wire }>;
+  };
+  assert.deepEqual(
+    anthropic.messages.map((entry) => [
+      entry.role,
+      entry.content.map((block) => block.text),
+    ]),
+    [
+      ["user", ["task"]],
+      ["user", ["go on"]],
+      ["assistant", ["done"]],
+    ],
+  );
+  assert.deepEqual(
+    (toOpenAIChatInput(context) as Wire).map((entry) => [
+      entry.role,
+      entry.content,
+    ]),
+    [
+      ["user", "task"],
+      ["user", "go on"],
+      ["assistant", "done"],
+    ],
+  );
+  assert.deepEqual(
+    (toOpenAIInput(context) as Wire).map((item) => [
+      item.role,
+      (item.content as Wire).map((part) => part.text),
+    ]),
+    [
+      ["user", ["task"]],
+      ["user", ["go on"]],
+      ["assistant", ["done"]],
+    ],
+  );
+  // With nothing else to send the result holds no messages; the system
+  // prompt of the Anthropic shape is still returned.
+  const onlyEmpty = [
+    message("s1", "system", [{ type: "text", text: "be brief" }]),
+    emptyText,
+    message("e3", "assistant", []),
+  ];
+  const bare = toAnthropicInput(onlyEmpty) as {
+    system?: unknown;
+    messages: unknown[];
+  };
+  assert.deepEqual(bare.messages, []);
+  assert.notEqual(bare.system, undefined);
+  assert.deepEqual(toOpenAIChatInput([emptyText, twoEmpty]), []);
+  assert.deepEqual(toOpenAIInput([emptyText, twoEmpty]), []);
+  // An empty text block beside something that is sent stays as it was, and
+  // so does an empty text message of another role.
+  const withCall = message("a2", "assistant", [
+    { type: "text", text: "" },
+    { type: "tool_call", id: "call_9", name: "read", input: {} },
+  ]);
+  assert.deepEqual(
+    (
+      toAnthropicInput([context[0]!, withCall]) as {
+        messages: Array<{ content: Wire }>;
+      }
+    ).messages[1]!.content.map((block) => block.type),
+    ["text", "tool_use"],
+  );
+  assert.equal(
+    (
+      toOpenAIChatInput([
+        message("u3", "user", [{ type: "text", text: "" }]),
+      ]) as Wire
+    ).length,
+    1,
+  );
+});

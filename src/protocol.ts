@@ -493,15 +493,18 @@ export interface ContextProjection {
    * of `messages` because a tool call of the parent had no result at the
    * fork point and none in this session: the message that issued the call
    * and the results its other calls had. In the order they would have
-   * appeared. Present only when at least one message was left out; a
-   * projection that shows everything it inherited has no such field.
+   * appeared. Counted against the whole lineage: a grandchild also names
+   * the messages its parent left out. Present only when at least one message
+   * was left out; a projection that shows everything it inherited has no
+   * such field.
    */
   omittedMessageIds?: string[];
   /**
    * Ids of the inherited messages that are in `messages` as a copy without
    * some of their blocks, for the same reason: a message of several tool
-   * calls of which this session answered one itself is shown without the
-   * calls that have no result. Present only when there is one.
+   * calls of which this session, or a session between it and the one that
+   * issued them, answered one itself is shown without the calls that have
+   * no result. Present only when there is one.
    */
   trimmedMessageIds?: string[];
 }
@@ -522,8 +525,8 @@ export interface ContextCompaction {
 /**
  * Which bound ended a `limited` run. Absent on outcomes that predate budgets.
  *
- * - `turns`: the loop's `maxTurns`, reported with a `kind` only when a
- *   `budget` is configured.
+ * - `turns`: the loop's `maxTurns`, which the host set (there is no
+ *   default), reported with a `kind` only when a `budget` is configured.
  * - `cost`, `tokens`, `actions`, `model_calls`: a `budget` bound.
  * - `malformed_tool_calls`, `output_limit`: the `maxConsecutive` bound of
  *   `recoverMalformedToolCalls` or `continueAfterOutputLimit`; `limit` is

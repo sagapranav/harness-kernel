@@ -16,24 +16,42 @@ assistant message, so the model could not be told to send the call again. A
 reply cut off in the middle of an answer ended the run `checkpointed`, and
 asking for the rest was left to the host. Each now has an opt-in loop option.
 
-**What stays the same.** With no guard option set (`authorizeAction`,
-`budget`, `markConfigChanges`, `fingerprintContext`, `completeOnReceipt`,
-`recoverMalformedToolCalls`, `continueAfterOutputLimit`) and no
-`ModelCallError` thrown, `runAgentLoop()` appends the events and returns the
-outcomes it did in 0.3.1, byte for byte, with the one exception listed under
-"Fixed": a loop call that starts with its signal already aborted. Eight
-pinned digests of whole journals check this: the one that has guarded the
-loop's default path since the guards were added, whose value is unchanged,
-and seven added here, which give the same values when the same test file is
-run against 0.2.0 and 0.3.1.
+**What stays the same.** With no guard option set on any loop call of a
+session (`authorizeAction`, `budget`, `markConfigChanges`,
+`fingerprintContext`, `completeOnReceipt`, `recoverMalformedToolCalls`,
+`continueAfterOutputLimit`) and no `ModelCallError` thrown, `runAgentLoop()`
+appends the events and returns the outcomes it did in 0.3.1, byte for byte,
+with four exceptions, each listed below: a loop call whose signal is aborted
+when it starts or becomes aborted during crash repair; a loop call with
+`maxTurns` unset that would have reached 100 turns, which now continues;
+crash repair of a tool call whose id a result in the same journal named
+before any call of that journal carried it; and crash repair of a
+never-started tool call that carries `inputParseError`, which only a host
+can have appended to such a journal. Eight pinned digests of whole journals
+check this: the one that has guarded the loop's default path since the
+guards were added, whose value is unchanged, and seven added here, which
+give the same values when the same test file is run against 0.2.0 and
+0.3.1.
 
 **What changes without a new option** is listed in the next section. It
-matters to a host that already uses `authorizeAction`, a `budget` with a
-retry hook, `telemetryProjection`, a forked session, or the file adapters'
-profile notes.
+matters to a host that relied on the loop stopping at 100 turns, or that
+already uses `authorizeAction`, a `budget` with a retry hook,
+`telemetryProjection`, a forked session, a session id of its own choosing,
+or the file adapters' profile notes.
 
 ### Changed for options and views that already existed
 
+- **`maxTurns` has no default.** The loop stopped a loop call at 100 turns
+  when the option was not set. It now imposes no turn limit the host did not
+  ask for: with `maxTurns` unset a loop call runs until the model finishes,
+  a checkpoint, a failure, a cancel, or a bound the host set (`maxTurns`,
+  `budget`, a `maxConsecutive` of the cut-off options). The one case that
+  differs is a loop call that reaches 100 turns without the option, which
+  used to end `limited` with `limit: 100` and now continues. Pass
+  `maxTurns: 100` for the old behaviour. A loop call with `maxTurns` set
+  does what it did, including the outcome and the events at the limit, and
+  `maxTurns: 0` still repairs and ends `limited` without a model call. The
+  model is not told about the limit; it is the host's backstop.
 - **A journal written with `authorizeAction` gains two fields.** Every
   `authorization.decided` event and every `authorization.requested` event now
   carries `idempotencyKey`, and the `checkpointed` outcome of a run that
@@ -70,8 +88,15 @@ profile notes.
   data; no `coordination` value changed.
 - **The message of the config conflict error is longer** (see "Fixed"). It
   still starts with `immutable config conflict: <id>`.
-- The fork, abort, file journal and encoder entries under "Fixed" each
-  change a default in one narrow case and say which.
+- **A taken session id is one error.** `SessionManager.create()` and
+  `fork()` throw `ImmutableSessionConflictError` for it (see "Fixed"). The
+  message a host saw with the memory catalog, `immutable session conflict:
+<id>`, is the message of the new error. With the file catalog the message
+  was `immutable value conflict: <path>`, and when both calls read the same
+  clock value the error was a `JournalConflictError`; each of those is now
+  the `cause` of the new error.
+- The fork, abort, tool call id, file journal and encoder entries under
+  "Fixed" each change a default in one or two narrow cases and say which.
 
 ### Added
 
@@ -82,31 +107,47 @@ profile notes.
   The malformed call is not shown to the gate and not executed. It gets an
   error tool result (`metadata.status: "malformed_call"`) that states the
   parse error and the stop reason and advises smaller steps. The other calls
-  of the turn run as usual, and the run continues. `maxConsecutive`, 3 by
-  default, bounds the cut-off turns in a row that are answered this way; one
-  more ends the run `limited` with `kind: "malformed_tool_calls"`. The streak is
-  read from the journal, so a checkpoint, a turn limit, a failed model call
-  or a crash does not reset it, and crash recovery gives a malformed call its
-  result instead of executing it.
+  of the turn run as usual, and the run continues. `maxConsecutive`, when
+  the host sets it, bounds the cut-off turns in a row that are answered this
+  way; one more ends the run `limited` with `kind: "malformed_tool_calls"`.
+  The streak is read from the journal, so a checkpoint, a turn limit, a
+  failed model call or a crash does not reset it, and crash recovery gives a
+  malformed call its result instead of executing it.
 
   A loop call that ends before the turn is settled still answers the
   malformed calls of that turn: when the gate fails or the wording function
   fails (`failed`), and when crash repair is stopped by the abort signal
-  (`cancelled`). The other calls stay never-started for the next loop call.
-  The results of that one turn can then be out of source order. Keep the
-  option set on every later loop call of the session: a crash between the
-  assistant message and its results is the one thing that leaves a malformed
-  call unanswered, and a loop call without the option executes such a call
-  like any other that never started.
+  (`cancelled`), unless the wording is a function, which is not called once
+  the signal is aborted. The other calls stay never-started for the next
+  loop call. The results of that one turn can then be out of source order.
+
+  Keep the option set on every later loop call of the session. A crash
+  between the assistant message and its results is the one thing that leaves
+  a malformed call unanswered, and a loop call without the option does not
+  execute such a call: before the gate is asked and before any call of the
+  turn runs, it ends `failed` with `turns: 0` and the error
+  `tool call <id> has invalid JSON arguments: <parse error>`, the text the
+  loop gives a malformed response when the option is off. It does so on
+  every loop call until one with the option answers the call.
 
 - **`continueAfterOutputLimit`** (loop option). A turn with no tool call that
   stops with reason `length` still ends the run `checkpointed` by default.
   With the option the loop appends a user message asking the model to
   continue (`metadata.status: "output_limit_continuation"`) and takes another
-  turn, under the same streak and its own `maxConsecutive` (default 3). One
-  more cut-off turn ends the run `limited` with `kind: "output_limit"`. A
-  session that checkpointed at the output limit is continued when it is
-  resumed with the option.
+  turn, under the same streak and its own `maxConsecutive`. When the host
+  sets that bound, one more cut-off turn ends the run `limited` with
+  `kind: "output_limit"`. A session that checkpointed at the output limit is
+  continued when it is resumed with the option.
+- **Neither option has a bound of its own.** Set to `true`, or to an object
+  without `maxConsecutive`, an option recovers however many cut-off turns
+  come in a row. Without `maxConsecutive` and without a `budget`, a model
+  that is cut off the same way every time is asked again until the host
+  cancels; the bound and the budget are the host's backstops. The two
+  options count one streak, the cut-off turns in a row of either kind, and
+  each option's `maxConsecutive` is applied to turns of its own kind only.
+  When only one option sets a bound, a turn of that option's kind ends the
+  run once that many cut-off turns of either kind came directly before it,
+  and a turn of the other kind is always recovered.
 - **`message` on both options** is a non-empty string or a function. A
   string is used as it is. For `recoverMalformedToolCalls` the function
   receives `{ call, parseError, stopReason }` and words one call's result; if
@@ -177,11 +218,25 @@ profile notes.
   `AuthorizationDecidedData` and the rest, collected in
   `KernelEventDataMap`). `eventData()` returns an event's data under that
   type after a shape check, or null; it never throws, whatever it is given.
-  It takes one call per type: `switch (event.type)` does not narrow the
-  data. New subpath `./events`.
+  The check covers every field the type names, required or optional, down to
+  the nested records the kernel writes (the call of an invocation, a
+  receipt, telemetry, a model call's `failure`, an outcome, a session
+  descriptor, a child result, a compaction, a held call): each has the kind
+  of value its type says, a list has members of the right kind, `turns` is a
+  non-negative safe integer and the figures of `budget.exceeded` are
+  non-negative. It does not check the content blocks of a message, the
+  fields of an artifact reference, free-form values (`metadata`,
+  `providerMetadata`, a `request`, a failure's `detail`), that a string is
+  not empty or a timestamp parses, a number's range apart from the two
+  above, or that a stop reason or a limit kind is one the kernel knows. A
+  field the type does not name is ignored. It takes one call per type:
+  `switch (event.type)` does not narrow the data. New subpath `./events`.
 - **`userMessage(text, { runtime?, metadata? })`**. The append input for a
   user text message, exported from the package root and from `./projection`
-  beside `messageEvent()`.
+  beside `messageEvent()`. It throws `TypeError` for empty text, for options
+  that are not a plain object, for an option key other than `runtime` and
+  `metadata` (the key is named), and for a `runtime` without `createId` and
+  `nowIso`.
 - **Status constants.** `DENIED_STATUS`, `MALFORMED_CALL_STATUS` and
   `OUTPUT_LIMIT_CONTINUATION_STATUS` name the `metadata.status` strings the
   loop writes, next to the existing `AWAITING_AUTHORIZATION_STATUS`, and
@@ -193,7 +248,11 @@ profile notes.
   invoker that replays a list of entries and records the contexts it was
   shown. An entry is a terse reply, a string, a complete
   `NormalizedModelResponse`, or a function of the request that returns any
-  of them. These names are exported from the subpath only, not from the
+  of them. A list entry of any other kind is refused with a `TypeError` when
+  the model is made, and a function that returns one when it is called;
+  what a reply holds is not validated, so a reply can be malformed on
+  purpose. `fixedRuntime()` refuses an argument that is not an options
+  object. These names are exported from the subpath only, not from the
   package root.
 - **`omitUnansweredToolCalls(messages, options)`,
   `SessionManager.inheritedMessages(sessionId)`**, and
@@ -201,6 +260,8 @@ profile notes.
   fix below.
 - **`ImmutableConfigConflictError` and `isImmutableConfigConflictError()`.**
   See the config conflict fix below.
+- **`ImmutableSessionConflictError` and
+  `isImmutableSessionConflictError()`.** See the session id fix below.
 - **New example** `examples/cut-off-recovery.ts`: a cut-off answer and a
   cut-off tool call with each option off and on, and the consecutive bound
   ending a run. **`npm run examples`** runs every example that needs no
@@ -216,6 +277,11 @@ authorization events have an optional `idempotencyKey`, the `checkpointed`
 outcome has an optional `heldCalls`, and `ContextProjection` has optional
 `omittedMessageIds` and `trimmedMessageIds`.
 
+The types that come with these additions (the per-event data types, the
+option and context types of the new loop options, the fact types of
+`projectToolCalls()`, and the option types of the new functions) are listed
+by name in docs/API.md.
+
 ### Fixed
 
 - **A child forked from inside a tool call inherited a transcript that
@@ -223,38 +289,96 @@ outcome has an optional `heldCalls`, and `ContextProjection` has optional
   event. Called from a tool executor, that event is in the middle of the
   turn, and the child's inherited context ended in an assistant message whose
   tool call had no result. `SessionManager.project()` now resolves each
-  inherited assistant message against the session that is projecting:
-  - every call of the message has a result, in the inherited range or in the
-    session's own journal: the message is shown as before. A child that
-    answers the inherited call itself therefore projects exactly as it did
-    in 0.3.1;
-  - a call has no result and the session's own journal answers none of the
+  inherited assistant message against what follows it on the way down to
+  the session that is projecting:
+  - every call of the message has a result, in the inherited range or
+    further down: the message is shown as before. A child that answers the
+    inherited call itself therefore projects exactly as it did in 0.3.1;
+  - a call has no result and nothing further down answers any of the
     message's calls: the message is left out, with the results its other
-    calls already had, and its id is listed in `omittedMessageIds`. The
-    child starts from the context the parent's model was last called with;
-  - a call has no result but the session answers another call of the same
-    message: the message is shown as a copy without the unanswered calls,
-    and its id is listed in `trimmedMessageIds`.
+    calls already had, and its id is listed in `omittedMessageIds`. A child
+    forked from a root session then starts from the context the parent's
+    model was last called with;
+  - a call has no result but another call of the same message is answered
+    further down: the message is shown as a copy without the unanswered
+    calls, and its id is listed in `trimmedMessageIds`. The copy keeps the
+    message's other blocks in order, including reasoning that stands before
+    or between the calls that stay, as the provider sent it. Reasoning that
+    the removal leaves at the end of the copy is dropped, so a copy never
+    ends in a reasoning block.
+
+  A lineage of several forks is resolved one level at a time. "Further
+  down" is the journal of the forked child up to the next fork point, that
+  of each session between, and the projecting session's own journal: an
+  answer written by a session between counts as an answer, so a session
+  forked from a child inherits what that child's model was shown, including
+  the child's own answers to calls it inherited. A session also keeps an
+  inherited call that only it answers itself, also when the session it was
+  forked from did not have that call in its context. The two id lists are
+  counted against the whole lineage, so a grandchild names what its parent
+  left out as well.
 
   The evidence refs of a message left out are not inherited. A held call is
   inherited with its placeholder, as before; once the call's action has
   started, the placeholder no longer counts as its result. Only the
-  projection changes: no journal, descriptor or fork event
-  is written differently, and the parent's own projection is the same.
-  `SessionManager.inheritedMessages()` returns the inherited part as shown,
-  which is what to pass to the ATIF export as `inherited`.
+  projection changes: no journal, descriptor or fork event is written
+  differently, and a root session's projection is the same.
+
+  `SessionManager.inheritedMessages()` returns the inherited part of what
+  `project()` shows, taken before any compaction of the session's own: for a
+  session that has not compacted, exactly the messages of `project()` that
+  are not its own, in order. An awaiting-authorization placeholder is not in
+  it when the session's own answer stands in its place. It is what to pass
+  to the ATIF export as `inherited`.
+
+  One limitation is not fixed and is pinned by a test named as such; 0.3.1
+  has it too. `compactionBoundaryError()` reads one journal, so it does not
+  know a call the session inherited. A compaction in a child whose boundary
+  is before the child's own answer to an inherited call separates the two:
+  with `including_inherited` the result is left without its call, and with
+  `local` the summary stands between the call and its result. Choose a
+  boundary at or after the child's answer.
+
+- **A tool call that reused the id of an earlier result was taken as
+  answered.** A child that answers a call it inherited writes a tool result
+  whose call is not in the child's journal. When the child's model then
+  issued a call of its own under the same id, as a provider that numbers
+  calls per response does, the kernel attributed the earlier result to the
+  new call: held by the gate and approved, the call never ran; left
+  unstarted by a crash, it was not repaired and reached the provider without
+  a result. A tool call block now always starts a new call, in the loop's
+  crash repair, `inspectActionState()` and `projectToolCalls()` alike, and
+  nothing journaled for its id before it applies to it. Journals in which
+  every result follows its call are read as before. This changes a default
+  in one case: crash repair of a call left unstarted in this shape now runs
+  it, where 0.3.1 left it without a result.
 
 - **A loop call that started already aborted still ran a left-over tool
   call.** Crash repair runs before the first turn boundary, where the signal
   was first read, so a call an earlier loop call had left never started was
   executed, and the gate was asked about it, after the host had said stop.
-  Repair now reads the signal before it asks the gate about such a call and
-  before it executes one, ends the loop call `cancelled`, and leaves the
-  call for the next loop call. Repairs that run nothing are still written.
-  This changes a default in one case: a loop call started with an aborted
-  signal and a never-started call in the journal used to append
-  `action.started`, `action.completed` and the result before `cancelled`,
-  and now appends only the outcome.
+  A loop call whose signal is aborted when it starts or becomes aborted
+  during crash repair now calls no host function from then on: not the
+  executor, not `authorizeAction`, not `reconcileAction`, and not a
+  `message` function of the cut-off options. Repair ends at the first step
+  that would need one of them, the loop call ends `cancelled` with
+  `turns: 0`, and the next loop call repairs the rest. Repairs that need no
+  host function are still written up to that step: the result of a receipt
+  already journaled, a denial already decided, a malformed call's result or
+  a continuation message with fixed wording. Calls are settled in source
+  order, so a journaled denial or hold that stands after the first call that
+  needs the executor is written by the next loop call. Two outcomes are not
+  changed by the signal: an action with no receipt and no `reconcileAction`
+  still ends the loop call `checkpointed`, and a finished turn whose outcome
+  was lost is still replayed.
+
+  This changes a default in two cases. A loop call with an aborted signal
+  and a never-started call in the journal used to append `action.started`,
+  `action.completed` and the result before `cancelled`, and now appends only
+  the outcome. A loop call with an aborted signal and an action that has no
+  receipt used to call `reconcileAction` and journal what it returned, and
+  now ends `cancelled` without calling it.
+
 - **A model reply with no content made the session impossible to send
   again.** An assistant message with no content blocks (an aborted call, or
   an `end` with nothing in it) made `toAnthropicInput()` throw "Anthropic
@@ -263,8 +387,16 @@ outcome has an optional `heldCalls`, and `ContextProjection` has optional
   projection keep the message; the encoders now leave it out of the provider
   input. `toAnthropicInput()` leaves out any assistant message that encodes
   to nothing, `toOpenAIChatInput()` one with no content blocks, and
-  `toOpenAIInput()` already produced nothing for it. A message left out has
-  no tool call, so no result loses its call.
+  `toOpenAIInput()` already produced nothing for it. All three also leave
+  out an assistant message whose blocks are all text blocks with empty
+  text, which 0.3.1 sent and providers refuse. A message left out has no
+  tool call, so no result loses its call. The result can therefore hold no
+  messages at all, when every message given is one of these (for
+  `toAnthropicInput()`, every message that is not a system message); the
+  encoders do not throw for that, and a host that sends the result checks.
+  `toOpenAIChatInput()` still sends an assistant message that has other
+  blocks and no text with `content: null`, as before, including one whose
+  only block is reasoning that is not echoed.
 - **The file journal could lose two events after a crash.** If a crash
   persisted every byte of the last line except its newline, reads returned
   the event but the next append was written onto the same line, and both
@@ -304,6 +436,25 @@ outcome has an optional `heldCalls`, and `ContextProjection` has optional
   kernel. The comparison is unchanged. The examples that had this shape use
   a literal `createdAt`.
 
+- **A session id that was already taken failed in three different ways.**
+  `SessionManager.create()` or `fork()` with an existing `id` threw
+  `immutable session conflict: <id>` with the memory catalog,
+  `immutable value conflict: <path>` with the file catalog, and
+  `JournalConflictError` when both calls read the same clock value (the
+  descriptors are then identical, the catalog accepts the second as a no-op,
+  and the journal's first append finds the journal not empty). Both methods
+  now throw `ImmutableSessionConflictError` in every case, with the message
+  `immutable session conflict: <id>`, the id in `sessionId` and what the
+  adapter threw in `cause`. `isImmutableSessionConflictError()` recognises
+  it across copies of the kernel. A host that derives a child's id from a
+  tool call's idempotency key catches it and goes on with the child that
+  exists. Nothing else changes: a second creation still writes nothing, and
+  the catalogs and journals throw what they threw when called directly. The
+  manager decides by reading the adapter, not its error: after a failed put
+  it reads the descriptor stored under the id, and after a failed first
+  append it accepts a `JournalConflictError` or reads the session's head. An
+  error that is not about a taken id is rethrown as it is.
+
 - **`examples/provider-normalization.ts` said the OpenAI encoder throws on an
   Anthropic thinking block.** It does not: reasoning the target provider
   cannot replay is left out. The comment is corrected; the encoders are
@@ -328,6 +479,13 @@ outcome has an optional `heldCalls`, and `ContextProjection` has optional
   (return a response with stop reason `aborted` to get `cancelled`); and a
   budget stops model calls, not a tool call already issued, so crash repair
   executes a call left never started even when a bound is already reached.
+- **The `sessionId` option of `runAgentLoop()`** says that the loop does not
+  check that the session was created. An id with an empty journal gets a
+  model call with an empty context, and its journal then has no
+  `session.started` event. Create the session first.
+- **`isModelCallError()` and `isImmutableConfigConflictError()`** say that
+  any object carrying the mark is accepted, by design: that is what lets one
+  copy of the kernel recognise another's error.
 - **An evaluator is identified by its `id` alone.** `evaluationProjection`
   keeps one latest verdict per evaluator id, whatever the record's `kind` or
   `version`, so a model judge that reuses a code check's id replaces the
@@ -345,7 +503,7 @@ outcome has an optional `heldCalls`, and `ContextProjection` has optional
 - **`actionCalls` and `actionFailures`** on the telemetry summary are
   documented.
 - **References from source comments to the guides** follow the reorganized
-  guides.
+  guides, which ship in this release.
 - The unused internal file `src/ids.ts` is removed. It was not exported.
 
 ### Tests
@@ -370,10 +528,20 @@ outcome has an optional `heldCalls`, and `ContextProjection` has optional
   the budget is already spent, a gate that throws on a turn that also has a
   malformed call, and a malformed call left by a crash and found by a run
   without the option.
+- Fork lineages of two and three levels built from real loop calls, and
+  generated fork trees in which no projection holds a call without a result
+  and `inheritedMessages()` is `project()` without the session's own
+  messages.
+- A loop call past 100 turns with `maxTurns` unset, the limit outcome with
+  it set, and each cut-off option recovering past three turns in a row with
+  no bound, stopped by a budget.
+- A taken session id on memory and file storage, at a later and at the same
+  clock reading, and with a catalog and a journal that throw errors of
+  their own.
 - `projectToolCalls()` is checked against `inspectActionState()` on every
   prefix of a journal that uses every loop option, and on 600 generated
   journals the loop would never write.
-- A second copy of the kernel in one process, for the two error classes.
+- A second copy of the kernel in one process, for the three error classes.
 
 ## 0.3.1 — 2026-12-05
 

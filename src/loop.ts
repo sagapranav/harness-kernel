@@ -46,8 +46,21 @@ export interface MalformedToolCallRecovery {
   /**
    * How many cut-off turns in a row the loop answers and follows with
    * another model call. One more ends the run `limited` with
-   * `kind: "malformed_tool_calls"`. Default 3; 0 journals the turn and its
-   * error results and ends the run without asking the model again.
+   * `kind: "malformed_tool_calls"` and `limit` set to this number. A
+   * non-negative safe integer; 0 journals the turn and its error results
+   * and ends the run without asking the model again.
+   *
+   * There is no default: unset, there is no bound. Without it and without a
+   * `budget`, a model that is cut off the same way every time is asked
+   * again until the host cancels. The bound and the budget are the host's
+   * backstops.
+   *
+   * The count is shared with `continueAfterOutputLimit`: it is the number
+   * of cut-off turns in a row of either kind, read from the journal. Each
+   * option's bound is applied to turns of its own kind only. So when only
+   * this option sets a bound, a turn with a malformed call ends the run
+   * once that many cut-off turns of either kind came directly before it,
+   * and an answer cut off at the output limit is always continued.
    */
   maxConsecutive?: number;
   /**
@@ -67,11 +80,12 @@ export interface MalformedToolCallRecovery {
    * If the function throws or returns anything else, the loop call ends
    * `failed` with the problem in the journaled outcome, and every malformed
    * call of that turn is answered with the default text below instead. A
-   * malformed call is never left without its result, because a later loop
-   * call that does not set this option would execute it. No other call of
-   * the turn is authorized or run: they stay never-started, and crash
-   * repair runs them at the start of the next loop call, which does not ask
-   * this function about the calls already answered.
+   * malformed call is not left without its result, because a later loop
+   * call that does not set this option would end `failed` on it every
+   * time. No other call of the turn is authorized or run: they stay
+   * never-started, and crash repair runs them at the start of the next loop
+   * call, which does not ask this function about the calls already
+   * answered.
    *
    * Unset, the text is: `Tool "<name>" was not run: its arguments were
    * incomplete or not valid JSON (<parse error>).`, then ` The model output
@@ -105,7 +119,20 @@ export interface OutputLimitContinuation {
   /**
    * How many cut-off turns in a row the loop follows with a continuation
    * message and another model call. One more ends the run `limited` with
-   * `kind: "output_limit"`. Default 3.
+   * `kind: "output_limit"` and `limit` set to this number. A non-negative
+   * safe integer; with 0 a cut-off answer ends the run `limited` at once.
+   *
+   * There is no default: unset, there is no bound. Without it and without a
+   * `budget`, a model whose answer is cut off every time is asked to
+   * continue until the host cancels. The bound and the budget are the
+   * host's backstops.
+   *
+   * The count is shared with `recoverMalformedToolCalls`: it is the number
+   * of cut-off turns in a row of either kind, read from the journal. Each
+   * option's bound is applied to turns of its own kind only. So when only
+   * this option sets a bound, a cut-off answer ends the run once that many
+   * cut-off turns of either kind came directly before it, and a turn with a
+   * malformed call is always answered and followed by another model call.
    */
   maxConsecutive?: number;
   /**
@@ -346,6 +373,14 @@ Object.defineProperty(ModelCallError.prototype, MODEL_CALL_ERROR_BRAND, {
  * `Symbol.for()` mark on its prototype, which every copy shares. The loop
  * uses this check, so a `ModelCallError` from any copy journals its
  * `failure`; use it in a retry hook for the same reason. Never throws.
+ *
+ * Any object that carries the mark is accepted, by design: that is what
+ * lets one copy recognise another's error, and it means the check is a
+ * recognition of intent, not a proof of origin. A value an invoker throws
+ * with the mark on it is read as a `ModelCallError`, so its `telemetry` is
+ * journaled and its cost and tokens are counted, field by field under the
+ * same checks as for the class itself. An invoker is the host's own code
+ * and can already report any cost by returning a response.
  */
 export function isModelCallError(value: unknown): value is ModelCallError {
   try {
@@ -424,6 +459,15 @@ export interface LoopBudget {
 }
 
 export interface AgentLoopOptions {
+  /**
+   * The session whose journal the loop reads and appends to. The loop does
+   * not check that the session was created: it reads whatever
+   * `journal.read(sessionId)` returns. An id with an empty journal gets a
+   * model call with an empty context (plus what `project` adds), and its
+   * journal then has no `session.started` event. Create the session first,
+   * with `SessionManager.create()` or `fork()`, when anything reads that
+   * event or the session catalog.
+   */
   sessionId: string;
   config: ImmutableRunConfig;
   journal: JournalStore;
@@ -435,13 +479,24 @@ export interface AgentLoopOptions {
   maxMailboxMessagesPerTurn?: number;
   /**
    * Asks the loop to stop. The loop reads it before each turn and after the
-   * wait before a retry of a model call, and ends `cancelled` there. Crash
-   * repair reads it too, before it asks the gate about, or gives the
-   * executor, a call that an earlier loop call left never started: that
-   * call is then left as it is for the next loop call, and this one ends
-   * `cancelled`. Repairs that run nothing are still written by a loop call
-   * that starts aborted: a result message that was lost, the result of a
-   * denied or malformed call, a continuation request.
+   * wait before a retry of a model call, and ends `cancelled` there.
+   *
+   * Crash repair reads it too. A loop call whose signal is aborted when it
+   * starts, or becomes aborted during crash repair, calls no host function
+   * from then on: not `reconcileAction`, not a `message` function of the
+   * cut-off options, not `authorizeAction`, not the executor. Repair ends
+   * at the first step that would need one of them and the loop call ends
+   * `cancelled` with `turns: 0`; the next loop call repairs the rest. What
+   * needs no host function and comes before that step is still written: a
+   * result message that was lost, the result of a call the gate had denied,
+   * the result of a malformed call or a continuation request worded by a
+   * fixed text or the default. Calls are settled in source order, so a
+   * journaled denial or hold that stands after the first call that needs
+   * the executor is written by the next loop call. Two outcomes are not
+   * changed by the signal, because they need no host function: an action
+   * with no receipt and no `reconcileAction` still ends the loop call
+   * `checkpointed`, and a finished turn whose outcome was lost is still
+   * replayed.
    *
    * The signal is also passed to the model invoker and to every executor,
    * which decide for themselves what to do with it. The loop does not
@@ -450,6 +505,22 @@ export interface AgentLoopOptions {
    * aborted model call ends `cancelled`.
    */
   signal?: AbortSignal;
+  /**
+   * The most turns (model calls that returned a response) this loop call
+   * makes. A non-negative safe integer. When the last of them leaves work to
+   * do, the loop call ends `limited` with `limit` set to this number (and
+   * `kind: "turns"` when a `budget` is configured). `0` repairs what an
+   * earlier loop call left and ends `limited` without a model call.
+   *
+   * There is no default: unset, the loop call has no turn limit and runs
+   * until the model finishes, a checkpoint, a failure, a cancellation, or a
+   * bound the host set (`budget`, a `maxConsecutive` of the cut-off
+   * options). Before 0.3.2 an unset `maxTurns` meant 100; pass
+   * `maxTurns: 100` for that. It is the host's backstop against a model
+   * that never finishes. The model is not told about it, and it counts in
+   * memory for one loop call: `budget.maxModelCalls` is the bound that holds
+   * across checkpoints and crashes.
+   */
   maxTurns?: number;
   /** Host hook for renewing queue/session leases before every bounded turn. */
   beforeTurn?: () => Promise<void>;
@@ -547,32 +618,47 @@ export interface AgentLoopOptions {
    * journaled as it arrived, the malformed call is never shown to the gate
    * and never executed, and it gets an error tool result that names the
    * parse error and the stop reason, so the model can send the call again.
-   * The other calls of the turn run as usual. `maxConsecutive` bounds how
-   * many cut-off turns in a row are answered this way; `true` uses the
-   * default of 3. `message` lets the host word the error result.
+   * The other calls of the turn run as usual. `message` lets the host word
+   * the error result.
+   *
+   * `true` is the option with nothing set: the default text and no bound.
+   * `maxConsecutive` bounds how many cut-off turns in a row are answered
+   * this way. There is no bound unless the host sets one: without
+   * `maxConsecutive` and without a `budget`, a model that is cut off the
+   * same way every time is asked again until the host cancels. The bound
+   * and the budget are the host's backstops.
    *
    * A loop call that ends before the turn is settled still answers the
    * malformed calls: when the gate or `message` fails (`failed`), and when
-   * crash repair is stopped by the signal (`cancelled`). The results of
-   * that one turn can then be out of source order, since the malformed
-   * calls are answered ahead of the calls left for crash repair. Each
-   * result still names its call.
+   * crash repair is stopped by the signal after their wording is settled
+   * (`cancelled`). The results of that one turn can then be out of source
+   * order, since the malformed calls are answered ahead of the calls left
+   * for crash repair. Each result still names its call.
    *
-   * Keep the option set on every later loop call of the session. A crash
-   * between the assistant message and its results is the one thing that
-   * leaves a malformed call unanswered; a loop call with the option answers
-   * it, and one without executes it like any other call that never started,
-   * with whatever input the normalizer kept.
+   * A crash between the assistant message and its results is the one thing
+   * that leaves a malformed call unanswered, as does a loop call that is
+   * aborted before a `message` function could be asked. A loop call with
+   * the option answers it. One without the option does not execute it: it
+   * ends `failed` with `tool call <id> has invalid JSON arguments: <parse
+   * error>`, the error the live loop gives such a response, before the gate
+   * is asked and before any call of that turn runs, and it does so again
+   * until a loop call with the option has answered the call. So keep the
+   * option set on every later loop call of the session.
    */
   recoverMalformedToolCalls?: boolean | MalformedToolCallRecovery;
   /**
    * Keep going when a turn with no tool call stops with reason `length`.
    * Unset, that ends the run `checkpointed` with the reason "model output
    * limit reached". Set, the loop appends a user message asking the model
-   * to continue and takes another turn, at most `maxConsecutive` cut-off
-   * turns in a row; `true` uses the default of 3 and the default text.
-   * `message` lets the host word the request, with a fixed text or a
-   * function.
+   * to continue and takes another turn. `message` lets the host word the
+   * request, with a fixed text or a function.
+   *
+   * `true` is the option with nothing set: the default text and no bound.
+   * `maxConsecutive` bounds how many cut-off turns in a row are continued.
+   * There is no bound unless the host sets one: without `maxConsecutive`
+   * and without a `budget`, a model whose answer is cut off every time is
+   * asked to continue until the host cancels. The bound and the budget are
+   * the host's backstops.
    */
   continueAfterOutputLimit?: boolean | OutputLimitContinuation;
 }
@@ -1084,13 +1170,13 @@ function scanToolCalls(events: JournalEvent[]): ToolCallScan {
           ) {
             const ordinal = (counts.get(block.id) ?? 0) + 1;
             counts.set(block.id, ordinal);
-            let issuance = issuanceOf(block.id);
-            if (issuance.call !== null) {
-              // The id was issued before: this is a new call, and nothing
-              // recorded for the earlier one applies to it.
-              latest.delete(block.id);
-              issuance = issuanceOf(block.id);
-            }
+            // A call block is always a new call. Nothing journaled for its
+            // id before it applies to it: not what an earlier call of the
+            // same id got, and not a result or decision that names the id
+            // before any call of this journal carried it, such as a child's
+            // own answer to a call it inherited from its parent.
+            latest.delete(block.id);
+            const issuance = issuanceOf(block.id);
             issuance.call = block as unknown as ToolCallBlock;
             issuance.messageEventId = event.id;
             issuance.messageSequence = event.sequence;
@@ -2413,14 +2499,12 @@ function actionCheckpoint(
   };
 }
 
-/** `maxConsecutive` when the host does not give one. */
-const DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS = 3;
-
 const DEFAULT_CONTINUATION_TEXT =
   "Your previous message reached the output limit and was cut off. Continue exactly where it stopped.";
 
 /** The validated form of either cut-off option; null when it is not set. */
 interface CutOffRecovery {
+  /** The host's bound; infinite when the host set none. */
   maxConsecutive: number;
   /**
    * The host's wording: a fixed text, or a function of what is being worded
@@ -2470,7 +2554,7 @@ function cutOffRecovery(
   return {
     maxConsecutive:
       (settings.maxConsecutive as number | undefined) ??
-      DEFAULT_MAX_CONSECUTIVE_CUT_OFF_TURNS,
+      Number.POSITIVE_INFINITY,
     message: (message as CutOffRecovery["message"] | undefined) ?? null,
   };
 }
@@ -2550,9 +2634,9 @@ function malformedCallText(
 
 /**
  * Words the result of every malformed call of one turn. A malformed call is
- * never left without its result once the loop has seen it, because a later
- * loop call without `recoverMalformedToolCalls` would execute it with its
- * unparsed input. So when the host's wording fails, every malformed call of
+ * not left without its result once the loop has seen it, because a later
+ * loop call without `recoverMalformedToolCalls` ends `failed` on such a
+ * call every time. So when the host's wording fails, every malformed call of
  * the turn gets the default text and `failure` says what went wrong; the
  * caller writes the results and ends the loop call `failed`.
  */
@@ -2859,6 +2943,14 @@ async function settleCutOffTurn(
         appender,
         cutOffLimit("output_limit", continuation, 0),
       ),
+      streak,
+    };
+  }
+  // A host that has said stop is not asked for its wording; the request is
+  // left for the next loop call.
+  if (typeof continuation.message === "function" && isAborted(options.signal)) {
+    return {
+      outcome: await appendOutcome(appender, { status: "cancelled", turns: 0 }),
       streak,
     };
   }
@@ -3659,8 +3751,17 @@ async function recoverCrashBoundary(
     );
   }
 
+  // A host that has said stop is not called back: not by `reconcileAction`,
+  // not by a wording function, not by the gate, not by the executor. Repair
+  // ends `cancelled` at the first step that would need one of them; what it
+  // wrote before that stays, and the next loop call repairs the rest.
+  const stopped = (): Promise<LoopOutcome> =>
+    appendOutcome(appender, { status: "cancelled", turns: 0 });
   const unreconciled: ActionStateInspection["unresolved"] = [];
   for (const item of actionState.unresolved) {
+    if (options.reconcileAction !== undefined && isAborted(options.signal)) {
+      return stopped();
+    }
     const receipt =
       options.reconcileAction === undefined
         ? null
@@ -3706,22 +3807,42 @@ async function recoverCrashBoundary(
   // first, all of them before any runs: an allow that never reached
   // action.started is not carried across the crash, while a journaled denial
   // is terminal and only needs its model-visible result.
+  const unansweredMalformed = actionState.neverStarted.filter(
+    (unstarted) => unstarted.denied === null && isMalformedCall(unstarted.call),
+  );
+  // Without recoverMalformedToolCalls a call whose arguments did not parse
+  // is not executed with them. The live loop rejects the response that
+  // carries one; repair meets one only in a journal a loop call with the
+  // option wrote and did not get to answer, and ends the same way, before
+  // the gate is asked and before any call of the turn runs. A loop call
+  // with the option answers it.
+  if (malformed === null && unansweredMalformed.length > 0) {
+    const { call } = unansweredMalformed[0]!;
+    return appendOutcome(appender, {
+      status: "failed",
+      turns: 0,
+      error: `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`,
+    });
+  }
   // The wording of every malformed call's result is settled first.
+  if (
+    malformed !== null &&
+    typeof malformed.message === "function" &&
+    unansweredMalformed.length > 0 &&
+    isAborted(options.signal)
+  ) {
+    return stopped();
+  }
   const malformedTexts =
     malformed === null
       ? { texts: new Map<GatePendingCall, string>(), failure: null }
       : malformedCallTexts(
           malformed,
-          actionState.neverStarted
-            .filter(
-              (unstarted) =>
-                unstarted.denied === null && isMalformedCall(unstarted.call),
-            )
-            .map((unstarted) => ({
-              key: unstarted,
-              call: unstarted.call,
-              stopReason: unstarted.stopReason,
-            })),
+          unansweredMalformed.map((unstarted) => ({
+            key: unstarted,
+            call: unstarted.call,
+            stopReason: unstarted.stopReason,
+          })),
         );
   const answeredMalformed = new Set<GatePendingCall>();
   const answerMalformed = async (unstarted: GatePendingCall): Promise<void> => {
@@ -3762,7 +3883,7 @@ async function recoverCrashBoundary(
   }
   // A host that has already said stop is not asked to decide a call and gets
   // no new side effect: the call stays never-started for the next loop call.
-  // What needs neither the gate nor the executor is still written.
+  // The malformed calls whose wording is already settled are still answered.
   const cancelled = (): Promise<LoopOutcome> =>
     stopRepair({ status: "cancelled", turns: 0 });
   const gates = new Map<GatePendingCall, GateOutcome>();
@@ -3975,15 +4096,24 @@ async function recoverCrashBoundary(
  *   failed guard or the signal ends early, which answers the turn's
  *   malformed calls first.
  * - Provider and action failures become events and outcomes.
- * - Crash boundaries are repaired on startup: never-started calls execute
- *   (unless the signal is already aborted, which leaves them for the next
- *   loop call), interrupted calls go through `reconcileAction`, lost model
- *   responses are marked and re-invoked, and a finished turn's lost outcome
- *   is replayed.
- * - Guards are opt-in. With no guard option set, the loop appends the
- *   events it appended before guards existed, byte for byte, apart from
- *   the fixes the changelog lists; pinned digests in the tests hold it to
- *   that. A journal written with a guard set is outside that statement:
+ * - Crash boundaries are repaired on startup: never-started calls execute,
+ *   interrupted calls go through `reconcileAction`, lost model responses
+ *   are marked and re-invoked, and a finished turn's lost outcome is
+ *   replayed. A loop call whose signal is aborted when it starts or becomes
+ *   aborted during crash repair calls no host function from then on and
+ *   leaves that repair for the next loop call (see `signal`).
+ * - There is no turn limit unless the host sets `maxTurns`.
+ * - Guards are opt-in. With no guard option set on any loop call of a
+ *   session, the loop appends the events it appended before guards
+ *   existed, byte for byte, with four exceptions that the changelog of
+ *   0.3.2 states: a loop call whose signal is aborted when it starts or
+ *   becomes aborted during crash repair; a loop call with `maxTurns` unset
+ *   that would have reached 100 turns, which now continues; crash repair
+ *   of a tool call whose id a result in the same journal named before any
+ *   call of that journal carried it; and crash repair of a never-started
+ *   tool call that carries `inputParseError`, which only a host can have
+ *   appended to such a journal. Pinned digests in the tests hold the loop to the
+ *   statement. A journal written with a guard set is outside it:
  *   its events can gain fields in a later version, as those of
  *   `authorizeAction` did in 0.3.2, and the changelog says which. The
  *   guard options are these seven:
@@ -3994,7 +4124,8 @@ async function recoverCrashBoundary(
  *   model call. `recoverMalformedToolCalls` answers a tool call whose
  *   arguments did not parse with an error result instead of failing the
  *   run, and `continueAfterOutputLimit` asks for the rest of an answer cut
- *   off at the output limit; both are bounded.
+ *   off at the output limit; each is bounded by its `maxConsecutive` when
+ *   the host sets one, and by nothing otherwise.
  *
  * Guides: docs/GUARDS.md for the authorization gate and the budget;
  * docs/LOOP.md for every option and outcome; docs/MODEL-AND-TOOLS.md for
@@ -4007,10 +4138,14 @@ export async function runAgentLoop(
   options: AgentLoopOptions,
 ): Promise<LoopOutcome> {
   const runtime = options.runtime ?? defaultRuntime;
-  const limit = options.maxTurns ?? 100;
-  if (!Number.isSafeInteger(limit) || limit < 0) {
+  if (
+    options.maxTurns !== undefined &&
+    (!Number.isSafeInteger(options.maxTurns) || options.maxTurns < 0)
+  ) {
     throw new TypeError("maxTurns must be a non-negative safe integer");
   }
+  // No turn limit unless the host sets one.
+  const limit = options.maxTurns ?? Number.POSITIVE_INFINITY;
   if (
     options.maxMailboxMessagesPerTurn !== undefined &&
     (!Number.isSafeInteger(options.maxMailboxMessagesPerTurn) ||

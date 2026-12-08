@@ -7,7 +7,11 @@ import {
   compactionBoundaryError,
   foldProjection,
   ImmutableConfigConflictError,
+  ImmutableSessionConflictError,
+  JournalConflictError,
   isImmutableConfigConflictError,
+  isImmutableSessionConflictError,
+  createMemoryStorage,
   MemoryJournalStore,
   MemorySessionCatalog,
   SessionManager,
@@ -18,8 +22,16 @@ import {
   projectContext,
   type CanonicalMessage,
   type ImmutableRunConfig,
+  type JournalStore,
+  type RuntimeServices,
+  type SessionCatalog,
 } from "../src/index.js";
-import { FileProjectionStore, FileSessionCatalog } from "../src/node.js";
+import {
+  FileProjectionStore,
+  FileSessionCatalog,
+  createFileStorage,
+} from "../src/node.js";
+import { fixedRuntime } from "../src/testing.js";
 
 function textMessage(
   role: CanonicalMessage["role"],
@@ -531,6 +543,28 @@ test("a config conflict names the top-level fields that differ", async () => {
     ]) {
       assert.equal(isImmutableConfigConflictError(other), false);
     }
+    // The mark is the whole test, by design: any object that carries it is
+    // accepted, which is what lets one copy recognise another's error.
+    const marked = {
+      [Symbol.for("@sagapranav/harness-kernel/ImmutableConfigConflictError")]:
+        true,
+    };
+    assert.equal(isImmutableConfigConflictError(marked), true);
+    // The constructor refuses to build an error that names nothing.
+    assert.throws(
+      () => new ImmutableConfigConflictError(stored, { ...stored }),
+      /^TypeError: ImmutableConfigConflictError: the two configs are equal, so there is no conflict to report$/,
+    );
+    for (const bad of [null, undefined, "fixed-id", [stored]]) {
+      assert.throws(
+        () => new ImmutableConfigConflictError(stored, bad as never),
+        /^TypeError: ImmutableConfigConflictError takes the stored config and the given config, both objects$/,
+      );
+      assert.throws(
+        () => new ImmutableConfigConflictError(bad as never, stored),
+        /^TypeError: ImmutableConfigConflictError takes the stored config and the given config, both objects$/,
+      );
+    }
     // A second SessionManager on the same file root, as after a restart.
     const journal = new MemoryJournalStore();
     await assert.rejects(
@@ -542,5 +576,246 @@ test("a config conflict names the top-level fields that differ", async () => {
     );
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+const conflictConfig: ImmutableRunConfig = {
+  id: "conflict-config",
+  version: 1,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  provider: { provider: "test", model: "m" },
+  tools: [],
+};
+
+/** A runtime whose clock moves a second at every reading. */
+function tickingRuntime(): RuntimeServices {
+  const fixed = fixedRuntime();
+  let reading = Date.parse("2026-01-01T00:00:00.000Z");
+  return {
+    ...fixed,
+    nowIso: () => new Date((reading += 1000)).toISOString(),
+  };
+}
+
+test("create() and fork() report a taken session id as one error, on memory and file storage, at a later and at the same clock reading", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harness-session-conflict-"));
+  try {
+    let directory = 0;
+    const storages = {
+      memory: (runtime: RuntimeServices) => createMemoryStorage(runtime),
+      file: (runtime: RuntimeServices) =>
+        createFileStorage(join(root, String((directory += 1))), runtime),
+    };
+    const isConflict = (id: string) => (error: unknown) => {
+      assert.ok(error instanceof ImmutableSessionConflictError);
+      assert.ok(isImmutableSessionConflictError(error));
+      assert.equal(error.name, "ImmutableSessionConflictError");
+      assert.equal(error.message, `immutable session conflict: ${id}`);
+      assert.equal(error.sessionId, id);
+      assert.ok(error.cause instanceof Error);
+      return true;
+    };
+    for (const [adapter, make] of Object.entries(storages)) {
+      for (const [timing, runtime] of [
+        ["later", tickingRuntime()],
+        ["same reading", fixedRuntime()],
+      ] as const) {
+        const storage = make(runtime);
+        const sessions = new SessionManager(
+          storage.journal,
+          storage.sessions,
+          runtime,
+        );
+        const label = `${adapter}, ${timing}`;
+        const first = await sessions.create(conflictConfig, { id: "x" });
+        await assert.rejects(
+          sessions.create(conflictConfig, { id: "x" }),
+          isConflict("x"),
+          label,
+        );
+        // Nothing of the second call was written.
+        assert.deepEqual(await storage.sessions.getSession("x"), first, label);
+        assert.deepEqual(
+          (await storage.journal.read("x")).map((event) => event.type),
+          ["session.started"],
+          label,
+        );
+
+        // fork() with the id of a child that exists, the way a retried
+        // delegation finds its child.
+        const child = await sessions.fork("x", conflictConfig, { id: "kid" });
+        const parentEvents = (await storage.journal.read("x")).length;
+        await assert.rejects(
+          sessions.fork("x", conflictConfig, { id: "kid" }),
+          isConflict("kid"),
+          label,
+        );
+        assert.deepEqual(
+          await storage.sessions.getSession("kid"),
+          child,
+          label,
+        );
+        assert.equal(
+          (await storage.journal.read("kid")).length,
+          1,
+          `${label}: the child's journal`,
+        );
+        // The failed fork left no second child.started on the parent.
+        assert.equal(
+          (await storage.journal.read("x")).length,
+          parentEvents,
+          `${label}: the parent's journal`,
+        );
+        // An id taken by a session of another kind is the same error.
+        await assert.rejects(
+          sessions.fork("x", conflictConfig, { id: "x" }),
+          isConflict("x"),
+          label,
+        );
+        await assert.rejects(
+          sessions.create(conflictConfig, { id: "kid" }),
+          isConflict("kid"),
+          label,
+        );
+      }
+    }
+    // At the same clock reading the two descriptors are identical, the
+    // catalog accepts the second as a no-op, and it is the journal that
+    // refuses: that error is the cause.
+    const runtime = fixedRuntime();
+    const storage = createMemoryStorage(runtime);
+    const sessions = new SessionManager(
+      storage.journal,
+      storage.sessions,
+      runtime,
+    );
+    await sessions.create(conflictConfig, { id: "x" });
+    await assert.rejects(
+      sessions.create(conflictConfig, { id: "x" }),
+      (error: unknown) =>
+        isImmutableSessionConflictError(error) &&
+        error.cause instanceof JournalConflictError,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a taken session id is recognised by reading the adapter, not its error; an error that is not about the id is rethrown as it is", async () => {
+  const runtime = tickingRuntime();
+  const duplicate = new Error("23505 duplicate key value");
+  const outage = new Error("connection reset");
+
+  // A catalog of the host's own, with its own error for a taken id.
+  const inner = new MemorySessionCatalog();
+  let failNextPut: Error | null = null;
+  const catalog: SessionCatalog = {
+    putSession: async (session) => {
+      if (failNextPut !== null) {
+        const error = failNextPut;
+        failNextPut = null;
+        throw error;
+      }
+      if ((await inner.getSession(session.id)) !== null) throw duplicate;
+      await inner.putSession(session);
+    },
+    getSession: (id) => inner.getSession(id),
+    putConfig: (config) => inner.putConfig(config),
+    getConfig: (id) => inner.getConfig(id),
+  };
+  const sessions = new SessionManager(
+    new MemoryJournalStore(),
+    catalog,
+    runtime,
+  );
+  await sessions.create(conflictConfig, { id: "x" });
+  await assert.rejects(
+    sessions.create(conflictConfig, { id: "x" }),
+    (error: unknown) =>
+      isImmutableSessionConflictError(error) &&
+      error.sessionId === "x" &&
+      error.cause === duplicate,
+  );
+  // The catalog failed for another reason and holds nothing under the id.
+  failNextPut = outage;
+  await assert.rejects(
+    sessions.create(conflictConfig, { id: "y" }),
+    (error: unknown) => error === outage,
+  );
+  assert.equal(await inner.getSession("y"), null);
+
+  // A journal of the host's own, with its own error for a journal that
+  // is not empty, and one failure that has nothing to do with the id.
+  const store = new MemoryJournalStore(runtime);
+  let failNextAppend: Error | null = null;
+  const journal: JournalStore = {
+    append: async (sessionId, input, options) => {
+      if (failNextAppend !== null) {
+        const error = failNextAppend;
+        failNextAppend = null;
+        throw error;
+      }
+      if (
+        options?.expectedHeadId === null &&
+        (await store.head(sessionId)) !== null
+      ) {
+        throw duplicate;
+      }
+      return store.append(sessionId, input, options);
+    },
+    read: (sessionId, options) => store.read(sessionId, options),
+    head: (sessionId) => store.head(sessionId),
+  };
+  const fixed = fixedRuntime();
+  const sameReading = new SessionManager(
+    journal,
+    new MemorySessionCatalog(),
+    fixed,
+  );
+  await sameReading.create(conflictConfig, { id: "x" });
+  await assert.rejects(
+    sameReading.create(conflictConfig, { id: "x" }),
+    (error: unknown) =>
+      isImmutableSessionConflictError(error) && error.cause === duplicate,
+  );
+  failNextAppend = outage;
+  await assert.rejects(
+    sameReading.create(conflictConfig, { id: "z" }),
+    (error: unknown) => error === outage,
+  );
+  // The descriptor was stored and the journal is empty, so the same call
+  // at the same clock reading completes the creation.
+  assert.equal((await store.read("z")).length, 0);
+  assert.equal((await sameReading.create(conflictConfig, { id: "z" })).id, "z");
+  assert.equal((await store.read("z")).length, 1);
+});
+
+test("isImmutableSessionConflictError recognises another copy's error, and the constructor refuses a missing id", async () => {
+  const specifier = "../src/sessions.js?second-copy-session";
+  const second = (await import(
+    specifier
+  )) as typeof import("../src/sessions.js");
+  const foreign = new second.ImmutableSessionConflictError("x");
+  assert.equal(foreign instanceof ImmutableSessionConflictError, false);
+  assert.equal(isImmutableSessionConflictError(foreign), true);
+  assert.equal(foreign.sessionId, "x");
+  assert.equal(foreign.message, "immutable session conflict: x");
+  assert.equal(foreign.cause, undefined);
+  for (const other of [
+    new Error("immutable session conflict: x"),
+    new ImmutableConfigConflictError(conflictConfig, {
+      ...conflictConfig,
+      version: 2,
+    }),
+    null,
+    "x",
+  ]) {
+    assert.equal(isImmutableSessionConflictError(other), false);
+  }
+  for (const bad of [undefined, "", 5, null]) {
+    assert.throws(
+      () => new ImmutableSessionConflictError(bad as never),
+      /^TypeError: ImmutableSessionConflictError takes the session id, a non-empty string$/,
+    );
   }
 });

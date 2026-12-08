@@ -1231,16 +1231,33 @@ function assertCanonicalForEncoding(
 }
 
 /**
+ * Whether an assistant message has blocks and every one of them is a text
+ * block with empty text. Providers refuse an empty text block, and such a
+ * message says nothing, so the encoders leave it out like a message with no
+ * blocks at all.
+ */
+function isEmptyTextReply(message: CanonicalMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    message.content.length > 0 &&
+    message.content.every((block) => block.type === "text" && block.text === "")
+  );
+}
+
+/**
  * Encodes canonical messages for OpenAI Responses API `input`. Unsupported
  * blocks fail loudly so provider input is never silently weakened, unless the
  * caller opts into explicit `unencodable: "describe"` downgrades.
  *
  * An assistant message that encodes to nothing is left out: one with no
  * content blocks (a model call that was aborted before any output, or that
- * ended with none), or with nothing but reasoning that cannot be sent back
- * to this provider. Such a message has no tool call, so no tool result
- * depends on it. The journal and the projection keep the message; only the
- * provider input omits it.
+ * ended with none), one whose blocks are all text blocks with empty text,
+ * or one with nothing but reasoning that cannot be sent back to this
+ * provider. Such a message has no tool call, so no tool result depends on
+ * it. The journal and the projection keep the message; only the provider
+ * input omits it. The result can therefore hold fewer items than there are
+ * messages, and none at all when every message given is such a message;
+ * a host that sends the result to the provider checks for that.
  */
 export function toOpenAIInput(
   messages: CanonicalMessage[],
@@ -1264,6 +1281,8 @@ export function toOpenAIInput(
   const items: UnknownRecord[] = [];
 
   for (const source of messages) {
+    // A reply of nothing but empty text is left out; see the JSDoc.
+    if (isEmptyTextReply(source)) continue;
     const textType = source.role === "assistant" ? "output_text" : "input_text";
     let messageContent: UnknownRecord[] = [];
     const flushMessage = (): void => {
@@ -1538,11 +1557,15 @@ function assertBreakpointPlan(provider: string, lifetimes: CacheTtl[]): void {
  *
  * An assistant message that encodes to nothing is left out: one with no
  * content blocks (a model call that was aborted before any output, or that
- * ended with none), or with nothing but reasoning that cannot be sent back
- * to this provider. Such a message has no tool call, so no tool result
- * depends on it. The journal and the projection keep the message; only the
- * provider input omits it. A message of any other role that encodes to
- * nothing is still rejected (`Anthropic messages cannot be empty`).
+ * ended with none), one whose blocks are all text blocks with empty text,
+ * or one with nothing but reasoning that cannot be sent back to this
+ * provider. Such a message has no tool call, so no tool result depends on
+ * it. The journal and the projection keep the message; only the provider
+ * input omits it. `messages` can therefore be shorter than the list given,
+ * and empty when every message that is not a system message is such a
+ * message; a host that sends the result to the provider checks for that.
+ * A message of any other role that encodes to nothing is still rejected
+ * (`Anthropic messages cannot be empty`).
  */
 export function toAnthropicInput(
   messages: CanonicalMessage[],
@@ -1592,6 +1615,8 @@ export function toAnthropicInput(
   let previousRole: CanonicalMessage["role"] | undefined;
   for (const source of messages) {
     if (source.role === "system") continue;
+    // A reply of nothing but empty text is left out; see the JSDoc.
+    if (isEmptyTextReply(source)) continue;
     const content: UnknownRecord[] = [];
     for (const block of source.content) {
       switch (block.type) {
@@ -1806,13 +1831,16 @@ export function toAnthropicTools(
  * Unsupported blocks fail loudly unless the caller opts into explicit
  * `unencodable: "describe"` downgrades.
  *
- * An assistant message with no content blocks is left out: a model call
- * that was aborted before any output, or that ended with none. Such a
- * message has no tool call, so no tool result depends on it. The journal
- * and the projection keep the message; only the provider input omits it.
- * An assistant message that has blocks and no text is still sent with
- * `content: null`, as before, including one whose only block is reasoning
- * that is not echoed.
+ * An assistant message with no content blocks is left out (a model call
+ * that was aborted before any output, or that ended with none), and so is
+ * one whose blocks are all text blocks with empty text. Such a message has
+ * no tool call, so no tool result depends on it. The journal and the
+ * projection keep the message; only the provider input omits it. The
+ * result can therefore hold fewer messages than were given, and none at
+ * all when every message given is such a message; a host that sends the
+ * result to the provider checks for that. An assistant message that has
+ * other blocks and no text is still sent with `content: null`, as before,
+ * including one whose only block is reasoning that is not echoed.
  */
 export function toOpenAIChatInput(
   messages: CanonicalMessage[],
@@ -1942,8 +1970,9 @@ export function toOpenAIChatInput(
             );
         }
       }
-      // A reply with no content at all is left out; see the JSDoc.
-      if (source.content.length === 0) continue;
+      // A reply with no content at all, or with nothing but empty text, is
+      // left out; see the JSDoc.
+      if (source.content.length === 0 || isEmptyTextReply(source)) continue;
       wire.push({
         role: "assistant",
         content: text.length === 0 ? null : text.join("\n"),
