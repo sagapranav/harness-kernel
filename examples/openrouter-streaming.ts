@@ -133,6 +133,9 @@ const outcome = await runAgentLoop({
   journal,
   model,
   actions,
+  // The loop has no turn limit of its own. This is the host's backstop
+  // against a model that keeps calling the tool and never answers.
+  maxTurns: 8,
   modelRetryDelayMs: (_error, attempt) => (attempt <= 2 ? 500 * attempt : null),
   onModelStream: (event) => {
     if (event.type === "text_delta") process.stdout.write(event.text);

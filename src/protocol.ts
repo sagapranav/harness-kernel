@@ -525,8 +525,8 @@ export interface ContextCompaction {
 /**
  * Which bound ended a `limited` run. Absent on outcomes that predate budgets.
  *
- * - `turns`: the loop's `maxTurns`, reported with a `kind` only when a
- *   `budget` is configured.
+ * - `turns`: the loop's `maxTurns`, which the host set (there is no
+ *   default), reported with a `kind` only when a `budget` is configured.
  * - `cost`, `tokens`, `actions`, `model_calls`: a `budget` bound.
  * - `malformed_tool_calls`, `output_limit`: the `maxConsecutive` bound of
  *   `recoverMalformedToolCalls` or `continueAfterOutputLimit`; `limit` is
