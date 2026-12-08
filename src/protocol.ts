@@ -366,8 +366,18 @@ export interface FeedbackRecord {
   metadata?: Metadata;
 }
 
+/**
+ * Who or what produced an evaluation. An evaluator is identified by `id`
+ * alone: `kind`, `version`, `model` and `promptHash` describe it and are
+ * not part of its identity. `evaluationProjection` keeps one latest verdict
+ * per `id`, so a new version of a check replaces the old one's verdict, and
+ * so would a record of another kind that reused the id. Give evaluators of
+ * different kinds different ids, for example by prefixing the kind
+ * (`code/outputs-exist`, `model/outputs-exist`).
+ */
 export interface EvaluatorRef {
   kind: "code" | "model" | "human";
+  /** The evaluator's identity; see above. Unique across kinds. */
   id: string;
   version: string;
   /** The judging model, for `kind: "model"`. */
