@@ -80,11 +80,12 @@ export interface MalformedToolCallRecovery {
    * If the function throws or returns anything else, the loop call ends
    * `failed` with the problem in the journaled outcome, and every malformed
    * call of that turn is answered with the default text below instead. A
-   * malformed call is never left without its result, because a later loop
-   * call that does not set this option would execute it. No other call of
-   * the turn is authorized or run: they stay never-started, and crash
-   * repair runs them at the start of the next loop call, which does not ask
-   * this function about the calls already answered.
+   * malformed call is not left without its result, because a later loop
+   * call that does not set this option would end `failed` on it every
+   * time. No other call of the turn is authorized or run: they stay
+   * never-started, and crash repair runs them at the start of the next loop
+   * call, which does not ask this function about the calls already
+   * answered.
    *
    * Unset, the text is: `Tool "<name>" was not run: its arguments were
    * incomplete or not valid JSON (<parse error>).`, then ` The model output
@@ -2633,9 +2634,9 @@ function malformedCallText(
 
 /**
  * Words the result of every malformed call of one turn. A malformed call is
- * never left without its result once the loop has seen it, because a later
- * loop call without `recoverMalformedToolCalls` would execute it with its
- * unparsed input. So when the host's wording fails, every malformed call of
+ * not left without its result once the loop has seen it, because a later
+ * loop call without `recoverMalformedToolCalls` ends `failed` on such a
+ * call every time. So when the host's wording fails, every malformed call of
  * the turn gets the default text and `failure` says what went wrong; the
  * caller writes the results and ends the loop call `failed`.
  */
@@ -4104,12 +4105,14 @@ async function recoverCrashBoundary(
  * - There is no turn limit unless the host sets `maxTurns`.
  * - Guards are opt-in. With no guard option set on any loop call of a
  *   session, the loop appends the events it appended before guards
- *   existed, byte for byte, with three exceptions that the changelog of
+ *   existed, byte for byte, with four exceptions that the changelog of
  *   0.3.2 states: a loop call whose signal is aborted when it starts or
  *   becomes aborted during crash repair; a loop call with `maxTurns` unset
- *   that would have reached 100 turns, which now continues; and crash
- *   repair of a tool call whose id an earlier result in the same journal
- *   already named. Pinned digests in the tests hold the loop to the
+ *   that would have reached 100 turns, which now continues; crash repair
+ *   of a tool call whose id a result in the same journal named before any
+ *   call of that journal carried it; and crash repair of a never-started
+ *   tool call that carries `inputParseError`, which only a host can have
+ *   appended to such a journal. Pinned digests in the tests hold the loop to the
  *   statement. A journal written with a guard set is outside it:
  *   its events can gain fields in a later version, as those of
  *   `authorizeAction` did in 0.3.2, and the changelog says which. The
