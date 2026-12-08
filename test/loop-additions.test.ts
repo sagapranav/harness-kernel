@@ -798,7 +798,7 @@ test("a ModelCallError field that cannot be journaled is left out and named, and
         telemetry: "fast" as unknown as { costUsd: number },
       }),
     },
-    "done",
+    { text: "done", costUsd: 0 },
   ]);
   assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
     status: "completed",
@@ -819,20 +819,138 @@ test("a ModelCallError field that cannot be journaled is left out and named, and
         "latencyMs must be a non-negative finite number",
         "telemetry costUsd must be a non-negative finite number",
       ],
+      unpriced: "telemetry costUsd must be a non-negative finite number",
     },
     {
       invalid: [
         "detail is not durable JSON: $.self contains a cycle",
         "telemetry outputTokens must be a non-negative safe integer",
       ],
+      unpriced:
+        "telemetry outputTokens must be a non-negative safe integer, and no costUsd was given",
     },
-    { invalid: ["telemetry must be an object"] },
+    {
+      invalid: ["telemetry must be an object"],
+      unpriced: "telemetry must be an object",
+    },
   ]);
-  // Only the valid cost was counted.
-  assert.equal(measureBudgetUsage(await h.events()).costUsd, 0.5);
+  // The valid cost was counted. The three calls whose cost cannot be read
+  // are unpriced, not free, for the budget and the projection alike.
+  const usage = measureBudgetUsage(await h.events());
+  assert.equal(usage.costUsd, 0.5);
+  const ids = (await h.events())
+    .filter((event) => event.type === EVENT_TYPES.modelCallCompleted)
+    .map((event) => event.id);
+  assert.deepEqual(usage.unpriced, [
+    {
+      eventId: ids[1],
+      reason:
+        "it threw a ModelCallError whose cost cannot be read (telemetry costUsd must be a non-negative finite number)",
+    },
+    {
+      eventId: ids[2],
+      reason:
+        "it threw a ModelCallError whose cost cannot be read (telemetry outputTokens must be a non-negative safe integer, and no costUsd was given)",
+    },
+    {
+      eventId: ids[3],
+      reason:
+        "it threw a ModelCallError whose cost cannot be read (telemetry must be an object)",
+    },
+  ]);
+  const { state } = foldProjection(
+    "thrown-invalid",
+    await h.events(),
+    telemetryProjection,
+  );
+  assert.equal(state.costUsd, 0.5);
+  assert.equal(state.unpricedModelCalls, 3);
+  assert.equal(state.thrownModelCalls, 4);
 });
 
-test("a thrown call is free unless its ModelCallError reports a cost, and the projection agrees", async () => {
+test("one bad figure in a ModelCallError's telemetry does not cost the rest", async () => {
+  const throwing = {
+    get costUsd(): number {
+      throw new Error("no price table");
+    },
+    usage: { inputTokens: 5 },
+  };
+  const h = await harness("thrown-fields", [
+    {
+      // A fractional count beside a valid cost: the cost stands.
+      throws: new ModelCallError("one bad figure", {
+        telemetry: {
+          costUsd: 5,
+          requestId: "req_1",
+          servedModel: 7 as unknown as string,
+          usage: { inputTokens: 1000, outputTokens: 12.5 },
+        },
+      }),
+    },
+    {
+      // latencyMs is not a telemetry field of a failure; it is never kept.
+      throws: new ModelCallError("latency in the wrong place", {
+        telemetry: {
+          latencyMs: 900,
+          providerMetadata: { region: "eu" },
+          usage: { cacheWrites: 4n, cacheReadTokens: 3 },
+        } as never,
+      }),
+    },
+    {
+      // A field that throws when read is that field's problem only.
+      throws: new ModelCallError("a getter throws", { telemetry: throwing }),
+    },
+    { text: "done", costUsd: 0 },
+  ]);
+  assert.deepEqual(await h.run({ modelRetryDelayMs: () => 0 }), {
+    status: "completed",
+    turns: 1,
+  });
+  const failures = completions(await h.events())
+    .slice(0, 3)
+    .map((data) => data.failure);
+  assert.deepEqual(failures, [
+    {
+      telemetry: {
+        costUsd: 5,
+        requestId: "req_1",
+        usage: { inputTokens: 1000 },
+      },
+      invalid: [
+        "telemetry servedModel must be a string",
+        "telemetry outputTokens must be a non-negative safe integer",
+      ],
+    },
+    {
+      telemetry: {
+        providerMetadata: { region: "eu" },
+        usage: { cacheReadTokens: 3 },
+      },
+      invalid: [
+        "telemetry latencyMs is not read; give latencyMs on the error itself",
+        "telemetry usage.cacheWrites is not durable JSON: $ is not JSON-serializable",
+      ],
+    },
+    {
+      telemetry: { usage: { inputTokens: 5 } },
+      invalid: ["telemetry costUsd could not be read: no price table"],
+      unpriced: "telemetry costUsd could not be read: no price table",
+    },
+  ]);
+  const usage = measureBudgetUsage(await h.events());
+  assert.equal(usage.costUsd, 5);
+  // The second reported tokens and no cost; the third a cost nobody can read.
+  assert.deepEqual(
+    usage.unpriced.map((entry) => entry.reason),
+    [
+      "it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied",
+      "it threw a ModelCallError whose cost cannot be read (telemetry costUsd could not be read: no price table)",
+    ],
+  );
+});
+
+test("a thrown call is free unless its ModelCallError says what it consumed, and the projection agrees", async () => {
   const billed = (costUsd: number | undefined, outputTokens = 100) =>
     new ModelCallError("stream cut", {
       latencyMs: 2_000,
@@ -867,6 +985,7 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   };
 
   // A reported cost is counted by both, and the call is still a thrown one.
+  // Tokens reported with no cost are a call that may have been billed.
   const priced = await harness("thrown-cost", [
     { throws: billed(0.25) },
     { throws: billed(undefined, 40) },
@@ -876,8 +995,10 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   const summary = agree("thrown-cost", await priced.events());
   assert.equal(summary.version, 4);
   assert.equal(summary.state.costUsd, 0.75);
-  assert.equal(summary.state.unpricedModelCalls, 0);
+  // The unpriced thrown call is in both counts.
+  assert.equal(summary.state.unpricedModelCalls, 1);
   assert.equal(summary.state.thrownModelCalls, 2);
+  assert.equal(summary.state.lastModelCallThrown, false);
   assert.equal(summary.state.modelCalls, 3);
   assert.equal(summary.state.stopReasons.error, 2);
   // What the two failures reported is in the sums.
@@ -885,14 +1006,43 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   assert.equal(summary.state.outputTokens, 100 + 40 + 2);
   assert.equal(summary.state.reasoningTokens, 14);
   assert.equal(summary.state.latencyMs, 4_000);
+  const unpricedEvent = (await priced.events()).filter(
+    (event) => event.type === EVENT_TYPES.modelCallCompleted,
+  )[1]!;
   assert.deepEqual(measureBudgetUsage(await priced.events()), {
     costUsd: 0.75,
     tokens: 1000 + 100 + 1000 + 40 + 10 + 2,
     actions: 0,
     modelCalls: 3,
     modelCallsStarted: 3,
-    unpriced: [],
+    unpriced: [
+      {
+        eventId: unpricedEvent.id,
+        reason:
+          "it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied",
+      },
+    ],
   });
+  // With a pricing hook the same call is priced: the hook is given the
+  // placeholder telemetry overlaid with what the error reported.
+  const asked: unknown[] = [];
+  const hooked = measureBudgetUsage(await priced.events(), {
+    priceModelCall: (telemetry) => {
+      asked.push(telemetry);
+      return (telemetry.usage.inputTokens + telemetry.usage.outputTokens) / 1e4;
+    },
+  });
+  assert.deepEqual(asked, [
+    {
+      provider: "test",
+      model: "test-model",
+      latencyMs: 2_000,
+      stopReason: "error",
+      usage: { inputTokens: 1000, outputTokens: 40, reasoningTokens: 7 },
+    },
+  ]);
+  assert.equal(hooked.costUsd, 0.75 + 0.104);
+  assert.deepEqual(hooked.unpriced, []);
 
   // A cost budget is stopped by what failed calls reported...
   const capped = await harness("thrown-cost-capped", [
@@ -912,16 +1062,73 @@ test("a thrown call is free unless its ModelCallError reports a cost, and the pr
   assert.equal(capped.model.seen.length, 2);
   agree("thrown-cost-capped", await capped.events());
 
-  // ...and is not failed by one that reports none: it stays free.
+  // ...by tokens a failed call reported with no cost, once priced...
+  const pricedByHook = await harness("thrown-usage-priced", [
+    { throws: billed(undefined, 4096) },
+    "never reached",
+  ]);
+  const withHook = {
+    maxCostUsd: 1,
+    priceModelCall: () => 5.04,
+  };
+  assert.equal((await pricedByHook.run({ budget: withHook })).status, "failed");
+  assert.deepEqual(await pricedByHook.run({ budget: withHook }), {
+    status: "limited",
+    turns: 0,
+    limit: 1,
+    kind: "cost",
+  });
+  assert.equal(pricedByHook.model.seen.length, 1);
+
+  // ...and cannot be enforced when nobody can say what those tokens cost:
+  // unknown is never counted as zero.
+  for (const [name, error] of [
+    ["thrown-usage-unpriced", billed(undefined)],
+    ["thrown-cost-unreadable", billed(Number.NaN)],
+  ] as const) {
+    const unknown = await harness(name, [{ throws: error }, "never reached"]);
+    // The unreadable cost is unpriced even with a hook; usage alone is
+    // unpriced only without one.
+    const bound =
+      name === "thrown-cost-unreadable" ? withHook : { maxCostUsd: 1 };
+    assert.equal((await unknown.run({ budget: bound })).status, "failed");
+    const again = await unknown.run({ budget: bound });
+    assert.equal(again.status, "failed");
+    assert.match(
+      (again as { error: string }).error,
+      name === "thrown-cost-unreadable"
+        ? /^budget\.maxCostUsd cannot be enforced: the cost of model call \S+ is unknown \(it threw a ModelCallError whose cost cannot be read \(telemetry costUsd must be a non-negative finite number\)\)$/
+        : /^budget\.maxCostUsd cannot be enforced: the cost of model call \S+ is unknown \(it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied\)$/,
+    );
+    assert.equal(unknown.model.seen.length, 1);
+    agree(name, await unknown.events());
+  }
+
+  // A ModelCallError that reports no cost and no tokens is free, as a
+  // plain throw is: nothing says the call consumed anything.
   const free = await harness("thrown-free", [
-    { throws: billed(undefined) },
+    { throws: new ModelCallError("no telemetry") },
+    {
+      throws: new ModelCallError("an id only", {
+        telemetry: { requestId: "r" },
+      }),
+    },
+    {
+      throws: new ModelCallError("zeros", {
+        telemetry: { usage: { inputTokens: 0, outputTokens: 0 } },
+      }),
+    },
+    { throws: new Error("plain") },
     { text: "done", costUsd: 0.1 },
   ]);
   assert.deepEqual(await free.run({ ...retry, budget: { maxCostUsd: 1 } }), {
     status: "completed",
     turns: 1,
   });
-  assert.equal(agree("thrown-free", await free.events()).state.costUsd, 0.1);
+  const freeSummary = agree("thrown-free", await free.events());
+  assert.equal(freeSummary.state.costUsd, 0.1);
+  assert.equal(freeSummary.state.unpricedModelCalls, 0);
+  assert.equal(freeSummary.state.thrownModelCalls, 4);
 
   // Reported tokens count toward a token budget.
   const tokens = await harness("thrown-tokens", [

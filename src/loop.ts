@@ -134,6 +134,10 @@ export type ModelCallFailureTelemetry = Partial<
   Omit<ModelTelemetry, "latencyMs" | "usage">
 > & { usage?: Partial<TokenUsage> };
 
+/**
+ * What a `ModelCallError` can carry besides its message. Every field is
+ * optional, and none is validated by the constructor.
+ */
 export interface ModelCallErrorOptions {
   /**
    * What the host knows about the failure, as JSON-serializable data: an
@@ -163,16 +167,30 @@ export interface ModelCallFailure {
   detail?: unknown;
   /** `ModelCallError.latencyMs`. */
   latencyMs?: number;
-  /** `ModelCallError.telemetry`, copied. */
+  /**
+   * `ModelCallError.telemetry`, copied field by field: every field that is
+   * valid is here, and one that is not is left out and named in `invalid`.
+   * A `latencyMs` inside it is never kept; the latency of a failed call is
+   * `ModelCallError.latencyMs`.
+   */
   telemetry?: ModelCallFailureTelemetry;
   /**
    * One sentence for each field the error carried that could not be
    * journaled (a `detail` that is not JSON, a negative `latencyMs`, a
-   * `telemetry` with a malformed figure). That field is left out; the others
+   * malformed figure inside `telemetry`). That field is left out; the others
    * are kept, and the run goes on as for any thrown call. Absent when every
    * given field was valid.
    */
   invalid?: string[];
+  /**
+   * Present when the error said something about what the call consumed and
+   * its cost cannot be read from it: a `telemetry.costUsd` that was given
+   * and is not a non-negative finite number, a `telemetry` that could not
+   * be read at all, or, with no `costUsd`, a usage figure that is malformed.
+   * The value is the reason. The budget and the telemetry projection then
+   * count the call as unpriced, never as free.
+   */
+  unpriced?: string;
 }
 
 /**
@@ -190,16 +208,31 @@ export interface ModelCallFailure {
  * receives this same error object and decides whether to retry, and without
  * a retry the run ends `failed` with the message.
  *
- * Budget: a thrown call is free unless `telemetry.costUsd` is given, in
- * which case that cost is counted; `telemetry.usage` tokens are counted
- * toward `maxTokens`. A thrown call with no `costUsd` never makes a cost
- * budget fail as unpriced, exactly as before. `measureBudgetUsage()` and
- * `telemetryProjection` read the same fields and agree.
+ * Budget. What the error says the call consumed is counted, and a cost that
+ * is not known is never counted as zero:
  *
- * The constructor does not validate. A field the loop cannot journal is left
- * out and named in `failure.invalid`; it never fails the run. The class is
- * matched with `instanceof`, so it must come from the same copy of the
- * kernel as the loop.
+ * - no `telemetry`, or telemetry that reports no cost and no tokens (a
+ *   request id, say, or usage that is all zeros): the call is free, as any
+ *   other thrown call is;
+ * - a valid `telemetry.costUsd`: that cost is counted;
+ * - usage above zero and no `costUsd`: the budget's `priceModelCall` is
+ *   asked, with the placeholder telemetry overlaid with what the error
+ *   reported; with no such hook the call is unpriced, and a cost bound
+ *   cannot be enforced, exactly as for a completed call with no cost;
+ * - a `costUsd` that was given and is not a non-negative finite number, a
+ *   `telemetry` that cannot be read, or, with no `costUsd`, a malformed
+ *   usage figure: the call is unpriced, whatever hook there is.
+ *
+ * `telemetry.usage` tokens are counted toward `maxTokens`.
+ * `measureBudgetUsage()` and `telemetryProjection` read the same fields and
+ * agree. The budget is checked before each retry of the call as well as
+ * before each turn.
+ *
+ * The constructor does not validate. The loop reads `telemetry` field by
+ * field: a field it cannot journal is left out and named in
+ * `failure.invalid`, the valid ones are kept, and it never fails the run.
+ * The class is matched with `instanceof`, so it must come from the same
+ * copy of the kernel as the loop.
  *
  * ```ts
  * throw new ModelCallError("stream ended after 900 s", {
@@ -1370,54 +1403,142 @@ const TOKEN_USAGE_COUNTS = [
   "reasoningTokens",
 ] as const;
 
-/** Why partial telemetry cannot be journaled; null when every field is sound. */
-function failureTelemetryError(value: unknown): string | null {
-  const telemetry = record(value);
-  if (telemetry === null) return "telemetry must be an object";
-  try {
-    assertJsonSerializable(telemetry);
-  } catch (error) {
-    return `telemetry is not durable JSON: ${errorText(error)}`;
-  }
-  for (const key of ["provider", "model"]) {
-    const field = telemetry[key];
-    if (
-      field !== undefined &&
-      (typeof field !== "string" || field.length === 0)
-    ) {
-      return `telemetry ${key} must be a non-empty string`;
-    }
-  }
-  for (const key of ["requestId", "servedModel", "upstreamProvider"]) {
-    if (telemetry[key] !== undefined && typeof telemetry[key] !== "string") {
-      return `telemetry ${key} must be a string`;
-    }
-  }
-  if (
-    telemetry.stopReason !== undefined &&
-    !MODEL_STOP_REASONS.includes(String(telemetry.stopReason))
-  ) {
-    return "telemetry stopReason is invalid";
-  }
-  if (telemetry.usage !== undefined) {
-    const usage = record(telemetry.usage);
-    if (usage === null) return "telemetry usage must be an object";
-    for (const key of TOKEN_USAGE_COUNTS) {
-      if (usage[key] !== undefined && !tokenCount(usage[key])) {
-        return `telemetry ${key} must be a non-negative safe integer`;
+/** Why one field of partial telemetry cannot be journaled; null when sound. */
+function failureTelemetryFieldError(
+  key: string,
+  field: unknown,
+): string | null {
+  switch (key) {
+    case "provider":
+    case "model":
+      return typeof field === "string" && field.length > 0
+        ? null
+        : `telemetry ${key} must be a non-empty string`;
+    case "requestId":
+    case "servedModel":
+    case "upstreamProvider":
+      return typeof field === "string"
+        ? null
+        : `telemetry ${key} must be a string`;
+    case "stopReason":
+      return MODEL_STOP_REASONS.includes(String(field))
+        ? null
+        : "telemetry stopReason is invalid";
+    case "retries":
+      return tokenCount(field)
+        ? null
+        : "telemetry retries must be a non-negative safe integer";
+    case "costUsd":
+      return nonNegativeNumber(field)
+        ? null
+        : "telemetry costUsd must be a non-negative finite number";
+    case "latencyMs":
+      return "telemetry latencyMs is not read; give latencyMs on the error itself";
+    default:
+      try {
+        assertJsonSerializable(field);
+        return null;
+      } catch (error) {
+        return `telemetry ${key} is not durable JSON: ${errorText(error)}`;
       }
+  }
+}
+
+/**
+ * Reads the telemetry of a thrown `ModelCallError` one field at a time, so
+ * that one bad figure does not cost the rest. `telemetry` is what can be
+ * journaled, `invalid` names what could not, and `unpriced` is set when the
+ * cost of the call can no longer be read from what remains.
+ */
+function readFailureTelemetry(value: unknown): {
+  telemetry?: ModelCallFailureTelemetry;
+  invalid: string[];
+  unpriced?: string;
+} {
+  const source = record(value);
+  if (source === null) {
+    const problem = "telemetry must be an object";
+    return { invalid: [problem], unpriced: problem };
+  }
+  const invalid: string[] = [];
+  const kept: Record<string, unknown> = {};
+  let costProblem: string | undefined;
+  let usageProblem: string | undefined;
+  const read = (
+    from: Record<string, unknown>,
+    key: string,
+    label: string,
+  ): unknown => {
+    try {
+      return from[key];
+    } catch (error) {
+      const problem = `telemetry ${label} could not be read: ${errorText(error)}`;
+      invalid.push(problem);
+      if (key === "costUsd" && from === source) costProblem = problem;
+      else if (label !== key || key === "usage") usageProblem ??= problem;
+      return undefined;
+    }
+  };
+  for (const key of Object.keys(source)) {
+    const field = read(source, key, key);
+    if (field === undefined) continue;
+    if (key === "usage") {
+      const usage = record(field);
+      if (usage === null) {
+        usageProblem = "telemetry usage must be an object";
+        invalid.push(usageProblem);
+        continue;
+      }
+      const figures: Record<string, unknown> = {};
+      for (const name of Object.keys(usage)) {
+        const figure = read(usage, name, `usage.${name}`);
+        if (figure === undefined) continue;
+        const counted = (TOKEN_USAGE_COUNTS as readonly string[]).includes(
+          name,
+        );
+        let problem: string | null = null;
+        if (counted) {
+          if (!tokenCount(figure))
+            problem = `telemetry ${name} must be a non-negative safe integer`;
+        } else {
+          try {
+            assertJsonSerializable(figure);
+          } catch (error) {
+            problem = `telemetry usage.${name} is not durable JSON: ${errorText(error)}`;
+          }
+        }
+        if (problem === null) figures[name] = cloneJson(figure);
+        else {
+          invalid.push(problem);
+          if (counted) usageProblem ??= problem;
+        }
+      }
+      // An object every figure of which was dropped says nothing.
+      if (Object.keys(figures).length > 0 || Object.keys(usage).length === 0)
+        kept.usage = figures;
+      continue;
+    }
+    const problem = failureTelemetryFieldError(key, field);
+    if (problem === null) kept[key] = cloneJson(field);
+    else {
+      invalid.push(problem);
+      if (key === "costUsd") costProblem = problem;
     }
   }
-  if (telemetry.retries !== undefined && !tokenCount(telemetry.retries)) {
-    return "telemetry retries must be a non-negative safe integer";
-  }
-  if (
-    telemetry.costUsd !== undefined &&
-    !nonNegativeNumber(telemetry.costUsd)
-  ) {
-    return "telemetry costUsd must be a non-negative finite number";
-  }
-  return null;
+  // A cost that was given and is unusable is unknown, not absent. Without
+  // a cost, a usage figure that cannot be read leaves nothing to price.
+  const unpriced =
+    costProblem ??
+    (kept.costUsd === undefined && usageProblem !== undefined
+      ? `${usageProblem}, and no costUsd was given`
+      : undefined);
+  return {
+    ...(Object.keys(kept).length > 0 || Object.keys(source).length === 0
+      ? { telemetry: kept as ModelCallFailureTelemetry }
+      : {}),
+    invalid,
+    ...(unpriced === undefined ? {} : { unpriced }),
+  };
 }
 
 /**
@@ -1427,6 +1548,7 @@ function failureTelemetryError(value: unknown): string | null {
 function modelCallFailure(error: ModelCallError): ModelCallFailure {
   const failure: ModelCallFailure = {};
   const invalid: string[] = [];
+  let unpriced: string | undefined;
   try {
     const { detail, latencyMs, telemetry } = error;
     if (detail !== undefined) {
@@ -1441,14 +1563,27 @@ function modelCallFailure(error: ModelCallError): ModelCallFailure {
       else invalid.push("latencyMs must be a non-negative finite number");
     }
     if (telemetry !== undefined) {
-      const problem = failureTelemetryError(telemetry);
-      if (problem === null) failure.telemetry = cloneJson(telemetry);
-      else invalid.push(problem);
+      let observed: ReturnType<typeof readFailureTelemetry>;
+      try {
+        observed = readFailureTelemetry(telemetry);
+      } catch (problem) {
+        const reason = `telemetry could not be read: ${errorText(problem)}`;
+        observed = { invalid: [reason], unpriced: reason };
+      }
+      if (observed.telemetry !== undefined)
+        failure.telemetry = observed.telemetry;
+      invalid.push(...observed.invalid);
+      unpriced = observed.unpriced;
     }
   } catch (problem) {
-    invalid.push(`the error could not be read: ${errorText(problem)}`);
+    // The error's own fields threw when read. Whether it reported a cost
+    // is then unknown too.
+    const reason = `the error could not be read: ${errorText(problem)}`;
+    invalid.push(reason);
+    unpriced = reason;
   }
   if (invalid.length > 0) failure.invalid = invalid;
+  if (unpriced !== undefined) failure.unpriced = unpriced;
   return failure;
 }
 
@@ -2486,7 +2621,10 @@ export interface BudgetUsage {
   /**
    * Journaled cost in USD, read from the same three places as `tokens`,
    * plus what the pricing hooks return. A call that threw is free unless
-   * its `failure.telemetry` carries a `costUsd`.
+   * it threw a `ModelCallError` that said what it consumed: a
+   * `failure.telemetry.costUsd` is counted, usage with no cost is priced by
+   * `priceModelCall`, and a cost that cannot be read puts the call in
+   * `unpriced`.
    */
   costUsd: number;
   /**
@@ -2524,6 +2662,17 @@ type BudgetPricing = Pick<
   LoopBudget,
   "scope" | "priceModelCall" | "priceInterruptedCall"
 >;
+
+/** Whether partial usage reports any token: one of the counts is above zero. */
+function reportsUsage(usage: unknown): boolean {
+  const figures = record(usage);
+  return (
+    figures !== null &&
+    TOKEN_USAGE_COUNTS.some(
+      (key) => tokenCount(figures[key]) && (figures[key] as number) > 0,
+    )
+  );
+}
 
 /** Folds journal events into usage, one event at a time, in journal order. */
 class BudgetMeter {
@@ -2660,6 +2809,38 @@ class BudgetMeter {
     }
     if (priced) return;
     if (thrown) {
+      // A ModelCallError that said the call consumed something, with no
+      // cost that can be read, is not free.
+      const failure = record(data.failure);
+      if (typeof failure?.unpriced === "string") {
+        this.unpriced(
+          event.id,
+          `it threw a ModelCallError whose cost cannot be read (${failure.unpriced})`,
+        );
+        return;
+      }
+      if (observed !== null && reportsUsage(observed.usage)) {
+        const hook = this.pricing.priceModelCall;
+        if (hook === undefined) {
+          this.unpriced(
+            event.id,
+            "it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied",
+          );
+          return;
+        }
+        const merged = {
+          ...telemetry,
+          ...observed,
+          usage: { ...record(telemetry?.usage), ...record(observed.usage) },
+          latencyMs: nonNegativeNumber(failure?.latencyMs)
+            ? failure!.latencyMs
+            : (telemetry?.latencyMs ?? 0),
+        };
+        this.addCost(event.id, "priceModelCall", () =>
+          hook(merged as unknown as ModelTelemetry),
+        );
+        return;
+      }
       this.unaccountedFailureEventId = event.id;
       return;
     }
