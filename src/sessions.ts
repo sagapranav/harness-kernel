@@ -304,7 +304,7 @@ export class MemorySessionCatalog implements SessionCatalog {
     assertRunConfig(config);
     const existing = this.configs.get(config.id);
     if (existing !== undefined && !jsonEqual(existing, config)) {
-      throw new Error(`immutable config conflict: ${config.id}`);
+      throw immutableConfigConflict(existing, config);
     }
     this.configs.set(config.id, cloneJson(config));
   }
@@ -313,6 +313,32 @@ export class MemorySessionCatalog implements SessionCatalog {
     const config = this.configs.get(configId);
     return config === undefined ? null : cloneJson(config);
   }
+}
+
+/**
+ * The error a `SessionCatalog` throws when a config is put under an id that
+ * already holds a different one. A config is stored once under its `id` and
+ * compared whole, so the message names the top-level fields that differ: a
+ * `createdAt` taken from the clock at every start is the usual cause, and
+ * the fix is a literal `createdAt`, or a new `id` when the config did change.
+ * The message starts with `immutable config conflict: <id>`, as it always
+ * has. Exported so that other catalog adapters report the conflict the same
+ * way.
+ */
+export function immutableConfigConflict(
+  existing: ImmutableRunConfig,
+  incoming: ImmutableRunConfig,
+): Error {
+  const stored = existing as unknown as Record<string, unknown>;
+  const given = incoming as unknown as Record<string, unknown>;
+  const fields = [
+    ...new Set([...Object.keys(stored), ...Object.keys(given)]),
+  ].filter((key) => !jsonEqual(stored[key] ?? null, given[key] ?? null));
+  return new Error(
+    `immutable config conflict: ${incoming.id}: ${fields.join(", ")} ` +
+      `${fields.length === 1 ? "differs" : "differ"} from the config already stored under this id. ` +
+      "A config is stored once per id; keep its fields constant or give the changed config a new id.",
+  );
 }
 
 export interface CreateSessionOptions {

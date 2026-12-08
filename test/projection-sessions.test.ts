@@ -441,3 +441,56 @@ test("file session catalog never overwrites immutable configs", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a config conflict names the top-level fields that differ", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harness-conflict-"));
+  try {
+    const stored: ImmutableRunConfig = {
+      id: "fixed-id",
+      version: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      provider: { provider: "test", model: "m" },
+      systemPrompt: "be brief",
+      tools: [],
+    };
+    for (const catalog of [
+      new MemorySessionCatalog(),
+      new FileSessionCatalog(root),
+    ]) {
+      await catalog.putConfig(stored);
+      // The same value again is not a conflict.
+      await catalog.putConfig({ ...stored });
+      // The usual cause: a timestamp taken from the clock at every start.
+      await assert.rejects(
+        catalog.putConfig({ ...stored, createdAt: "2026-01-02T00:00:00.000Z" }),
+        (error: Error) =>
+          error.message ===
+          "immutable config conflict: fixed-id: createdAt differs from the config already stored under this id. " +
+            "A config is stored once per id; keep its fields constant or give the changed config a new id.",
+      );
+      // Several fields, one of them nested, one of them removed.
+      const { systemPrompt: _removed, ...withoutPrompt } = stored;
+      await assert.rejects(
+        catalog.putConfig({
+          ...withoutPrompt,
+          version: 2,
+          provider: { provider: "test", model: "other" },
+        }),
+        /^Error: immutable config conflict: fixed-id: version, provider, systemPrompt differ from the config already stored under this id\./,
+      );
+      // The comparison is as strict as it was, and the stored value stands.
+      assert.deepEqual(await catalog.getConfig("fixed-id"), stored);
+    }
+    // A second SessionManager on the same file root, as after a restart.
+    const journal = new MemoryJournalStore();
+    await assert.rejects(
+      new SessionManager(journal, new FileSessionCatalog(root)).create({
+        ...stored,
+        createdAt: "2026-03-03T00:00:00.000Z",
+      }),
+      /immutable config conflict: fixed-id: createdAt differs/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
