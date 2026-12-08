@@ -118,6 +118,20 @@ export interface ModelRequest {
   onStream?: (event: ModelStreamEvent) => void;
 }
 
+/**
+ * Calls the model once and returns its normalized response.
+ *
+ * `signal` is the loop's `signal` option. The supported way to have an
+ * aborted call end the loop call `cancelled` is to catch the abort and
+ * return a response whose `telemetry.stopReason` is `aborted`, with whatever
+ * content had arrived (none is accepted).
+ *
+ * Known limitation: an invoker that throws because of the abort is treated
+ * as any other thrown call. The call is journaled with `error`, the retry
+ * hook is not consulted because the signal is aborted, and the loop call
+ * ends `failed` with the thrown message, not `cancelled`. The loop does not
+ * guess that a throw was a cancellation.
+ */
 export interface ModelInvoker {
   invoke(
     request: ModelRequest,
@@ -336,6 +350,22 @@ export interface AgentLoopOptions {
   mailbox?: MailboxStore;
   /** Maximum pending observations incorporated per boundary. Default 100. */
   maxMailboxMessagesPerTurn?: number;
+  /**
+   * Asks the loop to stop. The loop reads it before each turn and after the
+   * wait before a retry of a model call, and ends `cancelled` there. Crash
+   * repair reads it too, before it asks the gate about, or gives the
+   * executor, a call that an earlier loop call left never started: that
+   * call is then left as it is for the next loop call, and this one ends
+   * `cancelled`. Repairs that run nothing are still written by a loop call
+   * that starts aborted: a result message that was lost, the result of a
+   * denied or malformed call, a continuation request.
+   *
+   * The signal is also passed to the model invoker and to every executor,
+   * which decide for themselves what to do with it. The loop does not
+   * abandon them: the tool calls of a turn under way are completed and
+   * answered before the loop call ends. See `ModelInvoker` for how an
+   * aborted model call ends `cancelled`.
+   */
   signal?: AbortSignal;
   maxTurns?: number;
   /** Host hook for renewing queue/session leases before every bounded turn. */
@@ -3376,11 +3406,17 @@ async function recoverCrashBoundary(
       error: error.message,
     });
   }
+  // A host that has already said stop is not asked to decide a call and gets
+  // no new side effect: the call stays never-started for the next loop call.
+  // What needs neither the gate nor the executor is still written.
+  const cancelled = (): Promise<LoopOutcome> =>
+    appendOutcome(appender, { status: "cancelled", turns: 0 });
   const gates = new Map<GatePendingCall, GateOutcome>();
   if (options.authorizeAction !== undefined) {
     for (const unstarted of actionState.neverStarted) {
       if (unstarted.denied !== null) continue;
       if (repairsAsMalformed(unstarted.call)) continue;
+      if (isAborted(options.signal)) return cancelled();
       try {
         gates.set(
           unstarted,
@@ -3485,6 +3521,7 @@ async function recoverCrashBoundary(
       });
       continue;
     }
+    if (isAborted(options.signal)) return cancelled();
     const { invocation, receipt } = await executeInvocation(
       options,
       appender,
@@ -3590,9 +3627,11 @@ async function recoverCrashBoundary(
  * - Action completion traces may be in completion order.
  * - Tool-result context messages are appended in source-call order.
  * - Provider and action failures become events and outcomes.
- * - Crash boundaries are repaired on startup: never-started calls execute,
- *   interrupted calls go through `reconcileAction`, lost model responses are
- *   marked and re-invoked, and a finished turn's lost outcome is replayed.
+ * - Crash boundaries are repaired on startup: never-started calls execute
+ *   (unless the signal is already aborted, which leaves them for the next
+ *   loop call), interrupted calls go through `reconcileAction`, lost model
+ *   responses are marked and re-invoked, and a finished turn's lost outcome
+ *   is replayed.
  * - Guards are opt-in and leave the default event sequence untouched:
  *   `authorizeAction` gates each call before action.started, `budget` stops
  *   before a model call, and `markConfigChanges` / `fingerprintContext`

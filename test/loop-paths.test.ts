@@ -24,7 +24,9 @@ import { kitchenSink } from "./support/kitchen-sink.js";
 
 // Paths of the loop that were implemented and had no test: cancellation by
 // the abort signal, the `content_filter` and `aborted` stop reasons, and
-// four crash windows. Each test pins what the loop does.
+// four crash windows. Each test pins what the loop does; a test whose name
+// begins "known limitation" pins something a host would rather were
+// otherwise, so that changing it is a decision and not an accident.
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
@@ -120,10 +122,10 @@ test("a run that starts aborted ends cancelled before any model call", async () 
   assert.deepEqual(await h.run(["done"]), { status: "completed", turns: 1 });
 });
 
-test("crash repair runs before the abort signal is looked at", async () => {
-  // The signal is read at each turn boundary. Repair of what an earlier run
-  // left comes before the first boundary, so a run that starts aborted
-  // still executes a call that was journaled and never started.
+test("a run that starts aborted leaves a call that never started for the next run", async () => {
+  // Repair of what an earlier run left comes before the first turn
+  // boundary. It still does not start a side effect, or ask the gate, for a
+  // host that has already said stop.
   const h = await harness();
   await h.journal.append(
     h.sessionId,
@@ -131,26 +133,124 @@ test("crash repair runs before the abort signal is looked at", async () => {
       { type: "tool_call", id: "call-left", name: "alpha", input: {} },
     ]),
   );
-  let seenSignal: AbortSignal | undefined;
-  const outcome = await h.run([], {
-    signal: aborted(),
-    actions: {
-      async execute(invocation, signal) {
-        seenSignal = signal;
-        return {
-          invocationId: invocation.invocationId,
-          status: "succeeded",
-          content: [{ type: "text", text: "ran" }],
-        };
-      },
-    },
+  const asked: string[] = [];
+  const gate: AgentLoopOptions["authorizeAction"] = async ({ call }) => {
+    asked.push(call.id);
+    return { decision: "allow" };
+  };
+  for (const extra of [{}, { authorizeAction: gate }]) {
+    const before = (await h.events()).length;
+    assert.deepEqual(await h.run([], { signal: aborted(), ...extra }), {
+      status: "cancelled",
+      turns: 0,
+    });
+    assert.deepEqual(await h.types(before), ["run.completed"]);
+  }
+  assert.deepEqual(h.executed, []);
+  assert.deepEqual(asked, []);
+
+  // The call is still there: the next run without the signal executes it.
+  const before = (await h.events()).length;
+  assert.deepEqual(await h.run(["done"], { authorizeAction: gate }), {
+    status: "completed",
+    turns: 1,
   });
+  assert.deepEqual(asked, ["call-left"]);
+  assert.deepEqual(h.executed, ["call-left"]);
+  assert.deepEqual(await h.types(before), [
+    "authorization.decided",
+    "action.started",
+    "action.completed",
+    "message.appended",
+    "model.call.started",
+    "model.call.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+});
+
+test("an abort that arrives during repair stops it before the next call starts", async () => {
+  const h = await harness();
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-one", name: "alpha", input: {} },
+      { type: "tool_call", id: "call-two", name: "alpha", input: {} },
+    ]),
+  );
+  const controller = new AbortController();
+  const ran: string[] = [];
+  const actions: ActionExecutor = {
+    async execute(invocation) {
+      ran.push(invocation.call.id);
+      controller.abort();
+      return {
+        invocationId: invocation.invocationId,
+        status: "succeeded",
+        content: [{ type: "text", text: "ran" }],
+      };
+    },
+  };
+  const outcome = await h.run([], { signal: controller.signal, actions });
   assert.deepEqual(outcome, { status: "cancelled", turns: 0 });
-  // The executor was called, and was handed the aborted signal to act on.
-  assert.equal(seenSignal?.aborted, true);
+  // The call under way was completed and answered; the second never began.
+  assert.deepEqual(ran, ["call-one"]);
   assert.deepEqual(await h.types(2), [
     "action.started",
     "action.completed",
+    "message.appended",
+    "run.completed",
+  ]);
+  // The next run executes only the call that was left.
+  assert.deepEqual(await h.run(["done"], { actions }), {
+    status: "completed",
+    turns: 1,
+  });
+  assert.deepEqual(ran, ["call-one", "call-two"]);
+});
+
+test("a run that starts aborted still writes the repairs that run nothing", async () => {
+  // A receipt whose result message was lost, and a call the gate had
+  // already denied: both only need their result written.
+  const h = await harness();
+  await h.journal.append(
+    h.sessionId,
+    crashedAssistant([
+      { type: "tool_call", id: "call-done", name: "alpha", input: {} },
+    ]),
+  );
+  const invocation = {
+    invocationId: "inv-done",
+    sessionId: h.sessionId,
+    turnId: "turn-crashed",
+    call: { type: "tool_call", id: "call-done", name: "alpha", input: {} },
+  };
+  await h.journal.append(h.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.actionStarted,
+    turnId: "turn-crashed",
+    data: { invocation },
+  });
+  await h.journal.append(h.sessionId, {
+    category: "trace",
+    type: EVENT_TYPES.actionCompleted,
+    turnId: "turn-crashed",
+    data: {
+      invocation,
+      receipt: {
+        invocationId: "inv-done",
+        status: "succeeded",
+        content: [{ type: "text", text: "ran before the crash" }],
+      },
+    },
+  });
+  const before = (await h.events()).length;
+  assert.deepEqual(await h.run([], { signal: aborted() }), {
+    status: "cancelled",
+    turns: 0,
+  });
+  assert.deepEqual(h.executed, []);
+  assert.deepEqual(await h.types(before), [
     "message.appended",
     "run.completed",
   ]);
@@ -272,11 +372,13 @@ test("an abort during a tool turn lets the turn finish and cancels at the next b
   ]);
 });
 
-test("a model call that throws because of the abort ends the run failed, not cancelled", async () => {
-  // The loop does not turn a throw into a cancellation: it journals the
-  // failed call and, because the signal is aborted, does not consult the
-  // retry hook. Only a boundary, or a response whose stop reason is
-  // `aborted`, gives `cancelled`.
+test("known limitation: a model call that throws because of the abort ends the run failed, not cancelled", async () => {
+  // Not the classification a host wants for the most common abort, and
+  // pinned so that a change to it is deliberate. The loop does not turn a
+  // throw into a cancellation: it journals the failed call and, because
+  // the signal is aborted, does not consult the retry hook. The supported
+  // way to get `cancelled` is an invoker that returns a response whose stop
+  // reason is `aborted`, which the stop-reason test below covers.
   const h = await harness();
   const controller = new AbortController();
   let retries = 0;
@@ -551,10 +653,13 @@ test("crash between budget.exceeded and run.completed: the stop is journaled aga
   assert.equal(model.seen.length, 1);
 });
 
-test("a call left unstarted is still executed when the budget is already spent", async () => {
-  // Repair finishes the turn the model already issued. The budget is read
-  // at turn boundaries, and repair comes before the first one, so even the
-  // bound on actions does not hold back a call that was left unstarted.
+test("known limitation: a call left unstarted is still executed when the budget is already spent", async () => {
+  // A bound stops model calls, not the work a model call already asked
+  // for. Repair finishes the turn the model issued before the first
+  // boundary where the budget is read, so even the bound on actions does
+  // not hold back a call that was left unstarted. Pinned so that a change
+  // to it is deliberate: holding the call back would change what hosts
+  // with `maxActions` see today.
   const h = await harness();
   const budget = { maxActions: 1 };
   const first = await h.run(
