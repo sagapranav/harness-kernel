@@ -1,320 +1,228 @@
 # Architecture
 
+Why Harness Kernel is built the way it is. For what the words mean, read
+[docs/CONCEPTS.md](docs/CONCEPTS.md) first; for how to call the loop, read
+[docs/LOOP.md](docs/LOOP.md).
+
 ## Boundary
 
-Harness Kernel owns durable semantic contracts. An application owns its models,
-tools, policy, credentials, workflow topology, user experience, and deployment.
-[docs/SCOPE.md](docs/SCOPE.md) is the test for which side of that line a
-change falls on.
+The kernel defines what is recorded and how it is read back. The host (your
+program) supplies three things: a `ModelInvoker` that calls the model, an
+`ActionExecutor` that runs tools, and a `JournalStore` that saves events.
+`runAgentLoop()` connects them. IDs, the clock, and hashing can be replaced
+through `RuntimeServices`.
 
-The semantic core is organized around five runtime objects:
+Work that runs in the background or on several machines adds three more
+things, all optional: a `WorkQueue` that delivers work, a `WorkerHost` that
+processes one delivery, and two leases that say who owns what. These are
+interfaces, not a scheduler or a cloud.
 
-1. **Policy:** an injected `ModelInvoker`.
-2. **Log:** an injected `JournalStore`.
-3. **Action surface:** an injected `ActionExecutor`.
-4. **Environment:** whatever the action executor operates.
-5. **Host services:** injected identity, time, hashing, and storage ports.
-
-Everything else is a transformation around those objects.
-
-For asynchronous or distributed execution, a second plane adds:
-
-6. **Dispatch:** an injected `WorkQueue`.
-7. **Worker boundary:** a bounded `WorkerHost`.
-8. **Ownership:** a queue visibility lease plus a journal fencing lease.
-
-These are execution contracts, not a prescribed scheduler or cloud.
+The host owns its models, tools, rules, credentials, user experience, and
+deployment. The kernel has no runtime dependency: where it needs something
+from outside (storage, a queue, a clock), it defines a small interface.
 
 ## State layers
 
-### Immutable run config
+There are four layers of state. The journal and the artifacts it refers to
+are the record. Everything in the fourth layer can be deleted.
 
-An `ImmutableRunConfig` identifies the worker, prompt, tool definitions, and
-generation settings for a session. It is code-like state: versionable,
-rollbackable, and suitable for A/B evaluation.
+**Config.** An `ImmutableRunConfig` holds the provider and model names, the
+system prompt, the tool definitions, and the generation settings. It is
+never edited; a change is a new config. That makes a config behave like
+code: it can be versioned, rolled back, and compared in an A/B test, and
+every model call records which one it ran under.
 
-### Raw journal
+**Journal.** Every session owns one append-only chain of events. Each event
+has a category: `context` for what the conversation consists of, `trace`
+for execution facts such as telemetry and receipts, and `control` for
+lifecycle facts. Whether the model sees an event is a separate flag,
+`affectsContext`, because category and visibility are different questions.
+[docs/EVENTS.md](docs/EVENTS.md) lists every event.
 
-Every session owns one append-only causal chain. Events distinguish:
+**Artifacts.** Large, binary, repeated, or provider-native payloads go to an
+`ArtifactStore`, and events carry SHA-256 references to them. The
+filesystem adapter checks digest and byte count on every read, so
+corruption fails loudly.
 
-- `context`: observations that may influence a future policy call;
-- `trace`: telemetry and execution facts;
-- `control`: lifecycle and orchestration facts.
+**Derived views.** A derived view (a projection, in the code) is a pure
+function of the events: no I/O, no clock. It may be saved for speed, but it
+is never the source of truth. The context the model is sent is one such
+view, and compaction changes it by adding an event, not by replacing
+earlier ones. Telemetry totals and the evaluation summary are others
+([docs/TELEMETRY.md](docs/TELEMETRY.md), [docs/RECORD.md](docs/RECORD.md)).
+An export is a derived view written for another tool: it is lossy, and a
+journal cannot be rebuilt from it ([docs/EXPORT.md](docs/EXPORT.md)).
 
-`affectsContext` is explicit because category and model visibility are separate
-concerns.
+Keeping one source of truth is the central decision. Anything that looks
+wrong in a view is fixed by recomputing it, and anything a later feature
+needs to know can be computed from sessions that already exist.
 
-Two groups of events are not part of the conversation and are never
-context-visible. The loop's opt-in guards journal what a host hook decided or
-what the loop measured: `authorization.decided`, `authorization.requested`,
-and `budget.exceeded`, plus optional fields on `model.call.started` for a
-changed config and a context fingerprint. The run record is appended by the
-host, between runs, to say what a run started from, what it changed, and what
-was thought of it: `environment.recorded`, `workspace.changed`,
-`feedback.recorded`, and `evaluation.recorded`. Both are facts beside the
-transcript; neither changes what the model sees. See
-[docs/EVENTS.md](docs/EVENTS.md).
+**Where state is kept.** Persistence comes from four ports (`JournalStore`,
+`ArtifactStore`, `ProjectionStore`, `SessionCatalog`). The portable core
+contains no Node built-in, and the filesystem adapters live behind the
+`/node` subpath, so a database, an object store, or a browser can implement
+the same ports without any change to events, derived views, or the loop. An
+interface alone does not carry the whole guarantee: an adapter must also
+pass the kernel's conformance checks, for example that comparing the
+expected head and appending are one atomic operation
+([docs/STORAGE.md](docs/STORAGE.md)).
 
-### Artifacts
+## The loop
 
-Large, binary, repeated, or provider-native payloads belong in an
-`ArtifactStore`. Events carry immutable SHA-256 references.
-Filesystem reads re-check digest and byte count so corruption fails loudly.
+`runAgentLoop()` knows very little on purpose. One loop call does this
+([docs/LOOP.md](docs/LOOP.md) has the detail of each step):
 
-### Projections
+1. Repair what an interrupted loop call left unfinished.
+2. Check whether to stop: the turn limit, the abort signal, the host's
+   checkpoint hook, the budget.
+3. Let the host renew its leases, and take in pending mail.
+4. Compute the context.
+5. Append `model.call.started` and call the model.
+6. Append the telemetry and the assistant message.
+7. If the model asked for no tool, end according to its stop reason.
+8. Otherwise run the tool calls in parallel, each between an
+   `action.started` and an `action.completed` event.
+9. Append the tool-result messages, in the order the model asked.
+10. Repeat from step 2, or append `run.completed` and return the outcome.
 
-A projection is a pure fold over raw events. It may be materialized for speed,
-but it is never authoritative. Version every projection whose semantics can
-change.
+Four properties follow from how those steps are written.
 
-The model-facing context is one projection. Compaction changes that projection
-by adding a `context.compacted` event; it does not replace earlier events.
+- **Recorded before used.** Every observation is appended before it can
+  affect the next model call, so the journal never trails what the model
+  has seen.
+- **One writer.** Every append names the head the loop last saw. A second
+  writer makes the append fail with `JournalConflictError`; the two
+  transcripts are never interleaved. This holds without any lease.
+- **Nothing in memory.** Budget usage, held tool calls, and cut-off streaks
+  are read from the journal, so a crash, a checkpoint, or a new process
+  changes nothing. `maxTurns` is the one deliberate exception: it bounds a
+  single loop call.
+- **Opt-in options.** The gate, the budget, and the other additions do
+  nothing until set, and with none set a loop call journals what version
+  0.3.1 did ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the exact
+  rule and its exceptions, and
+  [docs/internals/INVARIANTS.md](docs/internals/INVARIANTS.md) every rule
+  with the test that pins it).
+  Each is a host hook or flag plus journaled facts: the loop records what
+  was decided and holds no rule of its own.
 
-The built-in cold projections follow the same rule. `telemetryProjection`
-folds usage, actions, outcomes, and prompt-cache health; because providers
-disagree on whether an input-token count includes cached tokens, its cache
-figures go through one accounting helper and leave out a call whose
-accounting is unknown rather than guess
-([docs/CACHING.md](docs/CACHING.md)). Its `costUsd` sums the costs that were
-journaled, `unpricedModelCalls` counts the calls that may have been billed
-and have no journaled cost, and `thrownModelCalls` counts the invocations
-that threw; these are the loop budget's own definitions, so the two agree.
-`evaluationProjection` folds feedback and verdicts, and keeps "not
-evaluated" distinct from "failed" ([docs/RECORD.md](docs/RECORD.md)).
+Streaming does not touch durability. The invoker forwards partial output to
+the host's `onModelStream` hook, and the journal records only the complete
+reply.
 
-An export is a projection for another tool. `toAtifTrajectory()` writes one
-session as an ATIF trajectory. It is lossy by design, omits what the journal
-cannot support, and counts what it left out; a journal cannot be rebuilt from
-it ([docs/EXPORT.md](docs/EXPORT.md)).
+## Two kinds of state: the journal and the queue
 
-## Runtime and storage boundary
+The kernel keeps two kinds of state apart. The journal says what the agent
+did and must not be lost. The queue says where and when work runs and can
+be replaced. Because they are separate, the same agent code runs inside one
+process, in a pool of workers, or in serverless functions that stop every
+few minutes.
 
-Portable modules contain no Node built-ins. Identity, timestamps, and SHA-256
-hashing come from `RuntimeServices`. Persistence comes from four capability
-ports: `JournalStore`, `ArtifactStore`, `ProjectionStore`, and
-`SessionCatalog`.
+`WorkQueue` delivers each work item at least once, routes it by
+capability, and gives the worker a queue lease that expires unless renewed.
+A failed delivery is retried. A delivery that ends in a checkpoint is
+followed by a continuation: a new delivery that goes on from the journal.
+The two are counted apart, so a long healthy session is not mistaken for a
+failing one. `WorkerHost` processes one delivery; polling, concurrency, and
+process lifecycle stay with the host.
 
-The Node filesystem implementations live behind the explicit `/node` package
-subpath. Database, object-store, browser, edge, and remote-service adapters can
-implement the same ports without changing events, projections, or the loop.
+A queue lease stops a stale worker from acknowledging work. It cannot stop
+that worker from writing to the session. That is the job of the journal
+lease: `FencedJournalStore` hands out a fencing token that rises with each
+new owner and is checked in the same step as every append, and
+`bindExecutionLease()` presents the fenced store through the ordinary
+`JournalStore` interface the loop uses.
 
-The interface is not the complete guarantee. Adapter implementations must pass
-the reusable conformance suite. In particular, journal expected-head comparison
-and append are one atomic operation; projection storage remains disposable; and
-config/session puts remain immutable.
+`SessionWorkDispatcher` connects a child session to the queue under a
+deterministic work ID, so a dispatch that is repeated after a crash is
+harmless. Creating a session and enqueuing its work are two separate systems:
+a host that needs both or neither uses a transactional outbox.
+[docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) has the detail.
 
-## Loop
-
-`runAgentLoop()` intentionally knows very little:
-
-1. repair crash boundaries left by an interrupted run;
-2. project context;
-3. append `model.call.started`;
-4. invoke the model;
-5. append telemetry and the canonical assistant message;
-6. execute tool calls concurrently;
-7. append completion-order receipts;
-8. append source-order tool-result messages;
-9. repeat or return a data-shaped outcome.
-
-Four opt-in guards attach to those steps. Each is a host hook or flag plus
-journaled facts, and with none set the sequence above is unchanged, event for
-event:
-
-- `budget` is checked at each turn boundary, before step 2. It measures cost,
-  tokens, and started actions from the journal and, once a bound is reached,
-  appends `budget.exceeded` and returns a `limited` outcome. Under a cost
-  bound, a call whose cost is unknown fails the run instead of counting as
-  free. A call lost to a crash and a response the loop rejected are not
-  assumed free either: the provider may have billed both.
-- `markConfigChanges` adds a `configChange` field to the first
-  `model.call.started` of an invocation when the config differs from the one
-  the last model call used. The marker and the call are one append, so a
-  crash cannot leave one without the other.
-- `fingerprintContext` adds a hash of the tools, system prompt, and message
-  history to `model.call.started` in step 3, and how it differs from the
-  previous call. It is a diagnostic and never fails a run: a context that
-  cannot be fingerprinted is journaled with the reason and still gets its
-  model call.
-- `authorizeAction` is consulted between steps 5 and 6, once per tool call,
-  in source order, and for every call of the turn before any of them runs.
-  Each decision is journaled. An allowed call executes. A denied call never
-  starts; its tool result is an error naming the reason. A held call
-  (`ask`) never starts either: the loop records `authorization.requested`,
-  gives the call a placeholder result so the transcript stays paired, and
-  ends the run `checkpointed`, naming the held calls, until a later
-  invocation's gate answers. The context then shows the answer where the
-  placeholder stood, so anything appended during the hold does not separate
-  a result from its call. Step 1 consults the same gate for calls a crash
-  left unstarted. The hook receives a copy of the invocation; it decides and
-  cannot edit.
-
-A hook that throws or returns a malformed decision ends the run `failed`. It
-is never read as permission. See [docs/GUARDS.md](docs/GUARDS.md).
-
-One more opt-in option changes where step 9 can return. By default only a
-model turn without tool calls ends a run. With `completeOnReceipt`, a turn
-in which every tool call succeeded and at least one receipt is marked
-`completesRun` ends the run `completed` after step 8, without another model
-call. Which tool may do that is the executor's decision; the loop only
-applies the rule, records the calls in the outcome, and applies the same
-rule to the journal during step 1, so a crash between the receipt and
-`run.completed` does not cost a model call either. A turn with a failed,
-denied, pending, unknown, or held call is never completed this way.
-
-Every append the loop makes is an expected-head compare-and-append serialized
-behind the head it last observed. A concurrent foreign writer therefore
-surfaces as a `JournalConflictError` instead of an interleaved transcript,
-independent of any lease machinery.
-
-Policy, approvals, sandboxing, retrieval, and UI broadcasting remain outside
-this function. The gate is a place to ask, not a policy: the rules, who may
-approve, how a request reaches them, and where the answer is stored are the
-host's. The budget is a stop, not a price list. Streaming passes through the
-loop without touching durability: the
-invoker forwards incremental `ModelStreamEvent`s to the host's
-`onModelStream` hook, and the journal records only the complete normalized
-response.
-
-`beforeTurn` lets a host renew queue and session leases. `shouldCheckpoint`
-lets a bounded runtime stop before its deadline and continue from durable
-history in another process. `modelRetryDelayMs` lets a host retry thrown
-model invocations with its own backoff; every attempt is journaled.
-`reconcileAction` lets a host resolve an interrupted action from its external
-postcondition so a crashed session can resume instead of checkpointing
-forever.
-
-## Execution plane
-
-`WorkQueue` defines at-least-once work submission, capability routing,
-visibility leases, heartbeats, retries, dead-lettering, and bounded
-continuations. Queue state is operational state; it is not a replacement for
-the semantic journal.
-
-Retries repeat a failed delivery segment. Continuations begin a new segment
-after a successful checkpoint. Each has an independent limit.
-
-`WorkerHost` processes one delivery. Polling, concurrency, autoscaling, and
-process lifecycle stay in the CLI, service, workflow activity, or serverless
-host.
-
-Queue fencing prevents stale acknowledgement but cannot by itself stop an
-expired process from writing the session. `FencedJournalStore` therefore
-provides an independent execution lease whose monotonically increasing token
-must be checked atomically with every append. `bindExecutionLease()` presents
-that guarantee through the ordinary `JournalStore` interface consumed by the
-loop.
-
-`SessionWorkDispatcher` connects child journals to the queue with a
-deterministic work ID. Cross-system atomicity remains an application concern;
-durable APIs should use a transactional outbox when session creation and queue
-submission use different systems.
-
-## Session communication
-
-`MailboxStore` is an execution-plane port, independent of the four semantic
-storage ports. Immutable messages have sender/recipient session IDs and a stable
-retry identity. Acceptance order and delivery receipts are mailbox state; the
-recipient journal becomes authoritative for incorporated observations.
-
-The agent loop receives bounded batches after crash repair and lease renewal,
-using its existing expected-head writer. It never lets a sender directly append
-to an active recipient journal. Parent notes and child findings use the same
-transport; final findings preserve `child.completed` semantics.
-
-The default handoff is append-before-ack across independent stores. Raw delivery
-identity closes a crash between those writes, including after compaction. A
-shared transaction is not assumed. Memory and filesystem adapters are references;
-mailbox profiles and conformance checks describe their operational contract.
-
-Bounded `waitForMailbox()` polls pending mail without making model calls. Durable
-wait predicates, wake coalescing, worker scheduling, authorization, retention,
-and urgent interruption remain host policy. Pending-recipient scans recover
-missed notifications; after journal delivery, the queue/host must still recover
-an interrupted execution. See [docs/MAILBOX.md](docs/MAILBOX.md).
+Messages between sessions follow the same separation. A sender never
+appends to another session's journal, because the recipient's loop may be
+running and is that journal's only writer. The sender writes to a
+`MailboxStore`; the recipient's own loop appends pending mail to its journal
+between turns and only then acknowledges it, so a crash between the two
+redelivers the message ([docs/MAILBOX.md](docs/MAILBOX.md)).
 
 ## Forks
 
-A child session contains:
+A child session has its own descriptor, its own config, its own journal,
+and a pointer to one event in its parent. No parent event is copied. The
+context a child inherits is computed: `SessionManager.project(child.id)`
+returns the parent's context as it stood at the fork event, followed by the
+child's own messages. A parent tool call that nobody has answered is not
+shown, with its message or without it
+([docs/LOOP.md](docs/LOOP.md#what-a-child-inherits)), so a child forked in
+the middle of a turn gets a transcript providers accept. Because nothing is copied, parent and child can
+each be compacted without touching the other.
 
-- its own descriptor and immutable config reference;
-- its own raw journal;
-- a pointer to one immutable event in its parent.
+The loop computes context from the session's own journal, so a loop call on
+a child must be given `project: () => sessions.project(child.id)`
+([docs/LOOP.md](docs/LOOP.md#running-a-child-session)). A fork made inside a tool executor, while
+the parent's own loop call is running, passes `linkInParent: false`: the
+loop is the only writer of the parent's journal during the turn, and the
+tool's receipt already records the spawn.
 
-The child’s initial context is a projection of the parent through that event.
-No parent events are copied. The parent receives one `child.completed` event,
-whose conclusion is model-visible and whose evidence/artifact references remain
+The parent receives one `child.completed` event. Its conclusion is visible
+to the parent's model, and its evidence and artifact references stay
 checkable.
 
-This supports independent child compaction without destroying either journal.
+## Effects and reconciliation
 
-## Effects and replay
+Model calls and tool effects cannot be repeated to see what they did. Their
+results are recorded, and reading history back never executes anything.
 
-Model calls and tool effects are nondeterministic. Their results must be
-recorded rather than re-executed during replay.
+A tool with real consequences should:
 
-Consequential action adapters should:
+- use `invocation.idempotencyKey`, so the system it calls can
+  recognize a repeat;
+- return an identifier for the external operation;
+- return `pending` or `unknown` when it cannot establish that the effect
+  happened, for example after a timeout;
+- attach evidence that was produced outside the model.
 
-- accept the invocation’s `idempotencyKey`;
-- return an external operation identifier;
-- query the expected postcondition after ambiguous timeouts;
-- use `pending` or `unknown` when completion cannot be established;
-- attach evidence produced outside the model.
+On `pending` or `unknown` the loop checkpoints instead of guessing. The
+next loop call asks the host's `reconcileAction` hook to establish the
+final receipt from the state of the outside world, and
+`appendActionReconciliation()` records the same repair outside the loop.
+The journal keeps every receipt; the context keeps the latest result for
+each call.
 
-The loop checkpoints on `pending` or `unknown` instead of guessing. On the
-next run it asks the host's `reconcileAction` hook to establish the terminal
-receipt from the external postcondition; `appendActionReconciliation()`
-records the same repair out of band. The raw journal keeps every receipt, and
-the projected context keeps only the latest tool result per call.
-
-Crash windows around the model call are also repaired on startup: a lost
-response is marked with `model.call.interrupted` and re-invoked, and a
-finished turn whose outcome append was lost is replayed from recorded
-telemetry rather than re-invoked.
+The same reasoning covers a crash around a model call. A reply that never
+reached the journal is marked `model.call.interrupted` and the model is
+called again. A turn that finished but whose outcome was not written gets
+its outcome from the recorded stop reason, with no further model call.
+[docs/internals/CRASH-CASES.md](docs/internals/CRASH-CASES.md) lists every
+case.
 
 ## Extending the protocol
 
-Prefer a new namespaced event type over modifying old event data. Readers must
-ignore and preserve unknown events. Increase an event’s `version` when its data
-contract changes incompatibly.
+- **Events change by addition.** Add a new namespaced event type or a new
+  optional field. Never change what an existing type or field means.
+  Readers ignore unknown events and keep them. The envelope's `version`
+  field is 1 on every event the kernel writes; it is there for a host that
+  must change the data of its own event type incompatibly.
+- **Shared meaning only.** Do not add a provider-specific field to
+  `CanonicalMessage` unless every provider has the concept. Keep it in a
+  `provider` block or an artifact.
+- **Encode or throw.** An encoder that cannot express a block or a cache
+  hint throws. Leaving it out silently would send the model a false
+  transcript. Reasoning written by another provider is the one exception
+  ([docs/PROVIDERS.md](docs/PROVIDERS.md#the-encoders-fail-loudly)). Encoders return messages and tool definitions, never whole
+  requests, so request-level fields stay with the host.
+- **Loop options.** Extend the loop with an optional hook or flag whose
+  absence leaves the journal as it was
+  ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants)) and which journals what
+  was decided.
+- **Derived views.** Raise a projection's `version` when its state changes
+  shape or meaning, so saved copies are rebuilt.
 
-Do not add provider-specific fields to canonical messages unless the semantics
-are genuinely shared. Use a provider adapter and a `provider` block or artifact
-reference instead.
+[AGENTS.md](AGENTS.md) turns these into steps.
 
-Provider encoders must either encode a block or throw. Silent omission creates
-a false transcript and is never an acceptable compatibility strategy. The
-same holds for prompt-cache hints: an encoder that cannot express a requested
-breakpoint throws, and without a `cache` option its output is unchanged.
-Encoders return messages and tool definitions, never whole requests, so
-request-level cache fields stay with the host.
+## What is out of scope
 
-Extend the loop the same way as the protocol: by an optional hook or flag
-whose absence leaves the event sequence unchanged, and which journals what
-was decided rather than deciding it.
-
-## Non-goals
-
-- A prescribed durable DAG scheduler or workflow language
-- A prescribed queue, lock service, database, or cloud
-- Credential vaults
-- Approval UX
-- Permission rules, modes, or classifiers. The loop has an authorization hook
-  and journals each decision; it holds no policy and delivers no request.
-- Price tables, currencies, or quotas. The loop has a budget stop; the host
-  prices the calls a provider did not.
-- Cache-key, keep-alive, or cache-lifetime strategy. The encoders place the
-  cache breakpoints they are asked for and telemetry reports cache health;
-  the kernel sends no requests.
-- Checks, judges, datasets, or benchmarks. The kernel defines the events that
-  record their verdicts.
-- Capturing environments or diffing workspaces. The kernel defines the events
-  that record them.
-- Importers for other tools' transcripts, or exporters that need a dependency
-- Provider SDK lifecycle
-- Prompt management
-- Retrieval/vector databases
-- Framework-specific dependency injection
-
-Those systems can consume the kernel’s events and implement its interfaces.
-[docs/SCOPE.md](docs/SCOPE.md) lists where each concern lives.
+[docs/SCOPE.md](docs/SCOPE.md) is the single list of what the kernel leaves
+to the host and to other libraries, with the test for where a change
+belongs.

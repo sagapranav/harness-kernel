@@ -1,10 +1,15 @@
 // Run with:
 //   npm install && npm run build && node dist/examples/basic-agent.js
+//
+// The smallest complete harness: one session, one tool, and a model invoker
+// and an action executor written out by hand, so every field the loop needs
+// from each is visible. The model asks for the tool once and then answers.
+// The program prints the loop's outcome and the context computed from the
+// journal.
 import {
-  MemoryJournalStore,
-  MemorySessionCatalog,
   SessionManager,
   createId,
+  createMemoryStorage,
   messageEvent,
   nowIso,
   runAgentLoop,
@@ -13,12 +18,22 @@ import {
   type ModelInvoker,
 } from "@sagapranav/harness-kernel";
 
-const journal = new MemoryJournalStore();
-const sessions = new SessionManager(journal, new MemorySessionCatalog());
+// Everything the harness keeps lives behind one storage bundle. This one is
+// in memory. To keep sessions on disk, change this line and nothing else:
+//   import { createFileStorage } from "@sagapranav/harness-kernel/node";
+//   const storage = createFileStorage("./harness-data");
+const storage = createMemoryStorage();
+const journal = storage.journal;
+const sessions = new SessionManager(storage.journal, storage.sessions);
+
 const config: ImmutableRunConfig = {
-  id: createId("config"),
+  id: "basic-agent-v1",
   version: 1,
-  createdAt: nowIso(),
+  // A config is stored once under its id and compared whole, so every field
+  // is a constant: a timestamp read from the clock here would make the
+  // second start against file storage a config conflict. Change the config,
+  // change the id.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "example", model: "deterministic-demo" },
   tools: [
     {

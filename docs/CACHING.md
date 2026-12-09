@@ -1,38 +1,40 @@
 # Prompt caching
 
 Providers bill a repeated prompt prefix at a fraction of the normal input
-price when it is served from their prompt cache. For an agent loop, where
-every turn resends the whole conversation, this is most of the input bill.
+price when they serve it from their prompt cache. An agent loop resends the
+whole conversation on every turn, so cached input is most of the input bill.
 
-The kernel does three things for prompt caching and deliberately stops there:
+The kernel does three things for prompt caching:
 
-1. It **records** cache usage exactly as each provider reports it, and gives
-   one helper that reads those records the same way for every provider.
-2. It lets the outbound encoders **place cache breakpoints** on request.
-3. It **folds cache health** for a session into the telemetry projection.
+1. It records cache usage exactly as each provider reports it, and gives one
+   helper that reads those records the same way for every provider.
+2. Its encoders place cache breakpoints when the host asks for them.
+3. It adds up cache figures for a session in the telemetry summary.
 
-It does not decide when caching is worth it, keep caches warm, compute prices,
-or send any request. Those stay with the host; see
-[What stays the host's job](#what-stays-the-hosts-job).
+The kernel sends no requests, so cache keys, keep-alive, and the choice of
+lifetime are the host's; see
+[What a cache hit needs from the host](#what-a-cache-hit-needs-from-the-host).
 
 ## Usage fields
 
-`ModelTelemetry.usage` is a `TokenUsage`:
+Every model call's token counts are journaled as `telemetry.usage` on its
+`model.call.completed` event ([EVENTS.md](EVENTS.md#modelcallcompleted)).
+`usage` is a `TokenUsage`:
 
-| Field              | Meaning                                                                     |
-| ------------------ | --------------------------------------------------------------------------- |
-| `inputTokens`      | Input tokens exactly as the provider reported them (see the next table)     |
-| `outputTokens`     | Output tokens, including reasoning                                          |
-| `cacheReadTokens`  | Tokens served from the prompt cache                                         |
-| `cacheWriteTokens` | Total tokens written to the prompt cache, across every lifetime             |
-| `reasoningTokens`  | Reasoning tokens, a subset of `outputTokens`                                |
-| `cacheWrites`      | Optional. Cache writes split by lifetime: `[{ ttl: "5m", tokens: 148 }, …]` |
-| `inputAccounting`  | Optional. Set by custom adapters to declare what `inputTokens` contains     |
+| Field              | Type                             | Meaning                                                              |
+| ------------------ | -------------------------------- | -------------------------------------------------------------------- |
+| `inputTokens`      | `number`                         | Input tokens exactly as the provider reported them (next section)    |
+| `outputTokens`     | `number`                         | Output tokens, including reasoning                                   |
+| `cacheReadTokens`  | `number`, optional               | Tokens served from the prompt cache                                  |
+| `cacheWriteTokens` | `number`, optional               | Tokens written to the prompt cache, across every lifetime            |
+| `reasoningTokens`  | `number`, optional               | Reasoning tokens, a subset of `outputTokens`                         |
+| `cacheWrites`      | `{ ttl, tokens }[]`, optional    | Cache writes split by lifetime, such as `{ ttl: "5m", tokens: 148 }` |
+| `inputAccounting`  | `InputTokenAccounting`, optional | Set by a custom adapter to declare what `inputTokens` contains       |
 
-### What `inputTokens` means after each normalizer
+### What `inputTokens` means per provider
 
 Providers disagree on whether the input count includes cached tokens. The
-normalizers do not paper over this: each field keeps the provider's value.
+normalizers keep each provider's own value.
 
 | Normalizer                   | `telemetry.provider` | `inputTokens` comes from | Includes cache reads and writes? | Accounting        |
 | ---------------------------- | -------------------- | ------------------------ | -------------------------------- | ----------------- |
@@ -40,252 +42,227 @@ normalizers do not paper over this: each field keeps the provider's value.
 | `fromOpenAIChatCompletion()` | `openai-chat`        | `usage.prompt_tokens`    | Yes                              | `cache_inclusive` |
 | `fromAnthropicMessage()`     | `anthropic`          | `usage.input_tokens`     | No                               | `cache_exclusive` |
 
-- **OpenAI style (`cache_inclusive`).** `inputTokens` is the whole prompt.
-  `cacheReadTokens` (`…_tokens_details.cached_tokens`) and `cacheWriteTokens`
-  (`…_tokens_details.cache_write_tokens`) are subsets of it. OpenRouter
-  documents this one usage shape for the models it routes, and describes
-  `cache_write_tokens` as "prompt tokens written to the cache"; the kernel
-  relies on that wording to treat writes as part of `prompt_tokens`.
-- **Anthropic style (`cache_exclusive`).** `inputTokens` is only the tokens
-  after the last cache breakpoint. `cacheReadTokens`
-  (`cache_read_input_tokens`) and `cacheWriteTokens`
-  (`cache_creation_input_tokens`) are separate, and the whole prompt is the
-  sum of all three.
+- **`cache_inclusive` (OpenAI, OpenRouter).** `inputTokens` is the whole
+  prompt. `cacheReadTokens` (`cached_tokens`) and `cacheWriteTokens`
+  (`cache_write_tokens`), both from the provider's `..._tokens_details`
+  object, are subsets of it. OpenRouter documents this one usage shape for
+  the models it routes and describes `cache_write_tokens` as "prompt tokens
+  written to the cache"; the kernel relies on that wording to treat writes as
+  part of `prompt_tokens`.
+- **`cache_exclusive` (Anthropic).** `inputTokens` is only the tokens after
+  the last cache breakpoint. `cacheReadTokens` (`cache_read_input_tokens`)
+  and `cacheWriteTokens` (`cache_creation_input_tokens`) are separate, and
+  the whole prompt is the sum of all three.
 
-So the same request, a 10,000-token prompt with 7,000 tokens read from cache
-and 2,000 written, is recorded as `inputTokens: 10000` through OpenRouter and
-`inputTokens: 1000` through the Anthropic API. Never add or subtract cache
-counters by hand; use `cacheUsage()`.
+One request, a 10,000-token prompt with 7,000 tokens read from cache and
+2,000 written, is therefore recorded as `inputTokens: 10000` through
+OpenRouter and `inputTokens: 1000` through the Anthropic API. Never add or
+subtract cache counters by hand; use `cacheUsage()`.
 
-Two details of the existing normalizers that readers should know:
+Two details of the normalizers:
 
 - The OpenAI normalizers always write `cacheReadTokens`, `cacheWriteTokens`,
   and `reasoningTokens`, using `0` when the provider sent nothing. The
   Anthropic normalizer omits a counter that is zero. An absent counter
   therefore means "zero or not reported".
 - `cacheWrites` is filled only from Anthropic's `usage.cache_creation` object
-  (`ephemeral_5m_input_tokens` → `"5m"`, `ephemeral_1h_input_tokens` →
-  `"1h"`; any other `ephemeral_<ttl>_input_tokens` key keeps its `<ttl>`).
-  Lifetimes that wrote nothing are left out. Absent `cacheWrites` means the
-  provider did not report the split, not that nothing was written. Its
-  entries sum to `cacheWriteTokens`. OpenRouter does not report the split.
+  (`ephemeral_5m_input_tokens` becomes `"5m"`, `ephemeral_1h_input_tokens`
+  becomes `"1h"`, and any other `ephemeral_<ttl>_input_tokens` key keeps its
+  `<ttl>`). Lifetimes that wrote nothing are left out, and the entries sum to
+  `cacheWriteTokens`. An absent `cacheWrites` means the provider did not
+  report the split, not that nothing was written. OpenRouter does not report
+  it.
 
 ### One reading for every provider
 
-```ts
-import { cacheUsage, telemetryCacheUsage } from "@sagapranav/harness-kernel";
+`cacheUsage()` breaks one call's input into three parts that mean the same
+thing under either accounting:
 
-cacheUsage(telemetry.usage, "cache_inclusive");
+```ts
+import { cacheUsage, type TokenUsage } from "@sagapranav/harness-kernel";
+
+// The request above, as OpenRouter reports it.
+const usage: TokenUsage = {
+  inputTokens: 10_000,
+  outputTokens: 400,
+  cacheReadTokens: 7_000,
+  cacheWriteTokens: 2_000,
+};
+
+console.log(cacheUsage(usage, "cache_inclusive"));
 // {
-//   uncachedInputTokens: 1000,  // neither read from nor written to the cache
+//   uncachedInputTokens: 1000, // neither read from nor written to the cache
 //   cacheReadTokens: 7000,
 //   cacheWriteTokens: 2000,
-//   totalInputTokens: 10000,    // the whole prompt the model processed
-//   hitRatio: 0.7,              // cacheReadTokens / totalInputTokens
+//   totalInputTokens: 10000, // the whole prompt the model processed
+//   hitRatio: 0.7, // cacheReadTokens / totalInputTokens
 // }
 ```
 
 | Accounting        | `uncachedInputTokens`        | `totalInputTokens`           |
 | ----------------- | ---------------------------- | ---------------------------- |
-| `cache_inclusive` | `inputTokens − read − write` | `inputTokens`                |
+| `cache_inclusive` | `inputTokens - read - write` | `inputTokens`                |
 | `cache_exclusive` | `inputTokens`                | `inputTokens + read + write` |
 
 The three parts are disjoint and sum to `totalInputTokens`. `hitRatio` is
-`null` when there was no input at all.
+`null` when there was no input.
 
-`cacheUsage()` returns `null` instead of a guess when the usage is not a set
-of non-negative integers, or when `cache_inclusive` usage reports more cache
-tokens than input tokens (the figures contradict the accounting). An
-accounting other than the two names throws a `TypeError`.
+`cacheUsage()` returns `null` when the usage is not a set of non-negative
+integers, or when `cache_inclusive` usage reports more cache tokens than
+input tokens: the figures contradict the accounting, and the kernel does not
+guess. An accounting other than the two names throws a `TypeError`.
 
-`telemetryCacheUsage(telemetry)` picks the accounting from recorded
-telemetry with `inputTokenAccounting(telemetry)`:
+`telemetryCacheUsage(telemetry)` does the same for journaled telemetry. It
+picks the accounting with `inputTokenAccounting(telemetry)`:
 
 1. `usage.inputAccounting`, when the adapter declared it;
-2. otherwise the built-in normalizer named by `telemetry.provider`
-   (`openai`, `openai-chat`, `anthropic`);
-3. otherwise `null`. The kernel does not infer a convention from a provider
+2. otherwise the built-in normalizer named by `telemetry.provider` (`openai`,
+   `openai-chat`, `anthropic`);
+3. otherwise `null`. The kernel does not infer an accounting from a provider
    name it does not know.
 
 A call that reports no cache tokens reads the same under either accounting,
-so `telemetryCacheUsage()` still resolves it for an unknown provider. This
-covers the zero-usage telemetry the loop journals for a thrown model call,
-which carries the config's provider name.
+so `telemetryCacheUsage()` resolves it for any provider name. That covers the
+zero-usage telemetry the loop journals for a model call that threw.
 
-**Writing your own adapter?** Set `usage.inputAccounting` to
+If you write your own adapter, set `usage.inputAccounting` to
 `"cache_inclusive"` or `"cache_exclusive"` in the telemetry you return, or
 use one of the built-in provider names. Otherwise calls that report cache
-tokens are counted as unattributed.
+tokens are left out of the cache figures as unattributed.
 
-### Where the raw figure is still used
+### Where the reported figure is used as it is
 
-Two readers take `inputTokens` as reported, without `cacheUsage()`:
+Two readers take `inputTokens` as reported, without `cacheUsage()`.
 
-- The loop's token budget (`budget.maxTokens`, see
-  [GUARDS.md](GUARDS.md#tokens-and-prompt-caching)) sums
-  `inputTokens + outputTokens`. Cached tokens count toward it under
-  `cache_inclusive` telemetry and do not under `cache_exclusive` telemetry.
-  It bounds reported tokens, not prompt size. Bound cost with
-  `budget.maxCostUsd` when caching matters.
-- The telemetry projection's top-level `inputTokens` is the same raw sum;
-  see [Cache health](#cache-health) for the figure to use instead.
+The telemetry summary's top-level `inputTokens` is the plain sum
+([TELEMETRY.md](TELEMETRY.md#summary-fields)).
 
-## Cache health
+The budget's token bound, `budget.maxTokens` ([GUARDS.md](GUARDS.md)), sums
+`inputTokens + outputTokens` and does not read the cache counters. It bounds
+reported tokens, not prompt size and not spend:
 
-`telemetryProjection` has a `cache` section built on
-`telemetryCacheUsage()`:
+- Under `cache_inclusive` telemetry, cached tokens count toward the bound.
+  Under `cache_exclusive` telemetry only the uncached remainder does, so a
+  well-cached session uses its token allowance far more slowly than its
+  prompts grow.
+- A session that switches provider partway sums two different quantities.
+- `budget.exceeded.usage.tokens` and `measureBudgetUsage().tokens` are this
+  same sum. Under `scope: "session"` they equal the summary's
+  `inputTokens + outputTokens`, except that the budget also counts the tokens
+  of a rejected response ([TELEMETRY.md](TELEMETRY.md#the-budget-measures-the-same-way)).
+- A model call lost to a crash has no telemetry and adds no tokens.
 
-| Field                   | Meaning                                                                                          |
-| ----------------------- | ------------------------------------------------------------------------------------------------ |
-| `attributedCalls`       | Model calls included in the figures below                                                        |
-| `unattributedCalls`     | Calls with cache tokens whose accounting was unknown or contradictory; excluded                  |
-| `uncachedInputTokens`   | Input tokens neither read from nor written to the cache                                          |
-| `cacheReadTokens`       | Tokens served from the cache                                                                     |
-| `cacheWriteTokens`      | Tokens written to the cache                                                                      |
-| `totalInputTokens`      | Whole-prompt tokens across attributed calls                                                      |
-| `hitRatio`              | `cacheReadTokens / totalInputTokens`; `null` with no input                                       |
-| `callsWithCacheRead`    | Attributed calls that read at least one cached token                                             |
-| `callsWithCacheWrite`   | Attributed calls that wrote at least one token                                                   |
-| `cacheWriteTokensByTtl` | Writes by lifetime, e.g. `{ "5m": 80, "1h": 900 }`, for attributed calls that reported the split |
-
-The older top-level sums (`inputTokens`, `cacheReadTokens`,
-`cacheWriteTokens`) keep their meaning: raw sums of what each provider
-reported. Across providers, top-level `inputTokens` is not a prompt size; use
-`cache.totalInputTokens`.
-
-The version moved from 1 to 2 because the state gained this section, and
-from 2 to 3 when its cost figures changed meaning (see
-[Cost figures](#cost-figures)). Projection snapshots are keyed by version,
-so a stored view of an earlier version is rebuilt from the journal rather
-than extended with figures that would miss or misread earlier calls.
-
-### Reading it
-
-```ts
-const { cache } = foldProjection(sessionId, events, telemetryProjection).state;
-```
-
-- **Healthy loop.** The first call writes (`hitRatio` near 0) and every later
-  call reads most of its prompt, so over a session `hitRatio` climbs toward
-  the share of each prompt that is earlier history.
-- **Writes on every call, almost no reads** (`callsWithCacheWrite` close to
-  `attributedCalls`, `callsWithCacheRead` near 0). The prefix changes between
-  requests: a timestamp or request ID in the system prompt, reordered tools,
-  a rewritten earlier message, or calls spaced further apart than the cache
-  lifetime. You pay the write premium and never collect.
-- **No reads and no writes.** No breakpoints were sent, or the prompt is
-  below the model's minimum cacheable length.
-- **A drop after a `context.compacted` event** is expected: compaction
-  replaces the prefix, so the next call writes a new one.
-- **`unattributedCalls > 0`.** An adapter reported cache tokens without a
-  known accounting. Fix the adapter; the figures exclude those calls.
-
-Cache health says that a prefix stopped being reused. To find out which part
-of the request changed, run the loop with `fingerprintContext: true`: each
-`model.call.started` event then names the first layer (tools, system, or
-history) that differs from the previous call. See
-[GUARDS.md](GUARDS.md#4-context-fingerprint).
+To bound what a session costs, use `budget.maxCostUsd`. A provider-reported
+`costUsd` is the provider's own figure, and a `priceModelCall` hook
+receives the whole telemetry, so it can price them at their own rates with
+`telemetryCacheUsage(telemetry)`. To bound whole-prompt tokens across
+providers, compute the telemetry summary, read `cache.totalInputTokens`, and
+stop the loop through its `shouldCheckpoint` option; the kernel has no option
+for that bound.
 
 ## Cache hints in the encoders
 
-Hints are opt-in. Without a `cache` option every encoder's output is
-byte-for-byte what it was before hints existed.
+A cache hint asks an encoder to place a breakpoint: the provider caches the
+prompt up to that point. Hints are opt-in. Without a `cache` option an
+encoder places none.
 
-```ts
-type CacheTtl = "short" | "long";
+`CacheHints` has three optional keys, each `"short"` or `"long"`:
 
-interface CacheHints {
-  tools?: CacheTtl; // breakpoint on the last tool definition
-  system?: CacheTtl; // breakpoint at the end of the system prompt
-  tail?: CacheTtl; // moving breakpoint on the last cacheable message block
-}
-```
+| Hint     | Places a breakpoint on                                                       |
+| -------- | ---------------------------------------------------------------------------- |
+| `tools`  | The last tool definition, which caches every tool                            |
+| `system` | The end of the system prompt                                                 |
+| `tail`   | The last cacheable block of the message list; it moves forward every request |
 
-`"short"` is the provider default lifetime (five minutes on Anthropic) and
+`"short"` is the provider's default lifetime (five minutes on Anthropic) and
 encodes as `{ "type": "ephemeral" }`. `"long"` is the one-hour lifetime and
-encodes as `{ "type": "ephemeral", "ttl": "1h" }`. `cacheControl(ttl)` returns
-the same value for hosts that need it elsewhere in a request.
+encodes as `{ "type": "ephemeral", "ttl": "1h" }`. `cacheControl(ttl)`
+returns the same value for a host that needs it elsewhere in a request.
 
-Pass **the same hints object** to the tool encoder and the message encoder of
-one request: to both `toAnthropicTools()` and `toAnthropicInput()`, or to both
-`toOpenAIChatTools()` and `toOpenAIChatInput()`. The two calls are separate
-pure functions and cannot see each other. The message encoder learns that a
-tools breakpoint exists, and what its lifetime is, only from `cache.tools` in
-the object it receives. Give `tools` to the tool encoder alone and the message
-encoder will neither count that breakpoint nor check the lifetimes after it.
+Pass the same hints object to the tool encoder and the message encoder of one
+request: to both `toAnthropicTools()` and `toAnthropicInput()`, or to both
+`toOpenAIChatTools()` and `toOpenAIChatInput()`. The two are separate pure
+functions. The message encoder learns that a tools breakpoint exists, and
+its lifetime, only from `cache.tools` in the object it receives.
 
-A key other than `tools`, `system`, or `tail`, or a lifetime other than
-`"short"` or `"long"`, throws a `TypeError`.
+Two rules hold for every encoder, and each violation throws a `TypeError`:
+
+- The only keys are `tools`, `system`, and `tail`, and the only lifetimes
+  are `"short"` and `"long"`.
+- Longer lifetimes come first. Providers build the cached prefix in the order
+  tools, system, messages, and a one-hour breakpoint may not follow a
+  five-minute one. `{ system: "short", tail: "long" }` is rejected.
 
 ### Anthropic
 
 ```ts
-const cache = { tools: "long", system: "long", tail: "short" } as const;
+import {
+  toAnthropicInput,
+  toAnthropicTools,
+  type CacheHints,
+  type CanonicalMessage,
+  type ToolDefinition,
+} from "@sagapranav/harness-kernel";
 
-const { system, messages } = toAnthropicInput(
-  [systemMessage, ...context.messages],
-  { cache },
-);
-const body = {
-  model: config.provider.model,
-  max_tokens: config.maxOutputTokens,
-  tools: toAnthropicTools(config.tools, { cache }),
-  system,
-  messages,
-};
+const cache: CacheHints = { tools: "long", system: "long", tail: "short" };
+
+/**
+ * The cacheable parts of an Anthropic Messages request. `messages` is the
+ * system prompt as a `system`-role message, then `request.context.messages`.
+ */
+export function anthropicParts(
+  tools: ToolDefinition[],
+  messages: CanonicalMessage[],
+) {
+  return {
+    tools: toAnthropicTools(tools, { cache }),
+    ...toAnthropicInput(messages, { cache }),
+  };
+}
 ```
 
 - **`system`.** The encoded system prompt becomes a one-element block array,
-  `[{ type: "text", text, cache_control }]`, instead of a string. The text is
-  unchanged. The system prompt must reach the encoder as a `system`-role
-  canonical message; a host that keeps `config.systemPrompt` outside the
-  message list prepends it as one, as above.
+  `[{ type: "text", text, cache_control }]`, in place of a string. The text
+  is the same. The system prompt must reach the encoder as a `system`-role
+  message. It is not in `context.messages`, so the host prepends it
+  ([PROVIDERS.md](PROVIDERS.md) shows a complete `ModelInvoker`).
 - **`tail`.** `cache_control` goes on the last block of the last message that
   may carry it. Each request therefore reads the prefix the previous request
   wrote and writes a slightly longer one.
 - **`tools`.** `toAnthropicTools(tools, { cache })` emits
   `{ name, description, input_schema }` for each tool, in the order given,
-  with `cache_control` on the last one. That caches every tool definition.
-  Without `cache` it is a plain tool encoder.
+  with `cache_control` on the last one. Without `cache` it is a plain tool
+  encoder.
 
-Rules the encoders enforce, all from Anthropic's documentation:
+`toAnthropicInput()` also enforces Anthropic's documented rules on the whole
+sequence the provider will see: the `tools` hint, the system breakpoint,
+then every marked block in order, including a block that arrived with its
+own `cache_control` (carried in `providerMetadata.raw`).
 
-- **Longer lifetimes come first.** The cached prefix is built in the order
-  tools, system, messages, and a one-hour breakpoint may not follow a
-  five-minute one. `{ system: "short", tail: "long" }` throws a `TypeError`
-  from every encoder that receives it. The message encoder also checks the
-  whole sequence the provider will see: the `tools` hint, the system
-  breakpoint, then every marked block in order, including blocks that arrived
-  with their own `cache_control` (carried in `providerMetadata.raw`). A
-  one-hour tail after a block already marked for five minutes, or a
-  five-minute system hint before a block already marked for one hour, throws
-  `ProviderEncodingError`.
-- **At most four breakpoints** (`MAX_CACHE_BREAKPOINTS`), counted over that
-  same sequence. Above four it throws `ProviderEncodingError`.
-- **Never on a thinking block.** `thinking` and `redacted_thinking` blocks
-  cannot carry `cache_control`, and empty text blocks cannot be cached. The
-  tail search walks backward past them, and past provider-native blocks the
-  kernel does not know to be cacheable, to the nearest `text`, `image`,
-  `document`, `tool_use`, or `tool_result` block. Signed thinking is still
-  echoed verbatim.
-- **A hint with nothing to mark places nothing.** No system message, an empty
-  tool list, or no cacheable block means no breakpoint, the same way
-  Anthropic's automatic caching skips. Cache health shows the result.
-- **Existing markers.** A tail block already marked with the same
-  `cache_control` is left alone; a different one throws.
-- **Canonical input is never mutated**, and no encoder reorders tools. Tool
-  order comes from the immutable config, so it is already stable.
+| Rule                                                     | What the encoder does                                                         |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Longer lifetimes first, across the sequence              | Throws `ProviderEncodingError` when a one-hour mark follows a five-minute one |
+| At most four breakpoints (`MAX_CACHE_BREAKPOINTS`)       | Throws `ProviderEncodingError` above four                                     |
+| No breakpoint on a thinking block or an empty text block | Walks the tail backward to the nearest cacheable block                        |
+| A hint with nothing to mark                              | Places nothing: no system message, no tools, or no cacheable block            |
+| A tail block that is already marked                      | Leaves an identical mark alone; throws on a different one                     |
 
-With cache hints `toAnthropicInput()` is typed as returning
-`AnthropicCachedInput` (`system?: string | AnthropicSystemBlock[]`); without
-them it still returns `AnthropicInput` (`system?: string`).
+The cacheable block types are `text`, `image`, `document`, `tool_use`, and
+`tool_result`. The tail search also walks past provider-native blocks the
+kernel does not know to be cacheable. Signed thinking is echoed
+unchanged. No encoder mutates its input or reorders tools; tool order comes
+from the config.
+
+With cache hints `toAnthropicInput()` returns `AnthropicCachedInput`
+(`system?: string | AnthropicSystemBlock[]`); without them it returns
+`AnthropicInput` (`system?: string`).
 
 ### OpenRouter and other OpenAI-compatible endpoints
 
 `toOpenAIChatInput(messages, { cache })` and
-`toOpenAIChatTools(tools, { cache })` emit the Anthropic-style `cache_control`
-that OpenRouter accepts on Chat Completions text content parts and tool
-definitions:
+`toOpenAIChatTools(tools, { cache })` emit the Anthropic-style
+`cache_control` that OpenRouter accepts on Chat Completions text parts and
+tool definitions:
 
 ```json
 [
@@ -319,119 +296,95 @@ definitions:
 - **`tail`** marks the last message that has text, walking backward past
   messages with none (an assistant turn that is only tool calls has
   `content: null`). A message whose content was a string is rewritten to the
-  content-part form, because the marker lives on a text part. Other messages
-  keep their string form. The marker goes on the message's last text part,
-  so content parts after it are outside that breakpoint. That matters for a
-  user message that ends in an image, including the one
-  `toolResultImages: "relay"` builds: its last text part is the label of its
-  last image, and that image is cached only from the next request on.
+  content-part form, because the mark sits on a text part. Other messages
+  keep their string form.
+- The mark goes on the message's last text part, so content parts after it
+  are outside that breakpoint. This matters for a user message that ends in
+  an image, including the one `toolResultImages: "relay"` builds: its last
+  text part is the label of its last image, and that image is cached only
+  from the next request on.
 - **`tools`** adds `cache_control` beside `function` on the last tool.
-- The same lifetime-order rule applies. When both hints land on one message,
-  it keeps the system breakpoint.
+- When both hints land on one message, it keeps the system breakpoint.
 
-OpenRouter converts these markers for the provider that serves the request.
+OpenRouter converts these marks for the provider that serves the request.
 Its documentation notes that lifetimes are not translated between provider
 families, and that a provider with implicit caching (OpenAI, Gemini 2.5,
-DeepSeek) needs no markers at all. Send hints only to endpoints documented to
-accept `cache_control`; a strict OpenAI-compatible server may reject the
-unknown field.
+DeepSeek) needs no marks. Send hints only to endpoints documented to accept
+`cache_control`; a strict OpenAI-compatible server may reject the unknown
+field.
 
-`toOpenAIInput()` (Responses API) throws a `TypeError` if given a `cache`
-option. OpenRouter documents that per-block `cache_control` is not exposed
-through the Responses API, and the kernel does not silently ignore a hint.
+`toOpenAIInput()` (Responses API) throws a `TypeError` when given a `cache`
+option. OpenRouter documents that per-block `cache_control` is not available
+through the Responses API, and an encoder that cannot express a hint throws
+instead of dropping it.
 
-## What stays the host's job
+## Cache health
 
-- **Request-level cache fields.** The encoders return messages and tools, not
-  requests. Top-level automatic caching (`cache_control` on the request body,
-  for which `cacheControl()` gives the value), OpenAI's `prompt_cache_key`
-  and `prompt_cache_options`, and OpenRouter's `session_id` for sticky
-  provider routing all belong in the request the host builds. A stable
-  `session_id` or cache key per kernel session is a good default.
-- **Choosing whether and how long to cache.** A one-hour write costs more than
-  a five-minute one. Whether a session will be idle longer than five minutes
+The telemetry summary has a `cache` section built on `telemetryCacheUsage()`.
+Its fields are listed in [TELEMETRY.md](TELEMETRY.md#summary-fields).
+
+```ts
+import {
+  foldProjection,
+  telemetryProjection,
+  type CacheHealthSummary,
+  type JournalEvent,
+} from "@sagapranav/harness-kernel";
+
+export function cacheHealth(
+  sessionId: string,
+  events: JournalEvent[],
+): CacheHealthSummary {
+  return foldProjection(sessionId, events, telemetryProjection).state.cache;
+}
+```
+
+| What you see                                            | What it means                                                                |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `hitRatio` near 0 on the first call, then climbing      | Healthy: the first call writes, later calls read most of the prompt          |
+| `callsWithCacheWrite` near `attributedCalls`, few reads | The prefix changes between requests, or calls outlast the lifetime           |
+| No reads and no writes                                  | No breakpoints were sent, or the prompt is below the cacheable minimum       |
+| A drop after a `context.compacted` event                | Expected: compaction replaces the prefix, so the next call writes a new one  |
+| `unattributedCalls` above 0                             | An adapter reported cache tokens without a known accounting; fix the adapter |
+
+Common causes of a changing prefix are a timestamp or request ID in the
+system prompt, reordered tools, and a rewritten earlier message. In that
+state the session pays the write premium on every call and never reads.
+
+Cache health says that a prefix stopped being reused. To find which part of
+the request changed, run the loop with `fingerprintContext: true`
+([TELEMETRY.md](TELEMETRY.md#context-fingerprint)).
+
+## What a cache hit needs from the host
+
+- **Request-level cache fields.** The encoders return messages and tools,
+  not requests. Top-level automatic caching (`cache_control` on the request
+  body, for which `cacheControl()` gives the value), OpenAI's
+  `prompt_cache_key` and `prompt_cache_options`, and OpenRouter's
+  `session_id` for sticky provider routing all belong in the request the
+  host builds. A stable `session_id` or cache key per session is a good
+  default.
+- **Whether and how long to cache.** A one-hour write costs more than a
+  five-minute one. Whether a session will be idle for more than five minutes
   is a scheduling fact only the host knows.
-- **Keep-alive and pre-warming.** A cache entry expires unless a request reads
-  it within its lifetime. The kernel sends no requests, so it cannot refresh
-  or pre-warm one.
+- **Keep-alive and pre-warming.** A cache entry expires unless a request
+  reads it within its lifetime.
 - **A stable prefix.** A cache hit needs an identical prefix. Keep
   timestamps, request IDs, and other per-request text out of the system
   prompt and out of earlier messages. Changing tool definitions, thinking
   settings, or the model invalidates the cache. Compaction rewrites the
-  prefix once, by design.
+  prefix once.
 - **Minimum length and lookback.** A prefix shorter than the model's minimum
   is processed uncached without an error. Anthropic also looks back only 20
   blocks from a breakpoint for an earlier write; a host that appends more
   than that between two requests needs breakpoints of its own.
 - **Concurrency.** A cache entry becomes readable only after the first
-  response starts. Parallel children that share a prefix all pay the write
-  unless the host staggers them.
-- **Cost.** The kernel records token counts and the provider-reported
-  `costUsd` when there is one. It holds no price table. What the telemetry
-  projection can and cannot say about cost is in
-  [Cost figures](#cost-figures).
+  response starts. Parallel child sessions that share a prefix all pay the
+  write unless the host staggers them.
 
-## Cost figures
-
-`telemetryProjection` (version 3) has three cost figures. They read the
-journal the way the loop's budget does, so the two never disagree about
-which calls have a known cost:
-
-| Field                 | Meaning                                                                                |
-| --------------------- | -------------------------------------------------------------------------------------- |
-| `costUsd`             | Sum of the cost figures that were journaled                                            |
-| `unpricedModelCalls`  | Model calls that may have been billed and whose cost is not in `costUsd`               |
-| `thrownModelCalls`    | Model invocations that threw. No response arrived, so there is nothing to price        |
-| `lastModelCallThrown` | Fold bookkeeping, not a metric: whether the latest completion is in `thrownModelCalls` |
-
-Each journal event moves them as follows.
-
-| Journal event                                                                                    | `costUsd` | `unpricedModelCalls` | `thrownModelCalls` |
-| ------------------------------------------------------------------------------------------------ | --------- | -------------------- | ------------------ |
-| `model.call.completed`, no `error`, `telemetry.costUsd` present                                  | adds it   |                      |                    |
-| `model.call.completed`, no `error`, no `telemetry.costUsd`                                       |           | +1                   |                    |
-| `model.call.completed` with `error` and no `responseTelemetry`: the invocation threw             |           |                      | +1                 |
-| `model.protocol.error` right after such an event: a response did arrive and was rejected         |           | +1                   | -1                 |
-| `model.call.completed` with `error` and `responseTelemetry` that has a `costUsd`                 | adds it   |                      |                    |
-| `model.call.completed` with `error` and `responseTelemetry` that is `null` or has no `costUsd`   |           | +1                   |                    |
-| `model.call.interrupted` with `phase: "invoke"`: the call was lost to a crash                    |           | +1                   |                    |
-| `model.call.interrupted` with `phase: "record"`: only the message was lost; the call was counted |           |                      |                    |
-
-A cost counts only when it is a non-negative finite number. A
-`model.call.completed` event with no telemetry at all is unpriced.
-
-What follows from the table:
-
-- `costUsd` is every cost the journal can know when `unpricedModelCalls` is
-  zero, and a lower bound when it is above zero. A `costUsd` of `0` with a
-  count above zero means the cost is unknown, not that the session was free.
-- A thrown invocation never makes `costUsd` a lower bound. If your provider
-  bills for requests that fail in transit, `thrownModelCalls` is the number
-  of calls to account for outside the kernel.
-- For the whole journal and with no pricing hook,
-  `unpricedModelCalls === measureBudgetUsage(events).unpriced.length` and
-  `costUsd === measureBudgetUsage(events).costUsd`, at every point of the
-  journal, crash windows included. `test/loop-guards.test.ts` pins this.
-
-Where the budget can still say something different, by design:
-
-- **Pricing hooks.** The projection has no price list. With `priceModelCall`
-  or `priceInterruptedCall`, `measureBudgetUsage()` prices calls the
-  projection lists as unpriced, and its `costUsd` is then higher.
-- **Scope.** The projection folds the whole journal. A budget with
-  `scope: "run"` counts only the current run.
-- **Tokens.** For a rejected response the budget counts the tokens in
-  `responseTelemetry`, while the projection's token sums read the zero
-  placeholder in `telemetry`
-  ([GUARDS.md](GUARDS.md#tokens-and-prompt-caching)).
-
-`modelCalls` and `stopReasons` are unchanged: they count every
-`model.call.completed` event that has telemetry, thrown attempts included.
-
-Before version 3, `unpricedModelCalls` counted every `model.call.completed`
-with no `costUsd`. That included thrown attempts, which the budget treats as
-free, and left out calls lost to a crash, which it does not, and `costUsd`
-left out the cost of a rejected response.
+The kernel records token counts and the provider-reported `costUsd` when
+there is one; what the summary can say about cost is in
+[TELEMETRY.md](TELEMETRY.md#cost).
 
 ## Sources
 

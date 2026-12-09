@@ -344,7 +344,7 @@ test("telemetry projection folds session cache health across providers", async (
   const events = await journal.read("cache-session");
   const summary = foldProjection("cache-session", events, telemetryProjection);
 
-  assert.equal(summary.version, 3);
+  assert.equal(summary.version, 4);
   // Existing sums keep their raw, provider-reported meaning.
   assert.equal(summary.state.modelCalls, 5);
   assert.equal(summary.state.inputTokens, 1080);
@@ -679,7 +679,10 @@ test("the tail breakpoint never lands on a thinking block or empty text", () => 
     [
       message("u1", "user", [{ type: "text", text: "Go." }]),
       thinking,
-      message("a2", "assistant", [{ type: "text", text: "" }]),
+      // An empty text block that is still sent. An assistant message of
+      // nothing but empty text is left out by the encoder since 0.3.2, so
+      // the block is a user's here.
+      message("u2", "user", [{ type: "text", text: "" }]),
     ],
     { cache: { tail: "long" } },
   );

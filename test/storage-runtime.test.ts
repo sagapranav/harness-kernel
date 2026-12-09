@@ -17,33 +17,18 @@ import {
   compareSessionOrder,
   createMemoryStorage,
   DEFAULT_SESSION_PAGE_SIZE,
-  defaultRuntime,
   fromAnthropicMessage,
   MemorySessionCatalog,
   selectSessionPage,
   SessionManager,
   type ImmutableRunConfig,
-  type RuntimeServices,
   type SessionCatalog,
   type SessionDescriptor,
 } from "../src/index.js";
+import { fixedRuntime } from "../src/testing.js";
 import { createFileStorage, FileSessionCatalog } from "../src/node.js";
 
-function deterministicRuntime(): RuntimeServices {
-  let next = 0;
-  return {
-    createId(prefix) {
-      next += 1;
-      return `${prefix ?? "id"}_${next}`;
-    },
-    nowIso() {
-      return "2026-01-01T00:00:00.000Z";
-    },
-    sha256(value) {
-      return defaultRuntime.sha256(value);
-    },
-  };
-}
+const deterministicRuntime = fixedRuntime;
 
 test("memory and filesystem bundles satisfy reusable storage conformance", async () => {
   const memory = await checkHarnessStorage(

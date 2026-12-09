@@ -1,6 +1,6 @@
 {
   "name": "@sagapranav/harness-kernel",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Provider-neutral, append-only primitives for building durable agent harnesses.",
   "type": "module",
   "license": "MIT",
@@ -28,6 +28,10 @@
     "./conformance": {
       "types": "./dist/src/conformance.d.ts",
       "import": "./dist/src/conformance.js"
+    },
+    "./events": {
+      "types": "./dist/src/events.d.ts",
+      "import": "./dist/src/events.js"
     },
     "./execution": {
       "types": "./dist/src/execution.d.ts",
@@ -68,6 +72,14 @@
     "./telemetry": {
       "types": "./dist/src/telemetry.d.ts",
       "import": "./dist/src/telemetry.js"
+    },
+    "./testing": {
+      "types": "./dist/src/testing.d.ts",
+      "import": "./dist/src/testing.js"
+    },
+    "./version": {
+      "types": "./dist/src/version.d.ts",
+      "import": "./dist/src/version.js"
     },
     "./work": {
       "types": "./dist/src/work.d.ts",
@@ -112,7 +124,9 @@
     "test": "npm run build && node --test dist/test/*.test.js",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "check": "npm run typecheck && npm test && npm run format:check",
+    "examples": "npm run build && node dist/examples/run-all.js",
+    "docs:check": "npm run build && node scripts/check-docs.mjs",
+    "check": "npm run typecheck && npm test && node dist/examples/run-all.js && node scripts/check-docs.mjs && npm run format:check",
     "pack:check": "npm pack --dry-run --cache .npm-cache",
     "prepare": "npm run build"
   },

@@ -1,40 +1,48 @@
-# Session mailboxes and reliable handoff
+# Session mailboxes
 
-Mailboxes deliver observations between independently executing sessions. A
-parent can send a note to a child; a child can send progress, a question, or a
-final result to the parent. Both directions use the same `MailboxStore`.
+A mailbox carries messages between sessions that run independently. A parent
+can send a note to a child session. A child can send progress, a question or
+its final result to the parent. Both directions use the same `MailboxStore`.
 
-Senders write the mailbox. Only the recipient's current owner writes the
-recipient journal. A message arriving during a model call therefore does not
-change that loop's expected journal head or invalidate its in-flight response.
+The rule that makes this safe: senders write to the mailbox, and only the
+recipient's own writer appends to the recipient's journal. That writer is the
+loop call running on the recipient, or between loop calls the process that
+holds the session. A message that arrives while the recipient's model is
+answering waits in the mailbox. It does not change the journal under the
+running loop, so the loop's conditional appends keep working.
 
 ## What ships
 
-| Component                    | Responsibility                                                                     |
-| ---------------------------- | ---------------------------------------------------------------------------------- |
-| `MailboxStore`               | Portable send, lookup, ordered reads, acknowledgement, pending-recipient discovery |
-| `MemoryMailboxStore`         | Ephemeral single-instance reference adapter                                        |
-| `FileMailboxStore` (`/node`) | Durable single-instance filesystem reference adapter                               |
-| `receiveMailbox()`           | Recoverable append-before-ack delivery between loop executions                     |
-| `runAgentLoop({ mailbox })`  | Delivery through the loop's tracked writer at turn boundaries                      |
-| `waitForMailbox()`           | Bounded, cancellable wait for pending mail using storage reads                     |
-| `checkMailboxStore()`        | Reusable adapter contract checks                                                   |
+| Component                    | What it does                                                                 |
+| ---------------------------- | ---------------------------------------------------------------------------- |
+| `MailboxStore`               | The port: send, look up, read in order, acknowledge, list pending recipients |
+| `MemoryMailboxStore`         | Adapter that keeps mail in memory, for one instance                          |
+| `FileMailboxStore` (`/node`) | Adapter that keeps mail in one file, for one writing process                 |
+| `runAgentLoop({ mailbox })`  | Moves pending mail into the recipient's journal between turns                |
+| `receiveMailbox()`           | Does the same between loop calls                                             |
+| `waitForMailbox()`           | Waits, with a timeout, until a session has pending mail                      |
+| `checkMailboxStore()`        | Conformance checks for an adapter                                            |
 
-Mailbox state is operational delivery state, alongside the work queue. It is
-not a fifth required `HarnessStorage` port. Existing storage bundles and callers
-remain compatible; supply a mailbox separately. Every mailbox declares its own
-`StorageComponentProfile`.
-
-No database driver, cloud service, background daemon, or model SDK is required.
-SQLite/Postgres/remote-service implementations supply the same interface.
+The mailbox is a separate port. It is not part of the `HarnessStorage` bundle
+([STORAGE.md](STORAGE.md#ports-outside-the-bundle)); you create one and pass
+it where it is needed. Each mailbox declares its own
+`StorageComponentProfile`. An adapter for SQLite, Postgres or a remote service
+implements the same interface.
 
 ## The message contract
 
 ```ts
+import {
+  MemoryMailboxStore,
+  type MailboxMessage,
+} from "@sagapranav/harness-kernel";
+
+const mailbox = new MemoryMailboxStore();
+
 const note: MailboxMessage = {
   id: "research-42:note-1",
-  senderSessionId: parent.id,
-  recipientSessionId: child.id,
+  senderSessionId: "session-parent",
+  recipientSessionId: "session-child",
   createdAt: "2026-01-01T10:00:00.000Z",
   body: {
     type: "message",
@@ -44,39 +52,45 @@ const note: MailboxMessage = {
 await mailbox.send(note);
 ```
 
-- IDs are unique across one mailbox store. Reuse the **same complete envelope**
-  on retry, including `createdAt`, body, and metadata. Do not regenerate the
-  timestamp or message ID when retrying after an uncertain send response.
-- Identical sends return the existing record, even after delivery. A different
-  envelope under the same ID throws `MailboxConflictError`.
-- `replyToMessageId` optionally links a reply. `metadata` carries application
-  data. The store does not validate that referenced sessions/messages exist.
-- `message` bodies accept text, image, and file blocks. Images/files carry
-  ordinary artifact references. Tools, assistant output, and system instructions
-  cannot be injected as mailbox body types.
-- The recipient sees an attributed canonical **user observation**. That role
-  does not establish human authorship or grant authority. Sender identity and the
-  mailbox ID appear in a leading text block so provider encoders carry them to
-  the model, and are also retained in message metadata. The complete envelope,
-  including application-specific metadata, remains in the raw event.
-- Routing identifiers are not authentication. The application must enforce
-  send/read/delivery permissions, validate allowed parent-child relationships,
-  and prevent untrusted callers from acknowledging mail.
+- **IDs.** A message ID is unique within one mailbox store. To retry a send
+  whose response you did not get, send exactly the same message again: the
+  same ID, `createdAt`, body and metadata.
+- **Repeated sends.** Sending an identical message returns the existing
+  record, even after delivery. A different message under the same ID throws
+  `MailboxConflictError`.
+- **Optional fields.** `replyToMessageId` links a reply to an earlier message.
+  `metadata` carries your own data. The store does not check that the sessions
+  or messages you refer to exist.
+- **Body types.** A `message` body holds text, image and file blocks; images
+  and files are artifact references. A `child_result` body holds a
+  `ChildResult`. A mailbox body cannot carry a tool call, an assistant
+  message or a system instruction.
+- **What the recipient's model sees.** A user-role message. Its first text
+  block names the sender and the message ID, so every provider encoder
+  carries them to the model; the same data is in the message metadata, and
+  the whole message as sent is in the journal event. The user role does not
+  mean a human wrote it and gives the message no authority.
+- **Authentication.** Session IDs route mail. They do not prove who is
+  sending. Your host decides who may send, read and acknowledge, and checks
+  that a sender is related to the recipient in the way you allow.
 
-Each accepted `MailboxRecord` has a store-wide increasing `sequence`, an
-`acceptedAt` timestamp, and `pending`/`delivered` status. Acceptance order, sender
-timestamps, and recipient journal sequence are three distinct things. Late mail
-is never inserted into earlier journal history.
+The store gives each accepted message a `MailboxRecord`: a `sequence` that
+increases across the whole store, an `acceptedAt` timestamp, and a status of
+`pending` or `delivered`. The order of acceptance, the sender's `createdAt`
+and the position in the recipient's journal are three separate things. Mail
+that arrives late is appended at the end of the journal, never inserted
+earlier.
 
-## Integrating the loop
+## Using a mailbox with the loop
 
 ```ts
+// Fragment: assumes session, config, journal, model, actions and sessions from your host.
 const mailbox = new MemoryMailboxStore();
 
 const outcome = await runAgentLoop({
   sessionId: session.id,
   config,
-  journal, // use bindExecutionLease(...) in a distributed worker
+  journal,
   mailbox,
   maxMailboxMessagesPerTurn: 100,
   model,
@@ -85,56 +99,65 @@ const outcome = await runAgentLoop({
 });
 ```
 
-The loop repairs interrupted actions first. Before a new model turn it runs
-`beforeTurn` (for lease renewal), drains a bounded pending batch through its own
-expected-head writer, then constructs context. New arrivals during a model/tool
-operation wait for a later boundary. Continuous senders cannot prevent the next
-model call by growing the batch indefinitely.
+Before each turn the loop calls `beforeTurn`, then moves up to
+`maxMailboxMessagesPerTurn` pending messages (default 100) into the journal
+through its own writer, then computes the context. Mail that arrives during a
+model call or a tool call waits for the next turn. Because each batch has a
+limit, a sender that never stops cannot keep the next model call from
+starting. When the loop starts, it repairs interrupted actions before it
+receives any mail.
 
-If a normal final response races incoming mail, the loop records the response,
-incorporates an available batch, and takes another turn within `maxTurns`. A
-message can still arrive after that check; the host's pending-mail recovery scan
-and wake coordination remain necessary. Turn-limit/deadline checkpoints also
-leave remaining messages for a later invocation.
+When the model gives a final answer and mail is pending, the loop journals
+the answer, receives a batch, and takes another turn, within `maxTurns`. A
+message can arrive just after that check, so your host needs a way to
+find pending mail later (see
+[Waiting, monitoring and waking](#waiting-monitoring-and-waking)). A loop call
+that ends at a turn limit or a deadline leaves the remaining mail pending for
+the next one.
 
-`delivered` means **incorporated into raw history**, not read, understood, acted
-on, or included in a completed model call. If the process stops immediately
-after delivery, the next invocation reconstructs the observation from the
-journal. A custom `project` function must include the delivered observations if
-they should reach the model; a projection may deliberately summarize/filter them.
+`delivered` means the message is in the recipient's journal. It does not mean
+the model has read it or acted on it. If the process stops straight after a
+delivery, the next loop call finds the message in the journal. If you pass
+your own `project` function, it must include delivered messages for the model
+to see them; it may also summarize or filter them on purpose.
 
-Do not call `receiveMailbox()` or `completeChild()` from another process while
-the recipient loop is active. Do not append mail from `beforeTurn` yourself;
-that would bypass the loop's tracked head. Use the `mailbox` option instead.
+While a loop call is running on the recipient, no other process may call
+`receiveMailbox()` or `completeChild()` for that session, and your
+`beforeTurn` must not append mail itself: each of these writes to the journal
+behind the loop's back. Pass the `mailbox` option and let the loop do it.
 
-Between loop executions, the session owner can call:
+Between loop calls, the process that owns the session can receive mail
+directly:
 
 ```ts
+// Fragment: assumes sessionId, journal and mailbox from your host.
 await receiveMailbox({ sessionId, journal, mailbox, maxMessages: 100 });
 ```
 
-The default receiver uses expected-head comparison. Its optional `append`
-callback is for an existing recipient-owned tracked writer, as used by the loop;
-it must preserve journal fencing and expected-head checks. It is not permission
-for a second concurrent writer. All delivery paths retain normal journal errors;
-failed writes never acknowledge mail.
+`receiveMailbox()` appends with a conditional append. Its optional `append`
+callback lets a recipient that already has a writer (as the loop does) supply
+it; the callback must keep the head check and the journal lease, and it does
+not make a second concurrent writer safe. If a journal write fails, the
+message is not acknowledged and stays pending.
 
-Mail is not an urgent-interruption mechanism. A model response may still execute
-its tools before a newly arrived note is incorporated. An unresolved external
-effect keeps the run checkpointed for reconciliation before mailbox delivery.
-Urgency, cancellation, postcondition repair, and whether another decision may
-authorize an external action remain application policy.
+Mail does not interrupt. A model response that asked for tools runs those
+tools before a new note is received. A session that is checkpointed because
+an action needs reconciling stays checkpointed, and receives no mail until
+the action is reconciled. Urgent notes, cancellation and whether a new
+message may authorize an action are decisions for your host.
 
-## Child findings and parent notes use one transport
+## Child results and parent notes
 
-Final child results use the existing `ChildResult` contract:
+A child's final result travels as a `child_result` body, which carries the
+same `ChildResult` that `SessionManager.completeChild()` takes:
 
 ```ts
+// Fragment: assumes mailbox, and the child and parent SessionDescriptors.
 await mailbox.send({
   id: `${child.id}:final-result`,
   senderSessionId: child.id,
   recipientSessionId: parent.id,
-  createdAt: child.createdAt, // stable across retries
+  createdAt: child.createdAt, // the same on every retry
   body: {
     type: "child_result",
     result: {
@@ -148,146 +171,169 @@ await mailbox.send({
 });
 ```
 
-The sender must match `result.childSessionId`. Validate the actual parent-child
-relationship and authorization in your host before accepting the send; the
-mailbox and loop do not load the session catalog to verify that relationship.
+`senderSessionId` must equal `result.childSessionId`. The mailbox and the loop
+do not read the session catalog, so check in your host that the sender really
+is a child of the recipient before you accept the send.
 
-Delivery appends `child.completed`, preserving `noneFound`, confidence, evidence,
-artifacts, and existing viewer navigation. `SessionManager.completeChild()`
-remains available for direct delivery when the parent is not running.
+Delivery appends a `child.completed` event, with `noneFound`, the confidence,
+and the evidence and artifact references intact. This is the same event that
+`completeChild()` writes. When each way of returning a result is right is in
+[ORCHESTRATION.md](ORCHESTRATION.md#returning-a-childs-result).
 
-An identical child completion already in the recipient journal is reused, even
-if delivered directly or under another mail ID. Its existing event is the
-acknowledgement target. Conflicting conclusions for the same child fail and
-remain pending for host intervention. Progress updates should be ordinary
-`message` bodies; final child completion is immutable.
+If the recipient's journal already holds an identical completion for that
+child, written directly or under another message ID, delivery reuses that
+event and appends nothing. A different conclusion for the same child fails,
+and the message stays pending until your host intervenes. A child's
+completion is final: send progress as ordinary `message` bodies.
 
-See [examples/mailbox-handoff.ts](../examples/mailbox-handoff.ts): two children
-receive parent notes, return findings while the parent performs a tool operation,
-and persist their deliveries to disk without foreign writes to the parent journal.
+[`examples/mailbox-handoff.ts`](../examples/mailbox-handoff.ts) runs two
+children that receive notes from a parent and return findings while the
+parent is in the middle of a tool call, with the mailbox saved to disk.
 
 ## Crash recovery and delivery guarantees
 
-The portable receiver works across independent storage backends:
+The receiver works with a journal and a mailbox that share no transaction. It
+does four things, in this order:
 
-1. Read a finite batch of pending messages.
-2. Search **raw** recipient history for the immutable message ID/envelope.
-3. If absent, append the observation with the recipient's conditional/fenced writer.
-4. Only after append commits, acknowledge the mailbox with the event ID, sequence,
-   recipient session, and event timestamp.
+1. Read a limited batch of pending messages.
+2. Look for each message's ID in the recipient's whole journal, including
+   events that a compaction has summarized.
+3. If it is absent, append it through the recipient's writer.
+4. Only after the append has committed, acknowledge the message with a
+   delivery receipt: the event's ID, sequence and timestamp, and the session.
 
-| Interruption                                       | Recovery                                                              |
-| -------------------------------------------------- | --------------------------------------------------------------------- |
-| Send was not committed                             | Retry the same envelope                                               |
-| Send committed; response was lost                  | Same-ID send returns the accepted record                              |
-| Worker died with pending mail                      | Reopen storage and discover pending recipients                        |
-| Journal append failed/conflicted                   | Mail remains pending; restore ownership before retry                  |
-| Journal append committed; acknowledgement was lost | Find the raw delivery event and acknowledge it without another append |
-| Acknowledgement committed; its response was lost   | Mail is already delivered; retry cannot reopen it                     |
-| Delivery committed; model has not consumed it      | Resume the scheduled session from its journal                         |
-| Covered delivery was compacted                     | Raw-history lookup still prevents duplicate incorporation             |
+| Interruption                                            | What happens next                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------- |
+| The send did not commit                                 | Send the same message again                                         |
+| The send committed and its response was lost            | Sending again returns the accepted record                           |
+| The worker died with mail pending                       | Reopen the store and list the pending recipients                    |
+| The journal append failed or conflicted                 | The mail stays pending; regain ownership of the session, then retry |
+| The append committed and the acknowledgement was lost   | The receiver finds the event and acknowledges without appending     |
+| The acknowledgement committed and its response was lost | The mail is delivered; a retry changes nothing                      |
+| Delivered, and the model has not seen it yet            | The next loop call on the session reads it from the journal         |
+| The delivered message was later compacted               | The journal lookup finds it, so it is not appended twice            |
 
-This is at-least-once delivery attempts with idempotent journal incorporation
-under a single recipient owner. It does not promise exactly-once model calls or
-external actions. Never delete delivery evidence from raw journals or discard
-message identities while retries remain possible.
+Delivery may be attempted more than once, but a message enters the recipient's
+journal exactly once, provided the recipient has one writer at a time. The
+kernel does not promise that the model reads it once or acts on it once. Keep
+journals whole and keep message IDs stable for as long as a retry is possible.
 
-The journal and mailbox do not need a shared transaction for this protocol. A
-database integration can provide an atomic append-and-ack fast path, but the
-current portable ports do not expose a shared transaction. Do not claim that
-two separately awaited store calls commit atomically.
+A database adapter that holds both the journal and the mailbox can append and
+acknowledge in one transaction. The ports do not offer that, so two store
+calls made one after the other are never atomic, and the order above is what
+makes them safe.
 
-`acknowledge()` validates correlation and rejects changed delivery receipts.
-The mailbox adapter cannot independently prove that an event exists in another
-backend: only the trusted recipient-side handoff should call it.
+`acknowledge()` checks that the delivery receipt matches the message's
+recipient, and rejects a receipt that differs from one already stored. The
+mailbox cannot verify that the event exists in a journal held elsewhere, so
+only the recipient's side of the handoff should call it.
 
-## Waiting, monitoring, and wake-up handoff
+## Waiting, monitoring and waking
 
 ```ts
+// Fragment: assumes mailbox, the parent SessionDescriptor, and an AbortSignal named signal.
 const update = await waitForMailbox(mailbox, parent.id, {
   timeoutMs: 30_000,
   pollIntervalMs: 250,
   signal,
 });
-// available: pending records; timeout: no available mail observed; cancelled: aborted
+// update.status: "available" (with records), "timeout" or "cancelled"
 ```
 
-This waits for **any pending mail**, including mail accepted before waiting. It
-does not acknowledge or advance a journal. It polls durable state rather than
-depending on a transient notification, so mail arriving between checks remains
-visible. Timeouts use elapsed host time; in-flight adapter reads must themselves
-be bounded because cancellation cannot forcibly abort an arbitrary store call.
+`waitForMailbox()` resolves as soon as the session has any pending mail,
+including mail accepted before the wait began. It does not acknowledge
+anything and does not touch a journal. It polls the store instead of relying
+on a notification, so mail that arrives between two checks is seen on the
+next one. The defaults are a 30-second timeout and a 250 ms poll. The timeout
+measures elapsed time in the process; a store read that hangs is not cut
+short, so give your adapter its own time limit.
 
-The waiting promise is process-local. Reissue it after restart. The kernel does
-not persist wait-for-all predicates, automatically resume stopped sessions, or
-create a worker per incoming message. A deployed scheduler should:
+The wait lives in one process. After a restart, wait again. The kernel does
+not store wait conditions such as "all children", does not restart a stopped
+session, and does not start a worker for each message. A scheduler that wakes
+sessions when mail arrives should do the following:
 
-1. Save its own session/work identity and any required wait condition durably.
-2. On startup and periodically, call `pendingRecipients()` to recover missed
-   notifications. A notification is only a prompt to inspect durable state.
-3. Coalesce arrivals into one active/scheduled recipient execution and acquire
-   its journal lease. Pending mail does not override a policy/reconciliation block.
-4. Keep work recoverable until the recipient run is resolved. Once mail is
-   delivered, it disappears from the pending scan; recovery after that point
-   depends on the active work lease/queue or equivalent durable host state.
-5. Recheck for mail when entering an idle/waiting state. Coordinate that check
-   with wake scheduling, or use repeated durable scans, to avoid a missed wake.
+1. Store, durably, which session and work item is waiting and on what.
+2. At startup and at intervals, call `pendingRecipients()` to find mail whose
+   notification was missed. Treat a notification only as a hint to look at
+   the store.
+3. Start one loop call per recipient however many messages arrived, and take
+   the session's journal lease first. Pending mail does not lift a
+   checkpoint that waits for an approval or a reconciliation.
+4. Keep the work item recoverable until the recipient's loop call has
+   finished. Once mail is delivered it no longer appears in the pending scan,
+   so from then on recovery depends on the queue or on your own record.
+5. Check for mail once more as the session goes idle, so that a message that
+   arrived during its last turn is not left waiting.
 
-`WorkQueue.checkpoint()` requeues a continuation and counts it toward its limit;
-it is not a durable wait subscription. Repeatedly checkpointing to poll an empty
-inbox consumes continuations. A completed work item's default session-derived ID
-also cannot be re-enqueued to reopen it. Follow-up executions need stable unique
-work IDs for each wake/segment, or a still-active continuation managed by the host.
+`WorkQueue.checkpoint()` requeues a continuation and counts it against
+`maxContinuations`. It is not a way to wait: checkpointing again and again to
+poll an empty mailbox uses up the continuations. A completed work item is not
+reopened by enqueuing its ID again, so each later wake needs its own stable
+work ID ([ORCHESTRATION.md](ORCHESTRATION.md#work-items)).
 
-Monitor `MailboxStore.read()` for delivery status, `WorkQueue.get()` for execution
-status, and journal reads for recorded progress. `afterSequence` is an acceptance
-cursor; it does not track later status changes on an old record. For example,
-re-read `get(messageId)` to observe its acknowledgement. Receivers must query
-pending mail from the beginning, as `receiveMailbox` does, rather than advancing
-past an unacknowledged message with a monitoring cursor.
+To monitor, read `MailboxStore.read()` for delivery status, `WorkQueue.get()`
+for the state of the work, and the journal for what the session did.
+`afterSequence` is a position in acceptance order. It does not report a later
+change to an older record, so call `get(messageId)` again to see whether a
+message was acknowledged. A receiver must read pending mail from the
+beginning, as `receiveMailbox()` does, and never skip past an unacknowledged
+message.
 
 ## Storage adapters
 
-`MemoryMailboxStore` is ephemeral. Its versioned `snapshot()` and constructor
-restore support adapter implementations and tests, not automatic durability.
+`MemoryMailboxStore` keeps mail in memory. Its `snapshot()` method and its
+constructor argument let tests and adapters save and restore its state; they
+do not make it durable.
 
 ```ts
 import { FileMailboxStore } from "@sagapranav/harness-kernel/node";
+
 const mailbox = new FileMailboxStore("./harness-data/mailbox");
 ```
 
-The filesystem reference stores one `mailbox.json` snapshot. Mutations serialize
-within one instance. Each save flushes a new temporary file, renames it over the
-snapshot, and syncs the directory and its parent. Old temporary files are ignored
-after a crash. Corrupt or unknown-version committed snapshots fail loudly.
+`FileMailboxStore` keeps everything in one `mailbox.json` file. Changes made
+through one instance run one at a time. Each save writes a new temporary
+file, syncs it, renames it over the old file, and syncs the directory and its
+parent. Temporary files left by a crash are ignored. A committed file that is
+corrupt, or that has an unknown version, throws when the store reads it.
 
-Use one writing instance per root. It rewrites/reads the full snapshot, so it is
-O(n) and intended for local workloads and as a persistence reference. It needs a
-filesystem supporting atomic replacement and directory syncing, on persistent
-storage. It does not provide multi-process locks, replication, backups, garbage
-collection, or survival of a lost disk. Concurrent read-only observers may reopen
-the committed snapshot; multiple writers need a database adapter.
+Use one writing process per root. The store reads and rewrites the whole
+file, so a second writing process loses updates without an error
+([STORAGE.md](STORAGE.md#sharing-a-file-root-between-processes)), and its
+cost grows with the amount of mail; it suits local work and
+serves as a reference for the contract. It needs a persistent filesystem
+with atomic rename and directory sync. It has no locks across processes, no
+replication, no backups and no cleanup of old mail. Other processes may open
+the committed file to read it. Several writers need a database adapter.
 
-A SQL adapter can use a unique message ID, indexed recipient/sequence/status,
-immutable JSON payload, and a write-once delivery receipt. Acceptance sequence
-allocation and insert must be atomic and provide ordered visibility; an ordinary
-sequence allocator alone does not ensure commit order. Acknowledgement must
-atomically enforce recipient and existing-receipt equality. Snapshot all mutable
-inputs before the first await and return defensive copies.
+A SQL adapter needs a unique message ID, an index on recipient, sequence and
+status, an immutable JSON payload, and a delivery receipt that is written
+once. Assigning the acceptance sequence and inserting the row must be one
+atomic step that also makes rows visible in sequence order; a plain sequence
+generator does not guarantee commit order. `acknowledge()` must check the
+recipient and compare any existing receipt in the same atomic step. Copy
+every input before the first `await`, and return copies.
 
-Run `checkMailboxStore(adapter)` in an isolated namespace. Or include `mailbox`
-in `checkOrchestration({ adapter, queue, journal, mailbox })`. Passing memory
-checks does not qualify an unrelated database adapter. Deployment-specific tests
-must also cover process crashes, persistence, concurrent writers, and fencing.
+Run `checkMailboxStore(adapter)` in an isolated namespace, or pass `mailbox`
+to `checkOrchestration()`. The checks cover the contract. Your own tests must
+also cover process crashes, persistence, concurrent writers and journal
+leases for your deployment.
 
 ## Integration checklist
 
-- Keep envelope IDs and timestamps stable on retries.
-- Validate sender authority and recipient relationships before sending.
-- Store mail durably before reporting acceptance.
-- Let only the recipient owner incorporate mail, using its fenced/conditional writer.
-- Append before acknowledgement; retain raw delivery identity through compaction.
-- Preserve active work recovery after acknowledgement and before model consumption.
-- Treat pending scans as wake recovery, not as proof that work is allowed to resume.
-- Distinguish accepted, delivered, included in context, and acted upon.
-- Choose explicit policies for urgent notes, failed children, timeouts, and finalization.
+- Keep a message's ID and `createdAt` the same on every retry.
+- Check the sender's authority and its relation to the recipient before you
+  accept a send.
+- Report a send as accepted only after the store has saved it.
+- Let only the recipient's writer move mail into its journal, with its
+  conditional or fenced append.
+- Append first, acknowledge second.
+- Keep the work item recoverable between the acknowledgement and the model
+  call that reads the message.
+- Treat a pending scan as a reason to look, not as permission to resume a
+  session that waits on something else.
+- Keep four states apart: accepted, delivered, included in a context, acted
+  on.
+- Decide what your host does about urgent notes, failed children, timeouts
+  and the end of a run.

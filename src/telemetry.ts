@@ -48,7 +48,20 @@ export interface CacheHealthSummary {
 
 export interface TelemetrySummary {
   modelCalls: number;
+  /**
+   * Actions begun: the number of `action.started` events. An action is
+   * counted once whether it has no receipt yet, one, or several (a `pending`
+   * or `unknown` receipt that the host later reconciled). It equals
+   * `measureBudgetUsage(events).actions` for the whole journal. Calls the
+   * gate denied or held, and malformed calls answered without running, never
+   * start and are not counted.
+   */
   actionCalls: number;
+  /**
+   * `action.completed` events whose receipt is `failed`. An executor that
+   * threw is one of them. A `pending` or `unknown` receipt is not a failure;
+   * if it is reconciled to `failed`, that receipt counts once.
+   */
   actionFailures: number;
   /**
    * Sum of `TokenUsage.inputTokens` as each provider reported it. Providers
@@ -63,7 +76,9 @@ export interface TelemetrySummary {
   /**
    * Sum of the cost figures that were journaled: `telemetry.costUsd` of each
    * `model.call.completed`, or, for a response the loop rejected and
-   * journaled with `responseTelemetry`, that telemetry's `costUsd`. A call
+   * journaled with `responseTelemetry`, that telemetry's `costUsd`, or, for
+   * an invocation that threw a `ModelCallError`, its
+   * `failure.telemetry.costUsd`. A call
    * with no figure adds nothing, so this is a lower bound whenever
    * `unpricedModelCalls` is above zero, and `0` alone does not mean the
    * session was free. It equals `measureBudgetUsage(events).costUsd` for the
@@ -76,21 +91,30 @@ export interface TelemetrySummary {
    * whole journal with no pricing hook. That is a completed call with no
    * `costUsd`, a rejected response with no usable cost, and a call lost to a
    * crash (`model.call.interrupted`, phase `invoke`). An invocation that
-   * threw is not counted here; see `thrownModelCalls`. Zero means `costUsd`
-   * is every cost the journal can know.
+   * threw is counted here only when it threw a `ModelCallError` that said
+   * the call consumed something and gave no cost that can be read: usage
+   * above zero with no `costUsd`, or a `failure.unpriced` reason. Such a
+   * call is in `thrownModelCalls` as well. Zero means `costUsd` is every
+   * cost the journal can know.
    */
   unpricedModelCalls: number;
   /**
    * `model.call.completed` events that record an invocation that threw: an
    * `error`, no `responseTelemetry`, and no `model.protocol.error` after it.
-   * No response arrived, so there is nothing to price; the loop's budget
-   * counts these as free, and so does this projection. They are still in
-   * `modelCalls` and in `stopReasons.error`.
+   * Every such call is counted, whatever is known of its cost. No response
+   * arrived, so there is nothing to price; the loop's budget counts these
+   * as free, and so does this projection, unless the host threw a
+   * `ModelCallError` that said what the failed call consumed: a
+   * `telemetry.costUsd` is in `costUsd`, and consumption with no readable
+   * cost also counts the call in `unpricedModelCalls`. They are still in
+   * `modelCalls` and in `stopReasons.error`, and the tokens and latency a
+   * `ModelCallError` reported are in the token sums and `latencyMs`.
    */
   thrownModelCalls: number;
   /**
    * Fold bookkeeping, not a metric: true while the latest
-   * `model.call.completed` is counted in `thrownModelCalls`. A
+   * `model.call.completed` is counted in `thrownModelCalls` with no cost
+   * figure and is not already in `unpricedModelCalls`. A
    * `model.protocol.error` that follows means a response did arrive and was
    * rejected, and moves that call to `unpricedModelCalls`.
    */
@@ -119,22 +143,91 @@ function modelTelemetry(event: JournalEvent): ModelTelemetry | null {
  * invocation that threw (nothing to price), or a call that may have been
  * billed with no figure recorded.
  */
-function completedCallCost(
-  data: Record<string, unknown>,
-): { costUsd: number } | "thrown" | "unpriced" {
+function completedCallCost(data: Record<string, unknown>): {
+  /**
+   * The journaled figures, in the order the budget adds them; empty when
+   * the event carries none.
+   */
+  costs: number[];
+  /** The invocation threw: no response arrived. */
+  thrown: boolean;
+  /**
+   * The invocation threw a `ModelCallError` that said the call consumed
+   * something and gave no cost that can be read: `failure.unpriced`, or
+   * usage above zero with no `costUsd`.
+   */
+  thrownUnpriced: boolean;
+} {
   const failed = typeof data.error === "string";
   // A rejected response carries its real telemetry here when a budget was
   // configured; `telemetry` is then the zero placeholder.
   const rejected = failed && "responseTelemetry" in data;
-  const source = rejected ? data.responseTelemetry : data.telemetry;
-  const cost =
-    typeof source === "object" && source !== null && !Array.isArray(source)
-      ? (source as Record<string, unknown>).costUsd
-      : undefined;
-  if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
-    return { costUsd: cost };
-  }
-  return failed && !rejected ? "thrown" : "unpriced";
+  const thrown = failed && !rejected;
+  const figure = (source: unknown): number | null => {
+    const cost = record(source).costUsd;
+    return typeof cost === "number" && Number.isFinite(cost) && cost >= 0
+      ? cost
+      : null;
+  };
+  const journaled = figure(rejected ? data.responseTelemetry : data.telemetry);
+  // A thrown call's `telemetry` is a placeholder. What the host observed
+  // before the failure, if it threw a ModelCallError, is `failure.telemetry`
+  // and is counted on top.
+  const failure = record(data.failure);
+  const observed = thrown ? figure(failure.telemetry) : null;
+  const costs = [journaled, observed].filter(
+    (cost): cost is number => cost !== null,
+  );
+  const usage = record(record(failure.telemetry).usage);
+  const reportsUsage = [
+    "inputTokens",
+    "outputTokens",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "reasoningTokens",
+  ].some(
+    (key) => Number.isSafeInteger(usage[key]) && (usage[key] as number) > 0,
+  );
+  return {
+    costs,
+    thrown,
+    thrownUnpriced:
+      thrown &&
+      costs.length === 0 &&
+      (typeof failure.unpriced === "string" || reportsUsage),
+  };
+}
+
+/**
+ * What a thrown call's `failure` adds to the token and latency sums: the
+ * figures a `ModelCallError` carried, each only when it is a usable number.
+ */
+function failureFigures(data: Record<string, unknown>): {
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+} {
+  const failure = record(data.failure);
+  const usage = record(record(failure.telemetry).usage);
+  const tokens = (value: unknown): number =>
+    Number.isSafeInteger(value) && (value as number) >= 0
+      ? (value as number)
+      : 0;
+  const latency = failure.latencyMs;
+  return {
+    latencyMs:
+      typeof latency === "number" && Number.isFinite(latency) && latency >= 0
+        ? latency
+        : 0,
+    inputTokens: tokens(usage.inputTokens),
+    outputTokens: tokens(usage.outputTokens),
+    cacheReadTokens: tokens(usage.cacheReadTokens),
+    cacheWriteTokens: tokens(usage.cacheWriteTokens),
+    reasoningTokens: tokens(usage.reasoningTokens),
+  };
 }
 
 function count(value: unknown): number | null {
@@ -277,10 +370,23 @@ function foldCache(
  * rejected response reported. Snapshots are keyed by version, so a stored
  * view of an earlier version is rebuilt from the journal instead of being
  * extended with figures that would miss or misread its earlier calls.
+ * Version 4 reads the `failure` a thrown `ModelCallError` leaves on its
+ * `model.call.completed` event: `failure.telemetry.costUsd` is added to
+ * `costUsd`, `failure.telemetry.usage` to the token sums, and
+ * `failure.latencyMs` to `latencyMs`, and a thrown call whose `failure`
+ * reports consumption with no readable cost is counted in
+ * `unpricedModelCalls`. `thrownModelCalls` now counts every invocation
+ * that threw; version 3 left out one whose own placeholder `telemetry`
+ * carried a `costUsd`, a shape the loop never writes. A journal the loop
+ * wrote before `failure` existed folds to the same model-call figures under
+ * versions 3 and 4. Version 4 also counts `actionCalls`
+ * from `action.started` instead of `action.completed`, so an action with two
+ * receipts (reconciled after `pending` or `unknown`) is one action, as it is
+ * for the budget, and an action with no receipt yet is counted.
  */
 export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
   name: "telemetry",
-  version: 3,
+  version: 4,
   initial: () => ({
     modelCalls: 0,
     actionCalls: 0,
@@ -335,32 +441,56 @@ export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
         : state;
     }
     if (event.type === EVENT_TYPES.modelCallCompleted) {
-      const cost = completedCallCost(record(event.data));
-      const priced = typeof cost === "object";
+      const data = record(event.data);
+      const cost = completedCallCost(data);
+      // A thrown call is free unless the host said what it consumed: a
+      // cost is added, and consumption with no readable cost is unpriced.
+      // Any other call with no figure may have been billed.
+      const priced = cost.costs.length > 0;
       const counted: TelemetrySummary = {
         ...state,
-        costUsd: state.costUsd + (priced ? cost.costUsd : 0),
+        costUsd: cost.costs.reduce(
+          (sum, figure) => sum + figure,
+          state.costUsd,
+        ),
         unpricedModelCalls:
-          state.unpricedModelCalls + (cost === "unpriced" ? 1 : 0),
-        thrownModelCalls: state.thrownModelCalls + (cost === "thrown" ? 1 : 0),
-        lastModelCallThrown: cost === "thrown",
+          state.unpricedModelCalls +
+          ((!priced && !cost.thrown) || cost.thrownUnpriced ? 1 : 0),
+        thrownModelCalls: state.thrownModelCalls + (cost.thrown ? 1 : 0),
+        lastModelCallThrown: cost.thrown && !priced && !cost.thrownUnpriced,
       };
       const telemetry = modelTelemetry(event);
       // An event with no telemetry has no usage to add, but it is still a
       // call whose cost is unknown.
       if (telemetry === null) return counted;
+      // The placeholder telemetry of a thrown call is all zeros; what the
+      // host observed before the failure is added on top of it.
+      const observed = cost.thrown ? failureFigures(data) : null;
       return {
         ...counted,
         modelCalls: state.modelCalls + 1,
-        inputTokens: state.inputTokens + telemetry.usage.inputTokens,
-        outputTokens: state.outputTokens + telemetry.usage.outputTokens,
+        inputTokens:
+          state.inputTokens +
+          telemetry.usage.inputTokens +
+          (observed?.inputTokens ?? 0),
+        outputTokens:
+          state.outputTokens +
+          telemetry.usage.outputTokens +
+          (observed?.outputTokens ?? 0),
         cacheReadTokens:
-          state.cacheReadTokens + (telemetry.usage.cacheReadTokens ?? 0),
+          state.cacheReadTokens +
+          (telemetry.usage.cacheReadTokens ?? 0) +
+          (observed?.cacheReadTokens ?? 0),
         cacheWriteTokens:
-          state.cacheWriteTokens + (telemetry.usage.cacheWriteTokens ?? 0),
+          state.cacheWriteTokens +
+          (telemetry.usage.cacheWriteTokens ?? 0) +
+          (observed?.cacheWriteTokens ?? 0),
         reasoningTokens:
-          state.reasoningTokens + (telemetry.usage.reasoningTokens ?? 0),
-        latencyMs: state.latencyMs + telemetry.latencyMs,
+          state.reasoningTokens +
+          (telemetry.usage.reasoningTokens ?? 0) +
+          (observed?.reasoningTokens ?? 0),
+        latencyMs:
+          state.latencyMs + telemetry.latencyMs + (observed?.latencyMs ?? 0),
         stopReasons: {
           ...state.stopReasons,
           [telemetry.stopReason]:
@@ -369,14 +499,14 @@ export const telemetryProjection: ProjectionDefinition<TelemetrySummary> = {
         cache: foldCache(state.cache, telemetry),
       };
     }
+    if (event.type === EVENT_TYPES.actionStarted) {
+      return { ...state, actionCalls: state.actionCalls + 1 };
+    }
     if (event.type === EVENT_TYPES.actionCompleted) {
       const receipt = record(record(event.data).receipt);
-      return {
-        ...state,
-        actionCalls: state.actionCalls + 1,
-        actionFailures:
-          state.actionFailures + (receipt.status === "failed" ? 1 : 0),
-      };
+      return receipt.status === "failed"
+        ? { ...state, actionFailures: state.actionFailures + 1 }
+        : state;
     }
     return state;
   },

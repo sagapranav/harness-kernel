@@ -17,9 +17,14 @@ import {
 } from "../artifacts.js";
 import type { ArtifactRef } from "../protocol.js";
 import { defaultRuntime, type RuntimeServices } from "../runtime.js";
-import { storageKey } from "./storage-key.js";
+import { temporaryKey } from "./storage-key.js";
 
-/** Content-addressed filesystem storage with atomic, idempotent writes. */
+/**
+ * Content-addressed filesystem storage with atomic, idempotent writes. Safe
+ * for several processes on one root: bytes are written to a temporary file
+ * and linked into place under their digest, so a reader sees nothing or the
+ * whole artifact, and the same bytes from two writers are stored once.
+ */
 export class FileArtifactStore implements ArtifactStore {
   constructor(
     readonly rootDirectory: string,
@@ -85,6 +90,6 @@ export class FileArtifactStore implements ArtifactStore {
   }
 
   private temporaryKey(prefix: string): string {
-    return storageKey(this.runtime.createId(prefix), "temporary id");
+    return temporaryKey(this.runtime.createId(prefix));
   }
 }

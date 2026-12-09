@@ -17,6 +17,7 @@ import {
   toOpenAIChatInput,
   toOpenAIChatTools,
   toOpenAIInput,
+  type CanonicalMessage,
 } from "../src/index.js";
 
 test("OpenAI Responses normalization retains tools, usage, and unknown blocks", () => {
@@ -1770,4 +1771,500 @@ test("toolResultImages: relay moves tool-result images into a following user mes
     /toAnthropicInput places an image inside its tool_result and has no relay/,
   );
   assert.equal(toAnthropicInput(resolved).messages.length > 0, true);
+});
+
+const ANTHROPIC_RAW = {
+  id: "msg_1",
+  model: "served",
+  stop_reason: "tool_use",
+  content: [
+    { type: "thinking", thinking: "hmm", signature: "sig" },
+    { type: "text", text: "hello" },
+    { type: "tool_use", id: "tu_1", name: "search", input: { q: 1 } },
+    { type: "future_block", payload: 1 },
+  ],
+  usage: { input_tokens: 3, output_tokens: 4 },
+};
+const RESPONSES_RAW = {
+  id: "resp_1",
+  model: "served",
+  status: "completed",
+  output: [
+    {
+      type: "reasoning",
+      id: "rs_1",
+      summary: [{ type: "summary_text", text: "why" }],
+      encrypted_content: "enc",
+    },
+    {
+      type: "message",
+      id: "m1",
+      content: [{ type: "output_text", text: "hello" }],
+    },
+    {
+      type: "function_call",
+      call_id: "call_1",
+      name: "search",
+      arguments: "{}",
+    },
+  ],
+  usage: { input_tokens: 1, output_tokens: 1 },
+};
+const CHAT_RAW = {
+  id: "chat_1",
+  model: "served",
+  choices: [{ finish_reason: "stop", message: { content: "hi" } }],
+  usage: { prompt_tokens: 1, completion_tokens: 1 },
+};
+
+test("rawArtifact replaces the inline raw response in every normalizer", async () => {
+  const artifacts = new MemoryArtifactStore();
+  const ref = await artifacts.put(JSON.stringify(ANTHROPIC_RAW), {
+    mediaType: "application/json",
+  });
+  const cases = [
+    ["anthropic", fromAnthropicMessage, ANTHROPIC_RAW],
+    ["openai", fromOpenAIResponse, RESPONSES_RAW],
+    ["openai-chat", fromOpenAIChatCompletion, CHAT_RAW],
+  ] as const;
+  for (const [provider, normalize, raw] of cases) {
+    // The default keeps the whole response inline.
+    assert.deepEqual(normalize(raw, { model: "m" }).providerSnapshot, {
+      provider,
+      raw,
+    });
+    // With an artifact the snapshot is the reference and nothing else.
+    assert.deepEqual(
+      normalize(raw, { model: "m", rawArtifact: ref }).providerSnapshot,
+      { provider, rawArtifact: ref },
+    );
+    // The artifact wins over an explicit request for the inline copy, and
+    // is kept when the inline copy is turned off.
+    for (const preserveRawResponse of [true, false]) {
+      assert.deepEqual(
+        normalize(raw, { model: "m", rawArtifact: ref, preserveRawResponse })
+          .providerSnapshot,
+        { provider, rawArtifact: ref },
+      );
+    }
+    // Without an artifact, turning the inline copy off leaves no snapshot.
+    assert.equal(
+      "providerSnapshot" in
+        normalize(raw, { model: "m", preserveRawResponse: false }),
+      false,
+    );
+    // The reference is checked, not trusted.
+    assert.throws(
+      () =>
+        normalize(raw, {
+          model: "m",
+          rawArtifact: { ...ref, sha256: "not-a-digest" },
+        }),
+      /artifact sha256 must be 64 lowercase hexadecimal characters/,
+    );
+  }
+  // Only the snapshot changes: the message and telemetry are the same.
+  const inline = fromAnthropicMessage(ANTHROPIC_RAW, { model: "m" });
+  const referenced = fromAnthropicMessage(ANTHROPIC_RAW, {
+    model: "m",
+    rawArtifact: ref,
+  });
+  assert.deepEqual(
+    { ...referenced.message, createdAt: "" },
+    { ...inline.message, createdAt: "" },
+  );
+  assert.deepEqual(referenced.telemetry, inline.telemetry);
+
+  // The loop journals the reference as the call's provider snapshot.
+  const journal = new MemoryJournalStore();
+  await journal.append("s", {
+    category: "context",
+    type: "message.appended",
+    affectsContext: true,
+    data: {
+      message: {
+        id: "u1",
+        role: "user",
+        createdAt: nowIso(),
+        content: [{ type: "text", text: "hi" }],
+      },
+    },
+  });
+  await runAgentLoop({
+    sessionId: "s",
+    config: {
+      id: "c",
+      version: 1,
+      createdAt: nowIso(),
+      provider: { provider: "openai-chat", model: "m" },
+      tools: [],
+    },
+    journal,
+    model: {
+      invoke: async () =>
+        fromOpenAIChatCompletion(CHAT_RAW, { model: "m", rawArtifact: ref }),
+    },
+    actions: { execute: async () => assert.fail("no action") },
+  });
+  const completed = (await journal.read("s")).find(
+    (event) => event.type === "model.call.completed",
+  )!;
+  assert.deepEqual(
+    (completed.data as { providerSnapshot: unknown }).providerSnapshot,
+    { provider: "openai-chat", rawArtifact: ref },
+  );
+});
+
+test("preserveProviderMetadata: false drops each block's raw copy and nothing else", () => {
+  const withRaw = fromAnthropicMessage(ANTHROPIC_RAW, { model: "m" });
+  const without = fromAnthropicMessage(ANTHROPIC_RAW, {
+    model: "m",
+    preserveProviderMetadata: false,
+  });
+  // By default every recognized block carries the provider's own block.
+  assert.deepEqual(
+    withRaw.message.content.map((block) =>
+      block.type === "provider"
+        ? null
+        : (block as { providerMetadata?: { raw: unknown } }).providerMetadata
+            ?.raw,
+    ),
+    [
+      ANTHROPIC_RAW.content[0],
+      ANTHROPIC_RAW.content[1],
+      ANTHROPIC_RAW.content[2],
+      null,
+    ],
+  );
+  // Turned off, the canonical fields remain and the raw copies are gone.
+  assert.deepEqual(without.message.content, [
+    { type: "reasoning", text: "hmm", signature: "sig" },
+    { type: "text", text: "hello" },
+    { type: "tool_call", id: "tu_1", name: "search", input: { q: 1 } },
+    // A block the kernel does not model is kept whole either way: it is
+    // content, not metadata.
+    {
+      type: "provider",
+      provider: "anthropic",
+      providerType: "future_block",
+      placement: "content",
+      raw: { type: "future_block", payload: 1 },
+    },
+  ]);
+  // Telemetry and the response snapshot are separate options' business.
+  assert.deepEqual(without.telemetry, withRaw.telemetry);
+  assert.deepEqual(without.providerSnapshot, withRaw.providerSnapshot);
+
+  const responses = fromOpenAIResponse(RESPONSES_RAW, {
+    model: "m",
+    preserveProviderMetadata: false,
+  });
+  assert.deepEqual(responses.message.content, [
+    { type: "reasoning", text: "why" },
+    { type: "text", text: "hello" },
+    { type: "tool_call", id: "call_1", name: "search", input: {} },
+  ]);
+  assert.throws(
+    () =>
+      fromAnthropicMessage(ANTHROPIC_RAW, {
+        model: "m",
+        preserveProviderMetadata: "no" as unknown as boolean,
+      }),
+    /preserveProviderMetadata must be a boolean/,
+  );
+});
+
+test("without provider metadata, reasoning cannot be sent back and is left out", () => {
+  // Reasoning is replayed from the raw copy only. With the copy dropped the
+  // encoders omit the block, with no error and no placeholder, and the rest
+  // of the message is encoded as before.
+  const anthropic = (preserveProviderMetadata: boolean) =>
+    toAnthropicInput([
+      fromAnthropicMessage(ANTHROPIC_RAW, {
+        model: "m",
+        preserveProviderMetadata,
+      }).message,
+    ]).messages[0]!.content;
+  assert.deepEqual(anthropic(true), ANTHROPIC_RAW.content);
+  assert.deepEqual(anthropic(false), ANTHROPIC_RAW.content.slice(1));
+
+  const responses = (preserveProviderMetadata: boolean) =>
+    toOpenAIInput([
+      fromOpenAIResponse(RESPONSES_RAW, {
+        model: "m",
+        preserveProviderMetadata,
+      }).message,
+    ]);
+  assert.deepEqual(
+    responses(true).map((item) => (item as { type: string }).type),
+    ["reasoning", "message", "function_call"],
+  );
+  assert.deepEqual(
+    responses(false).map((item) => (item as { type: string }).type),
+    ["message", "function_call"],
+  );
+});
+
+// ---------------------------------------------------------------------------
+// An assistant message that encodes to nothing
+// ---------------------------------------------------------------------------
+
+const EMPTY_AT = "2026-01-01T00:00:00.000Z";
+
+/**
+ * A context in which the model once replied with no content at all (an
+ * aborted call, or an `end` with nothing in it), and once with reasoning
+ * that no encoder sends back, between two ordinary tool turns.
+ */
+function contextWithEmptyReplies(): CanonicalMessage[] {
+  const message = (
+    id: string,
+    role: CanonicalMessage["role"],
+    content: CanonicalMessage["content"],
+  ): CanonicalMessage => ({ id, role, createdAt: EMPTY_AT, content });
+  return [
+    message("m1", "user", [{ type: "text", text: "task" }]),
+    message("m2", "assistant", [
+      { type: "tool_call", id: "call_1", name: "read", input: {} },
+    ]),
+    message("m3", "tool", [
+      {
+        type: "tool_result",
+        toolCallId: "call_1",
+        name: "read",
+        isError: false,
+        content: [{ type: "text", text: "one" }],
+      },
+    ]),
+    message("m4", "assistant", []),
+    message("m5", "user", [{ type: "text", text: "go on" }]),
+    message("m6", "assistant", [{ type: "reasoning", text: "thinking" }]),
+    message("m7", "user", [{ type: "text", text: "still there?" }]),
+    message("m8", "assistant", [
+      { type: "text", text: "reading again" },
+      { type: "tool_call", id: "call_2", name: "read", input: {} },
+    ]),
+    message("m9", "tool", [
+      {
+        type: "tool_result",
+        toolCallId: "call_2",
+        name: "read",
+        isError: false,
+        content: [{ type: "text", text: "two" }],
+      },
+    ]),
+  ];
+}
+
+type Wire = Array<Record<string, unknown>>;
+
+test("toAnthropicInput leaves out an assistant message that encodes to nothing", () => {
+  const { messages } = toAnthropicInput(contextWithEmptyReplies()) as {
+    messages: Array<{ role: string; content: Wire }>;
+  };
+  assert.deepEqual(
+    messages.map((message) => [
+      message.role,
+      message.content.map((block) => block.type),
+    ]),
+    [
+      ["user", ["text"]],
+      ["assistant", ["tool_use"]],
+      ["user", ["tool_result"]],
+      ["user", ["text"]],
+      ["user", ["text"]],
+      ["assistant", ["text", "tool_use"]],
+      ["user", ["tool_result"]],
+    ],
+  );
+  // No result lost its call: each follows the message that issued it.
+  for (const [index, message] of messages.entries()) {
+    for (const block of message.content) {
+      if (block.type !== "tool_result") continue;
+      const issued = messages[index - 1]!.content.filter(
+        (candidate) => candidate.type === "tool_use",
+      ).map((candidate) => candidate.id);
+      assert.ok(issued.includes(block.tool_use_id), String(block.tool_use_id));
+    }
+  }
+  // Only an assistant message is left out. An empty message of another
+  // role is the host's to fix, and still fails loudly.
+  assert.throws(
+    () =>
+      toAnthropicInput([
+        { id: "u", role: "user", createdAt: EMPTY_AT, content: [] },
+      ]),
+    /Anthropic messages cannot be empty/,
+  );
+});
+
+test("toOpenAIChatInput leaves out an assistant message that has no content blocks", () => {
+  const wire = toOpenAIChatInput(contextWithEmptyReplies()) as Wire;
+  assert.deepEqual(
+    wire.map((message) => [
+      message.role,
+      message.content,
+      ((message.tool_calls as Wire | undefined) ?? []).map((call) => call.id),
+    ]),
+    [
+      ["user", "task", []],
+      ["assistant", null, ["call_1"]],
+      ["tool", "one", []],
+      ["user", "go on", []],
+      // Unchanged from 0.3.1: a message with blocks and nothing to send is
+      // still encoded, here the one whose only block is plain reasoning.
+      ["assistant", null, []],
+      ["user", "still there?", []],
+      ["assistant", "reading again", ["call_2"]],
+      ["tool", "two", []],
+    ],
+  );
+  // No result lost its call.
+  const issued = new Set<unknown>();
+  for (const message of wire) {
+    for (const call of (message.tool_calls as Wire | undefined) ?? []) {
+      issued.add(call.id);
+    }
+    if (message.role === "tool") assert.ok(issued.has(message.tool_call_id));
+  }
+  // Reasoning a provider must get back is sent with its message.
+  const kept = toOpenAIChatInput([
+    {
+      id: "r",
+      role: "assistant",
+      createdAt: EMPTY_AT,
+      content: [
+        {
+          type: "reasoning",
+          redacted: true,
+          details: [{ type: "reasoning.encrypted", data: "opaque" }],
+        },
+      ],
+    },
+  ]) as Wire;
+  assert.deepEqual(kept, [
+    {
+      role: "assistant",
+      content: null,
+      reasoning_details: [{ type: "reasoning.encrypted", data: "opaque" }],
+    },
+  ]);
+});
+
+test("toOpenAIInput leaves out an assistant message that encodes to nothing", () => {
+  const items = toOpenAIInput(contextWithEmptyReplies()) as Wire;
+  assert.deepEqual(
+    items.map((item) => [item.type, item.role ?? item.call_id]),
+    [
+      ["message", "user"],
+      ["function_call", "call_1"],
+      ["function_call_output", "call_1"],
+      ["message", "user"],
+      ["message", "user"],
+      ["message", "assistant"],
+      ["function_call", "call_2"],
+      ["function_call_output", "call_2"],
+    ],
+  );
+  // No result lost its call.
+  const issued = new Set<unknown>();
+  for (const item of items) {
+    if (item.type === "function_call") issued.add(item.call_id);
+    if (item.type === "function_call_output") {
+      assert.ok(issued.has(item.call_id));
+    }
+  }
+});
+
+test("the encoders leave out an assistant message whose blocks are all empty text, and can return no messages", () => {
+  const message = (
+    id: string,
+    role: CanonicalMessage["role"],
+    content: CanonicalMessage["content"],
+  ): CanonicalMessage => ({ id, role, createdAt: EMPTY_AT, content });
+  const emptyText = message("e1", "assistant", [{ type: "text", text: "" }]);
+  const twoEmpty = message("e2", "assistant", [
+    { type: "text", text: "" },
+    { type: "text", text: "" },
+  ]);
+  const context = [
+    message("u1", "user", [{ type: "text", text: "task" }]),
+    emptyText,
+    message("u2", "user", [{ type: "text", text: "go on" }]),
+    twoEmpty,
+    message("a1", "assistant", [{ type: "text", text: "done" }]),
+  ];
+  const anthropic = toAnthropicInput(context) as {
+    messages: Array<{ role: string; content: Wire }>;
+  };
+  assert.deepEqual(
+    anthropic.messages.map((entry) => [
+      entry.role,
+      entry.content.map((block) => block.text),
+    ]),
+    [
+      ["user", ["task"]],
+      ["user", ["go on"]],
+      ["assistant", ["done"]],
+    ],
+  );
+  assert.deepEqual(
+    (toOpenAIChatInput(context) as Wire).map((entry) => [
+      entry.role,
+      entry.content,
+    ]),
+    [
+      ["user", "task"],
+      ["user", "go on"],
+      ["assistant", "done"],
+    ],
+  );
+  assert.deepEqual(
+    (toOpenAIInput(context) as Wire).map((item) => [
+      item.role,
+      (item.content as Wire).map((part) => part.text),
+    ]),
+    [
+      ["user", ["task"]],
+      ["user", ["go on"]],
+      ["assistant", ["done"]],
+    ],
+  );
+  // With nothing else to send the result holds no messages; the system
+  // prompt of the Anthropic shape is still returned.
+  const onlyEmpty = [
+    message("s1", "system", [{ type: "text", text: "be brief" }]),
+    emptyText,
+    message("e3", "assistant", []),
+  ];
+  const bare = toAnthropicInput(onlyEmpty) as {
+    system?: unknown;
+    messages: unknown[];
+  };
+  assert.deepEqual(bare.messages, []);
+  assert.notEqual(bare.system, undefined);
+  assert.deepEqual(toOpenAIChatInput([emptyText, twoEmpty]), []);
+  assert.deepEqual(toOpenAIInput([emptyText, twoEmpty]), []);
+  // An empty text block beside something that is sent stays as it was, and
+  // so does an empty text message of another role.
+  const withCall = message("a2", "assistant", [
+    { type: "text", text: "" },
+    { type: "tool_call", id: "call_9", name: "read", input: {} },
+  ]);
+  assert.deepEqual(
+    (
+      toAnthropicInput([context[0]!, withCall]) as {
+        messages: Array<{ content: Wire }>;
+      }
+    ).messages[1]!.content.map((block) => block.type),
+    ["text", "tool_use"],
+  );
+  assert.equal(
+    (
+      toOpenAIChatInput([
+        message("u3", "user", [{ type: "text", text: "" }]),
+      ]) as Wire
+    ).length,
+    1,
+  );
 });

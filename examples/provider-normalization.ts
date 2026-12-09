@@ -98,12 +98,16 @@ console.log(
   "anthropic wire messages:",
   toAnthropicInput(transcript).messages.map((message) => message.role),
 );
-// Encoders never silently drop content. The Anthropic thinking block has no
-// native OpenAI form, so the default throws; `unencodable: "describe"`
-// replaces it with an explicit text placeholder instead.
+// Reasoning is the one kind of block an encoder leaves out without an error.
+// The signed Anthropic thinking block has no OpenAI form, and a text
+// placeholder in its place would break the provider's reasoning contract, so
+// the OpenAI encoder omits it; the journal still has it. Any other block the
+// target cannot express (an image with no provider payload, say) makes the
+// encoder throw, unless `unencodable: "describe"` asks for an explicit text
+// placeholder instead.
 console.log(
   "openai wire items:",
-  toOpenAIInput(transcript, { unencodable: "describe" }).map(
+  toOpenAIInput(transcript).map(
     (item) => (item as { type?: string }).type ?? "message",
   ),
 );

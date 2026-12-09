@@ -24,6 +24,24 @@ export interface NormalizeProviderOptions {
   latencyMs?: number;
   requestId?: string;
   preserveUnknownBlocks?: boolean;
+  /**
+   * Keep, on each content block, the provider's own block it was made from
+   * (`providerMetadata.raw`). Default true. The encoders use that copy to
+   * send a block back to its own provider as it came.
+   *
+   * With `false`, reasoning from `fromAnthropicMessage()` and
+   * `fromOpenAIResponse()` can no longer be sent back to its provider.
+   * `toAnthropicInput()` and `toOpenAIInput()` rebuild a thinking block or
+   * a reasoning item from this copy, or from the block's `details`, which
+   * only `fromOpenAIChatCompletion()` fills; they do not rebuild one from
+   * the canonical `text` and `signature`. Without the copy they leave the
+   * reasoning block out, with no error and no placeholder. Anthropic
+   * expects the thinking blocks of a tool-use turn back with the tool
+   * results when extended thinking is on, so such a request may be refused.
+   * Reasoning from Chat Completions is carried in `details` and is not
+   * affected. Set `false` only for transcripts that are not sent back to a
+   * model that reasons.
+   */
   preserveProviderMetadata?: boolean;
   /** Prefer this over inline raw responses when an ArtifactStore is available. */
   rawArtifact?: ArtifactRef;
@@ -51,6 +69,24 @@ export interface ProviderEncodeOptions {
    * (`auto`). Has no effect on models that do not accept images.
    */
   imageDetail?: "auto" | "low" | "high";
+  /**
+   * What to do with a tool call whose `inputParseError` is set: one whose
+   * arguments did not parse, usually because the output was cut off inside
+   * the call. The default, `"throw"`, rejects the encode. `"encode"` sends
+   * the call with the `input` it was journaled with, which the kernel's
+   * normalizers set to `{ raw: "<the unparsed text>" }`, so the provider
+   * sees a well-formed call and the tool result that answers it. Use it
+   * with the loop's `recoverMalformedToolCalls`, which journals such calls
+   * and gives each an error result.
+   *
+   * `"encode"` sends the whole unparsed text, as `{ raw }`, with every
+   * later request for as long as the message is in the context: a call cut
+   * off after thousands of tokens of arguments costs those tokens again on
+   * each turn. The encoders do not shorten it. A host that wants it smaller
+   * rewrites the call's `input` in the messages it passes to the encoder
+   * (a truncated `raw`, or `{}`), leaving the journal as it is.
+   */
+  malformedToolCalls?: "throw" | "encode";
 }
 
 type UnencodableMode = NonNullable<ProviderEncodeOptions["unencodable"]>;
@@ -833,6 +869,17 @@ function encodeMode(options: ProviderEncodeOptions): UnencodableMode {
   return options.unencodable ?? "throw";
 }
 
+function encodesMalformedToolCalls(options: ProviderEncodeOptions): boolean {
+  if (
+    options.malformedToolCalls !== undefined &&
+    options.malformedToolCalls !== "throw" &&
+    options.malformedToolCalls !== "encode"
+  ) {
+    throw new TypeError('malformedToolCalls must be "throw" or "encode"');
+  }
+  return options.malformedToolCalls === "encode";
+}
+
 function blockArtifact(block: ContentBlock): ArtifactRef | undefined {
   switch (block.type) {
     case "image":
@@ -1025,7 +1072,9 @@ function anthropicResultContent(
 function assertCanonicalForEncoding(
   provider: string,
   messages: CanonicalMessage[],
+  options: ProviderEncodeOptions,
 ): void {
+  const encodeMalformed = encodesMalformedToolCalls(options);
   try {
     assertJsonSerializable(messages);
   } catch (error) {
@@ -1093,7 +1142,7 @@ function assertCanonicalForEncoding(
             fail("name must be a non-empty string");
           if (!Object.prototype.hasOwnProperty.call(block, "input"))
             fail("input is required");
-          if (block.inputParseError !== undefined)
+          if (block.inputParseError !== undefined && !encodeMalformed)
             fail("cannot encode malformed tool arguments");
           break;
         case "tool_result":
@@ -1182,9 +1231,33 @@ function assertCanonicalForEncoding(
 }
 
 /**
+ * Whether an assistant message has blocks and every one of them is a text
+ * block with empty text. Providers refuse an empty text block, and such a
+ * message says nothing, so the encoders leave it out like a message with no
+ * blocks at all.
+ */
+function isEmptyTextReply(message: CanonicalMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    message.content.length > 0 &&
+    message.content.every((block) => block.type === "text" && block.text === "")
+  );
+}
+
+/**
  * Encodes canonical messages for OpenAI Responses API `input`. Unsupported
  * blocks fail loudly so provider input is never silently weakened, unless the
  * caller opts into explicit `unencodable: "describe"` downgrades.
+ *
+ * An assistant message that encodes to nothing is left out: one with no
+ * content blocks (a model call that was aborted before any output, or that
+ * ended with none), one whose blocks are all text blocks with empty text,
+ * or one with nothing but reasoning that cannot be sent back to this
+ * provider. Such a message has no tool call, so no tool result depends on
+ * it. The journal and the projection keep the message; only the provider
+ * input omits it. The result can therefore hold fewer items than there are
+ * messages, and none at all when every message given is such a message;
+ * a host that sends the result to the provider checks for that.
  */
 export function toOpenAIInput(
   messages: CanonicalMessage[],
@@ -1204,10 +1277,12 @@ export function toOpenAIInput(
       "toOpenAIInput does not relay tool-result images; toolResultImages is an option of toOpenAIChatInput",
     );
   }
-  assertCanonicalForEncoding("openai", messages);
+  assertCanonicalForEncoding("openai", messages, options);
   const items: UnknownRecord[] = [];
 
   for (const source of messages) {
+    // A reply of nothing but empty text is left out; see the JSDoc.
+    if (isEmptyTextReply(source)) continue;
     const textType = source.role === "assistant" ? "output_text" : "input_text";
     let messageContent: UnknownRecord[] = [];
     const flushMessage = (): void => {
@@ -1479,6 +1554,18 @@ function assertBreakpointPlan(provider: string, lifetimes: CacheTtl[]): void {
  * Encodes canonical messages for Anthropic Messages API. With `cache` hints
  * the system prompt and the tail of the message list carry `cache_control`
  * breakpoints; without them the output is unchanged.
+ *
+ * An assistant message that encodes to nothing is left out: one with no
+ * content blocks (a model call that was aborted before any output, or that
+ * ended with none), one whose blocks are all text blocks with empty text,
+ * or one with nothing but reasoning that cannot be sent back to this
+ * provider. Such a message has no tool call, so no tool result depends on
+ * it. The journal and the projection keep the message; only the provider
+ * input omits it. `messages` can therefore be shorter than the list given,
+ * and empty when every message that is not a system message is such a
+ * message; a host that sends the result to the provider checks for that.
+ * A message of any other role that encodes to nothing is still rejected
+ * (`Anthropic messages cannot be empty`).
  */
 export function toAnthropicInput(
   messages: CanonicalMessage[],
@@ -1505,7 +1592,7 @@ export function toAnthropicInput(
       "toAnthropicInput places an image inside its tool_result and has no relay; toolResultImages is an option of toOpenAIChatInput",
     );
   }
-  assertCanonicalForEncoding("anthropic", messages);
+  assertCanonicalForEncoding("anthropic", messages, options);
   const systemParts: string[] = [];
   for (const source of messages.filter(
     (message) => message.role === "system",
@@ -1528,6 +1615,8 @@ export function toAnthropicInput(
   let previousRole: CanonicalMessage["role"] | undefined;
   for (const source of messages) {
     if (source.role === "system") continue;
+    // A reply of nothing but empty text is left out; see the JSDoc.
+    if (isEmptyTextReply(source)) continue;
     const content: UnknownRecord[] = [];
     for (const block of source.content) {
       switch (block.type) {
@@ -1659,6 +1748,8 @@ export function toAnthropicInput(
       }
     }
     if (content.length === 0) {
+      // A reply with nothing to send back is left out; see the JSDoc.
+      if (source.role === "assistant") continue;
       throw new ProviderEncodingError(
         "anthropic",
         "message",
@@ -1739,6 +1830,17 @@ export function toAnthropicTools(
  * shape, which OpenRouter and most OpenAI-compatible endpoints accept.
  * Unsupported blocks fail loudly unless the caller opts into explicit
  * `unencodable: "describe"` downgrades.
+ *
+ * An assistant message with no content blocks is left out (a model call
+ * that was aborted before any output, or that ended with none), and so is
+ * one whose blocks are all text blocks with empty text. Such a message has
+ * no tool call, so no tool result depends on it. The journal and the
+ * projection keep the message; only the provider input omits it. The
+ * result can therefore hold fewer messages than were given, and none at
+ * all when every message given is such a message; a host that sends the
+ * result to the provider checks for that. An assistant message that has
+ * other blocks and no text is still sent with `content: null`, as before,
+ * including one whose only block is reasoning that is not echoed.
  */
 export function toOpenAIChatInput(
   messages: CanonicalMessage[],
@@ -1755,7 +1857,7 @@ export function toOpenAIChatInput(
     throw new TypeError('toolResultImages must be "reject" or "relay"');
   }
   const relay = options.toolResultImages === "relay";
-  assertCanonicalForEncoding("openai-chat", messages);
+  assertCanonicalForEncoding("openai-chat", messages, options);
   const wire: UnknownRecord[] = [];
   // Images taken out of the tool results of the turn being encoded. Every
   // tool message answering one assistant turn must directly follow it, so
@@ -1868,6 +1970,9 @@ export function toOpenAIChatInput(
             );
         }
       }
+      // A reply with no content at all, or with nothing but empty text, is
+      // left out; see the JSDoc.
+      if (source.content.length === 0 || isEmptyTextReply(source)) continue;
       wire.push({
         role: "assistant",
         content: text.length === 0 ? null : text.join("\n"),

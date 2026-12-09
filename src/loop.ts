@@ -10,7 +10,10 @@ import type { JournalStore } from "./journal.js";
 import { receiveMailbox, type MailboxStore } from "./mailbox.js";
 import {
   AWAITING_AUTHORIZATION_STATUS,
+  DENIED_STATUS,
   EVENT_TYPES,
+  MALFORMED_CALL_STATUS,
+  OUTPUT_LIMIT_CONTINUATION_STATUS,
   messageEvent,
   projectContext,
 } from "./projection.js";
@@ -22,6 +25,7 @@ import type {
   AppendEventInput,
   CanonicalMessage,
   ContextProjection,
+  HeldCall,
   ImmutableRunConfig,
   JournalEvent,
   LoopLimitKind,
@@ -30,8 +34,143 @@ import type {
   ModelStreamEvent,
   ModelTelemetry,
   NormalizedModelResponse,
+  TokenUsage,
   ToolCallBlock,
 } from "./protocol.js";
+
+/**
+ * Opt-in recovery from a tool call whose arguments did not parse, usually
+ * because the model's output was cut off part-way through the call.
+ */
+export interface MalformedToolCallRecovery {
+  /**
+   * How many cut-off turns in a row the loop answers and follows with
+   * another model call. One more ends the run `limited` with
+   * `kind: "malformed_tool_calls"` and `limit` set to this number. A
+   * non-negative safe integer; 0 journals the turn and its error results
+   * and ends the run without asking the model again.
+   *
+   * There is no default: unset, there is no bound. Without it and without a
+   * `budget`, a model that is cut off the same way every time is asked
+   * again until the host cancels. The bound and the budget are the host's
+   * backstops.
+   *
+   * The count is shared with `continueAfterOutputLimit`: it is the number
+   * of cut-off turns in a row of either kind, read from the journal. Each
+   * option's bound is applied to turns of its own kind only. So when only
+   * this option sets a bound, a turn with a malformed call ends the run
+   * once that many cut-off turns of either kind came directly before it,
+   * and an answer cut off at the output limit is always continued.
+   */
+  maxConsecutive?: number;
+  /**
+   * Words the error tool result of a malformed call, in place of the default
+   * text, so a host can name its own tools or give its own advice. Either a
+   * non-empty string, used as it is for every malformed call, or a function
+   * that words the result of one call: the default names the tool, the
+   * parse error, and the stop reason, and a fixed string cannot.
+   *
+   * A function is called once for each malformed call, live and in crash
+   * repair, before any call of that turn is authorized or executed. It
+   * receives a copy and must return a non-empty string synchronously. Only
+   * the text changes, for a string as for a function: the result is still
+   * an error result with `metadata.status: "malformed_call"`,
+   * `metadata.parseError` and `metadata.stopReason`.
+   *
+   * If the function throws or returns anything else, the loop call ends
+   * `failed` with the problem in the journaled outcome, and every malformed
+   * call of that turn is answered with the default text below instead. A
+   * malformed call is not left without its result, because a later loop
+   * call that does not set this option would end `failed` on it every
+   * time. No other call of the turn is authorized or run: they stay
+   * never-started, and crash repair runs them at the start of the next loop
+   * call, which does not ask this function about the calls already
+   * answered.
+   *
+   * Unset, the text is: `Tool "<name>" was not run: its arguments were
+   * incomplete or not valid JSON (<parse error>).`, then ` The model output
+   * stopped with reason "<stop reason>".` when the journal says, then
+   * ` Send the call again with complete arguments. If the output limit cut
+   * it off, do the work in smaller steps.`
+   */
+  message?: string | ((call: MalformedToolCallDescription) => string);
+}
+
+/** What `MalformedToolCallRecovery.message` is asked to word a result for. */
+export interface MalformedToolCallDescription {
+  /**
+   * A copy of the call as it was journaled. `call.name` is the tool, and
+   * `call.input` is whatever the normalizer kept of the unparsed arguments
+   * (`{ raw: "<text>" }` from the kernel's normalizers).
+   */
+  call: ToolCallBlock;
+  /** The call's `inputParseError`. */
+  parseError: string;
+  /**
+   * Stop reason of the model response that issued the call, for example
+   * `length`. Null when the journal does not say, which crash repair can
+   * meet in a journal it did not write; it is never guessed.
+   */
+  stopReason: string | null;
+}
+
+/** Opt-in continuation of plain text that stopped at the output limit. */
+export interface OutputLimitContinuation {
+  /**
+   * How many cut-off turns in a row the loop follows with a continuation
+   * message and another model call. One more ends the run `limited` with
+   * `kind: "output_limit"` and `limit` set to this number. A non-negative
+   * safe integer; with 0 a cut-off answer ends the run `limited` at once.
+   *
+   * There is no default: unset, there is no bound. Without it and without a
+   * `budget`, a model whose answer is cut off every time is asked to
+   * continue until the host cancels. The bound and the budget are the
+   * host's backstops.
+   *
+   * The count is shared with `recoverMalformedToolCalls`: it is the number
+   * of cut-off turns in a row of either kind, read from the journal. Each
+   * option's bound is applied to turns of its own kind only. So when only
+   * this option sets a bound, a cut-off answer ends the run once that many
+   * cut-off turns of either kind came directly before it, and a turn with a
+   * malformed call is always answered and followed by another model call.
+   */
+  maxConsecutive?: number;
+  /**
+   * Text of the user message that asks the model to go on, in place of the
+   * default. Either a non-empty string, used as it is every time, or a
+   * function that words one request, so the text can depend on the answer
+   * that was cut off or on how many times in a row the model has been
+   * asked.
+   *
+   * A function is called once for each continuation message, live and when
+   * a loop call continues an answer an earlier one left cut off. It
+   * receives a copy and must return a non-empty string synchronously. If it
+   * throws or returns anything else, the loop call ends `failed` with the
+   * problem in the journaled outcome and no continuation message is
+   * appended. The answer is still the end of the context, so the next loop
+   * call that sets this option asks the function again.
+   *
+   * Unset, the text is: `Your previous message reached the output limit and
+   * was cut off. Continue exactly where it stopped.`
+   */
+  message?: string | ((cutOff: OutputLimitContinuationDescription) => string);
+}
+
+/** What `OutputLimitContinuation.message` is asked to word a request for. */
+export interface OutputLimitContinuationDescription {
+  /**
+   * A copy of the assistant message that stopped at the output limit, as it
+   * was journaled.
+   */
+  message: CanonicalMessage;
+  /**
+   * How many cut-off turns in a row this one makes, counting it: 1 for the
+   * first. It is the count `maxConsecutive` bounds, read from the journal,
+   * and it counts turns answered under `recoverMalformedToolCalls` as well
+   * as continued answers.
+   */
+  consecutive: number;
+}
 
 export interface ModelRequest {
   sessionId: string;
@@ -46,11 +185,213 @@ export interface ModelRequest {
   onStream?: (event: ModelStreamEvent) => void;
 }
 
+/**
+ * Calls the model once and returns its normalized response.
+ *
+ * `signal` is the loop's `signal` option. The supported way to have an
+ * aborted call end the loop call `cancelled` is to catch the abort and
+ * return a response whose `telemetry.stopReason` is `aborted`, with whatever
+ * content had arrived (none is accepted).
+ *
+ * Known limitation: an invoker that throws because of the abort is treated
+ * as any other thrown call. The call is journaled with `error`, the retry
+ * hook is not consulted because the signal is aborted, and the loop call
+ * ends `failed` with the thrown message, not `cancelled`. The loop does not
+ * guess that a throw was a cancellation.
+ */
 export interface ModelInvoker {
   invoke(
     request: ModelRequest,
     signal?: AbortSignal,
   ): Promise<NormalizedModelResponse>;
+}
+
+/**
+ * Telemetry a host observed for a model call before it failed: any subset of
+ * `ModelTelemetry`, with any subset of `usage`. `latencyMs` is not here; it
+ * is `ModelCallError.latencyMs`.
+ */
+export type ModelCallFailureTelemetry = Partial<
+  Omit<ModelTelemetry, "latencyMs" | "usage">
+> & { usage?: Partial<TokenUsage> };
+
+/**
+ * What a `ModelCallError` can carry besides its message. Every field is
+ * optional, and none is validated by the constructor.
+ */
+export interface ModelCallErrorOptions {
+  /**
+   * What the host knows about the failure, as JSON-serializable data: an
+   * HTTP status, a provider error code, whether it was a network outage or
+   * a stream cut, how many bytes arrived. The kernel records it and does
+   * not read it; the shape is the host's own.
+   *
+   * An object property whose value is `undefined` is left out, at any
+   * depth, as `JSON.stringify` leaves it out, so an optional field may be
+   * written `{ httpStatus: response?.status }`. Anything else that is not
+   * JSON still cannot be journaled: a function, a bigint, a symbol, a
+   * non-finite number, `undefined` inside an array, a class instance, a
+   * cycle. The whole `detail` is then left out and `failure.invalid` says
+   * why.
+   */
+  detail?: unknown;
+  /** How long the call ran before it failed, in milliseconds. */
+  latencyMs?: number;
+  /**
+   * What the provider reported before the failure, when it reported
+   * anything: a request id, the served model, usage so far, a cost.
+   */
+  telemetry?: ModelCallFailureTelemetry;
+  /** The underlying error, kept as `Error.cause`. Not journaled. */
+  cause?: unknown;
+}
+
+/**
+ * What the loop journals as `failure` on the `model.call.completed` event of
+ * a model call that threw a `ModelCallError`: the fields the error carried,
+ * each only when it was given and valid.
+ */
+export interface ModelCallFailure {
+  /**
+   * `ModelCallError.detail`, copied without object properties whose value
+   * was `undefined`. Typed `unknown` because its shape is the host's: the
+   * kernel never reads it, and a reader narrows it to what its own invoker
+   * writes.
+   */
+  detail?: unknown;
+  /** `ModelCallError.latencyMs`. */
+  latencyMs?: number;
+  /**
+   * `ModelCallError.telemetry`, copied field by field: every field that is
+   * valid is here, and one that is not is left out and named in `invalid`.
+   * A `latencyMs` inside it is never kept; the latency of a failed call is
+   * `ModelCallError.latencyMs`.
+   */
+  telemetry?: ModelCallFailureTelemetry;
+  /**
+   * One sentence for each field the error carried that could not be
+   * journaled (a `detail` that is not JSON, a negative `latencyMs`, a
+   * malformed figure inside `telemetry`). That field is left out; the others
+   * are kept, and the run goes on as for any thrown call. Absent when every
+   * given field was valid.
+   */
+  invalid?: string[];
+  /**
+   * Present when the error said something about what the call consumed and
+   * its cost cannot be read from it: a `telemetry.costUsd` that was given
+   * and is not a non-negative finite number, a `telemetry` that could not
+   * be read at all, or, with no `costUsd`, a usage figure that is malformed.
+   * The value is the reason. The budget and the telemetry projection then
+   * count the call as unpriced, never as free.
+   */
+  unpriced?: string;
+}
+
+/**
+ * An error a `ModelInvoker` may throw to say more about a failed call than a
+ * message string can. A model invocation that throws is journaled as a
+ * `model.call.completed` event with `error` (the message) and placeholder
+ * telemetry (`latencyMs: 0`, zero usage, `stopReason: "error"`). When, and
+ * only when, the thrown value is a `ModelCallError` (`isModelCallError()`
+ * is true for it), the event also carries `failure`: the `detail`,
+ * `latencyMs` and `telemetry` given here.
+ * `error` and the placeholder `telemetry` are journaled exactly as for any
+ * other thrown value, so readers that know nothing of `failure` see what
+ * they always saw. Any other thrown value journals no `failure`.
+ *
+ * Throwing it changes nothing else about the turn: `modelRetryDelayMs`
+ * receives this same error object and decides whether to retry, and without
+ * a retry the run ends `failed` with the message.
+ *
+ * Budget. What the error says the call consumed is counted, and a cost that
+ * is not known is never counted as zero:
+ *
+ * - no `telemetry`, or telemetry that reports no cost and no tokens (a
+ *   request id, say, or usage that is all zeros): the call is free, as any
+ *   other thrown call is;
+ * - a valid `telemetry.costUsd`: that cost is counted;
+ * - usage above zero and no `costUsd`: the budget's `priceModelCall` is
+ *   asked, with the placeholder telemetry overlaid with what the error
+ *   reported; with no such hook the call is unpriced, and a cost bound
+ *   cannot be enforced, exactly as for a completed call with no cost;
+ * - a `costUsd` that was given and is not a non-negative finite number, a
+ *   `telemetry` that cannot be read, or, with no `costUsd`, a malformed
+ *   usage figure: the call is unpriced, whatever hook there is.
+ *
+ * `telemetry.usage` tokens are counted toward `maxTokens`.
+ * `measureBudgetUsage()` and `telemetryProjection` read the same fields and
+ * agree. The budget is checked before each retry of the call as well as
+ * before each turn.
+ *
+ * The constructor does not validate. The loop reads `telemetry` field by
+ * field: a field it cannot journal is left out and named in
+ * `failure.invalid`, the valid ones are kept, and it never fails the run.
+ * The loop recognises the class with `isModelCallError()`, not with
+ * `instanceof`, so an error built by a second copy of the kernel in the
+ * same process is journaled the same way.
+ *
+ * ```ts
+ * throw new ModelCallError("stream ended after 900 s", {
+ *   detail: { kind: "stream_cut", httpStatus: 200 },
+ *   latencyMs: 900_000,
+ *   telemetry: { requestId: "req_123", usage: { outputTokens: 4096 } },
+ * });
+ * ```
+ */
+export class ModelCallError extends Error {
+  /** See `ModelCallErrorOptions.detail`. */
+  readonly detail?: unknown;
+  /** See `ModelCallErrorOptions.latencyMs`. */
+  readonly latencyMs?: number;
+  /** See `ModelCallErrorOptions.telemetry`. */
+  readonly telemetry?: ModelCallFailureTelemetry;
+
+  constructor(message: string, options: ModelCallErrorOptions = {}) {
+    super(
+      message,
+      options.cause === undefined ? undefined : { cause: options.cause },
+    );
+    this.name = "ModelCallError";
+    if (options.detail !== undefined) this.detail = options.detail;
+    if (options.latencyMs !== undefined) this.latencyMs = options.latencyMs;
+    if (options.telemetry !== undefined) this.telemetry = options.telemetry;
+  }
+}
+
+const MODEL_CALL_ERROR_BRAND = Symbol.for(
+  "@sagapranav/harness-kernel/ModelCallError",
+);
+Object.defineProperty(ModelCallError.prototype, MODEL_CALL_ERROR_BRAND, {
+  value: true,
+});
+
+/**
+ * Whether `value` is a `ModelCallError`, from this copy of the kernel or
+ * from another one. Two copies can be installed side by side (a host and
+ * a provider adapter each resolving their own), and then `instanceof` is
+ * false for an error built by the other copy. The class is recognised by a
+ * `Symbol.for()` mark on its prototype, which every copy shares. The loop
+ * uses this check, so a `ModelCallError` from any copy journals its
+ * `failure`; use it in a retry hook for the same reason. Never throws.
+ *
+ * Any object that carries the mark is accepted, by design: that is what
+ * lets one copy recognise another's error, and it means the check is a
+ * recognition of intent, not a proof of origin. A value an invoker throws
+ * with the mark on it is read as a `ModelCallError`, so its `telemetry` is
+ * journaled and its cost and tokens are counted, field by field under the
+ * same checks as for the class itself. An invoker is the host's own code
+ * and can already report any cost by returning a response.
+ */
+export function isModelCallError(value: unknown): value is ModelCallError {
+  try {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      (value as Record<symbol, unknown>)[MODEL_CALL_ERROR_BRAND] === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 export interface ActionExecutor {
@@ -61,10 +402,24 @@ export interface ActionExecutor {
 }
 
 /**
- * Spend bounds checked before every new model call. Usage is measured from
- * the journal, never from process memory, so it survives crashes and
+ * Spend bounds checked before every new model call: before each turn, and
+ * before each retry of a model call that threw. Usage is measured from the
+ * journal, never from process memory, so it survives crashes and
  * continuations. A limit is the amount that may be used: once measured usage
  * reaches it, no further model call starts.
+ *
+ * The bounds stop model calls, not the work a model call already asked for.
+ * A tool call the model has issued is completed: the calls of the turn under
+ * way are executed, and so is a call that a crash left unstarted, even when
+ * the journal already shows a bound reached (`maxActions` included). The
+ * run then stops before the next model call. So usage can pass a bound by
+ * what one model call and its tool calls consume.
+ *
+ * A stop before a turn returns `limited` with the turns completed so far; a
+ * stop before a retry returns `limited` with the turn under way counted.
+ * Under `maxCostUsd`, a call whose cost is unknown ends the run `failed`
+ * instead (`budget.maxCostUsd cannot be enforced: ...`) at the same two
+ * points.
  */
 export interface LoopBudget {
   /** Total model cost in USD. Requires every call to be priceable. */
@@ -73,6 +428,15 @@ export interface LoopBudget {
   maxTokens?: number;
   /** Total `action.started` events, i.e. side effects begun. */
   maxActions?: number;
+  /**
+   * Total `model.call.started` events, i.e. model calls begun: every attempt
+   * of every turn, including one that threw, one whose response was
+   * rejected, and one lost to a crash. Unlike `maxTurns`, which counts the
+   * turns of one `runAgentLoop()` invocation in memory, this is measured
+   * from the journal, so it holds across checkpoints, continuations, and
+   * crashes.
+   */
+  maxModelCalls?: number;
   /**
    * `session` (default) counts the whole journal. `run` counts events after
    * the most recent `run.completed` whose outcome is not `checkpointed`, so a
@@ -95,6 +459,15 @@ export interface LoopBudget {
 }
 
 export interface AgentLoopOptions {
+  /**
+   * The session whose journal the loop reads and appends to. The loop does
+   * not check that the session was created: it reads whatever
+   * `journal.read(sessionId)` returns. An id with an empty journal gets a
+   * model call with an empty context (plus what `project` adds), and its
+   * journal then has no `session.started` event. Create the session first,
+   * with `SessionManager.create()` or `fork()`, when anything reads that
+   * event or the session catalog.
+   */
   sessionId: string;
   config: ImmutableRunConfig;
   journal: JournalStore;
@@ -104,7 +477,50 @@ export interface AgentLoopOptions {
   mailbox?: MailboxStore;
   /** Maximum pending observations incorporated per boundary. Default 100. */
   maxMailboxMessagesPerTurn?: number;
+  /**
+   * Asks the loop to stop. The loop reads it before each turn and after the
+   * wait before a retry of a model call, and ends `cancelled` there.
+   *
+   * Crash repair reads it too. A loop call whose signal is aborted when it
+   * starts, or becomes aborted during crash repair, calls no host function
+   * from then on: not `reconcileAction`, not a `message` function of the
+   * cut-off options, not `authorizeAction`, not the executor. Repair ends
+   * at the first step that would need one of them and the loop call ends
+   * `cancelled` with `turns: 0`; the next loop call repairs the rest. What
+   * needs no host function and comes before that step is still written: a
+   * result message that was lost, the result of a call the gate had denied,
+   * the result of a malformed call or a continuation request worded by a
+   * fixed text or the default. Calls are settled in source order, so a
+   * journaled denial or hold that stands after the first call that needs
+   * the executor is written by the next loop call. Two outcomes are not
+   * changed by the signal, because they need no host function: an action
+   * with no receipt and no `reconcileAction` still ends the loop call
+   * `checkpointed`, and a finished turn whose outcome was lost is still
+   * replayed.
+   *
+   * The signal is also passed to the model invoker and to every executor,
+   * which decide for themselves what to do with it. The loop does not
+   * abandon them: the tool calls of a turn under way are completed and
+   * answered before the loop call ends. See `ModelInvoker` for how an
+   * aborted model call ends `cancelled`.
+   */
   signal?: AbortSignal;
+  /**
+   * The most turns (model calls that returned a response) this loop call
+   * makes. A non-negative safe integer. When the last of them leaves work to
+   * do, the loop call ends `limited` with `limit` set to this number (and
+   * `kind: "turns"` when a `budget` is configured). `0` repairs what an
+   * earlier loop call left and ends `limited` without a model call.
+   *
+   * There is no default: unset, the loop call has no turn limit and runs
+   * until the model finishes, a checkpoint, a failure, a cancellation, or a
+   * bound the host set (`budget`, a `maxConsecutive` of the cut-off
+   * options). Before 0.3.2 an unset `maxTurns` meant 100; pass
+   * `maxTurns: 100` for that. It is the host's backstop against a model
+   * that never finishes. The model is not told about it, and it counts in
+   * memory for one loop call: `budget.maxModelCalls` is the bound that holds
+   * across checkpoints and crashes.
+   */
   maxTurns?: number;
   /** Host hook for renewing queue/session leases before every bounded turn. */
   beforeTurn?: () => Promise<void>;
@@ -133,7 +549,10 @@ export interface AgentLoopOptions {
   /**
    * Retry policy for thrown model invocations. Return a delay in milliseconds
    * to retry the same turn, or null to record a failed outcome. Every attempt
-   * is journaled as its own model.call.started/completed pair.
+   * is journaled as its own model.call.started/completed pair. `error` is
+   * the value the invoker threw, untouched: a `ModelCallError` arrives as
+   * that object, with its `detail`, so the policy can tell an outage from a
+   * rate limit without parsing the message.
    */
   modelRetryDelayMs?: (
     error: unknown,
@@ -158,9 +577,10 @@ export interface AgentLoopOptions {
     invocation: ActionInvocation,
   ) => Promise<ActionAuthorization>;
   /**
-   * Stop before a new model call once journaled cost, tokens, or started
-   * actions reach a bound. Appends budget.exceeded and returns a `limited`
-   * outcome naming the bound in `kind`.
+   * Stop before a new model call, a retry included, once journaled cost,
+   * tokens, started actions, or started model calls reach a bound. Appends
+   * budget.exceeded and returns a `limited` outcome naming the bound in
+   * `kind`. See `LoopBudget` for when the bounds are read.
    */
   budget?: LoopBudget;
   /**
@@ -190,6 +610,57 @@ export interface AgentLoopOptions {
    * cost a model call either. Unset, `completesRun` is ignored.
    */
   completeOnReceipt?: boolean;
+  /**
+   * Keep going when a tool call's arguments did not parse (`inputParseError`
+   * on the block), which is what a response cut off inside a tool call looks
+   * like. Unset, such a response is a protocol error: the run ends `failed`
+   * and the assistant message is not journaled. Set, the message is
+   * journaled as it arrived, the malformed call is never shown to the gate
+   * and never executed, and it gets an error tool result that names the
+   * parse error and the stop reason, so the model can send the call again.
+   * The other calls of the turn run as usual. `message` lets the host word
+   * the error result.
+   *
+   * `true` is the option with nothing set: the default text and no bound.
+   * `maxConsecutive` bounds how many cut-off turns in a row are answered
+   * this way. There is no bound unless the host sets one: without
+   * `maxConsecutive` and without a `budget`, a model that is cut off the
+   * same way every time is asked again until the host cancels. The bound
+   * and the budget are the host's backstops.
+   *
+   * A loop call that ends before the turn is settled still answers the
+   * malformed calls: when the gate or `message` fails (`failed`), and when
+   * crash repair is stopped by the signal after their wording is settled
+   * (`cancelled`). The results of that one turn can then be out of source
+   * order, since the malformed calls are answered ahead of the calls left
+   * for crash repair. Each result still names its call.
+   *
+   * A crash between the assistant message and its results is the one thing
+   * that leaves a malformed call unanswered, as does a loop call that is
+   * aborted before a `message` function could be asked. A loop call with
+   * the option answers it. One without the option does not execute it: it
+   * ends `failed` with `tool call <id> has invalid JSON arguments: <parse
+   * error>`, the error the live loop gives such a response, before the gate
+   * is asked and before any call of that turn runs, and it does so again
+   * until a loop call with the option has answered the call. So keep the
+   * option set on every later loop call of the session.
+   */
+  recoverMalformedToolCalls?: boolean | MalformedToolCallRecovery;
+  /**
+   * Keep going when a turn with no tool call stops with reason `length`.
+   * Unset, that ends the run `checkpointed` with the reason "model output
+   * limit reached". Set, the loop appends a user message asking the model
+   * to continue and takes another turn. `message` lets the host word the
+   * request, with a fixed text or a function.
+   *
+   * `true` is the option with nothing set: the default text and no bound.
+   * `maxConsecutive` bounds how many cut-off turns in a row are continued.
+   * There is no bound unless the host sets one: without `maxConsecutive`
+   * and without a `budget`, a model whose answer is cut off every time is
+   * asked to continue until the host cancels. The bound and the budget are
+   * the host's backstops.
+   */
+  continueAfterOutputLimit?: boolean | OutputLimitContinuation;
 }
 
 /** Reads through a function call so control flow narrowing cannot cache it. */
@@ -383,6 +854,8 @@ interface GatePendingCall {
   turnId: string | null;
   /** Which issuance of this call id this is; 1 unless the id was reused. */
   ordinal: number;
+  /** Stop reason of the model call that issued it, when the journal says. */
+  stopReason: string | null;
   denied: { decisionEventId: string; reason: string } | null;
   /** Non-null while the call is deferred; see `awaitingAuthorization`. */
   hold: CallHold | null;
@@ -440,19 +913,61 @@ export function inspectActionState(
  * journal records by call id belongs to the latest issuance of that id at
  * the time the fact was journaled, and a fact that names an invocation
  * belongs to the issuance that invocation started under.
+ *
+ * `scanToolCalls()` fills one of these per issuance. Crash repair
+ * (`scanActionState()`) and `projectToolCalls()` both read it, so the two
+ * cannot attribute a fact differently.
  */
 interface CallIssuance {
+  callId: string;
   /** Null until the message that issues the call is seen. */
   call: ToolCallBlock | null;
+  /** The `message.appended` event that issued the call, and its message. */
+  messageEventId: string;
+  messageSequence: number;
+  messageId: string;
+  sessionId: string;
   turnId: string | null;
   /** 1 for the first issuance of this id in the journal, 2 for the next. */
   ordinal: number;
+  stopReason: string | null;
   started: boolean;
   hasResult: boolean;
   hasPlaceholder: boolean;
   denied: { decisionEventId: string; reason: string } | null;
   ask: Omit<CallHold, "requestEventId"> | null;
   openRequestEventId: string | null;
+  openRequestSequence: number | null;
+  decisions: ToolCallDecision[];
+  requests: ToolCallAuthorizationRequest[];
+  results: ToolCallResult[];
+  /** Every invocation that started under this issuance, oldest first. */
+  invocations: ScannedInvocation[];
+  /** Every `action.completed` of those invocations, in journal order. */
+  completions: ToolCallCompletion[];
+}
+
+/** One invocation id, as `action.started` and `action.completed` name it. */
+interface ScannedInvocation {
+  /** The invocation as the latest event that names it carries it. */
+  invocation: ActionInvocation;
+  /** Its first `action.started` event, when the journal has one. */
+  started: ToolCallStart | null;
+  /** The `action.completed` events journaled for it, oldest first. */
+  completions: ToolCallCompletion[];
+  /** The call it started under; null when its call id is not a string. */
+  issuance: CallIssuance | null;
+}
+
+interface ToolCallScan {
+  /** Every issued call, in source order. */
+  issued: CallIssuance[];
+  /** Every invocation, in the order each first appeared. */
+  invocations: ScannedInvocation[];
+  /** The latest receipt that names each invocation id. */
+  receipts: Map<string, ActionReceipt>;
+  /** `metadata.status` of the latest message naming each invocation id. */
+  resultInvocationStatuses: Map<string, unknown>;
 }
 
 /**
@@ -491,11 +1006,11 @@ function issuedCallCounts(events: JournalEvent[]): Map<string, number> {
   return counts;
 }
 
-function scanActionState(events: JournalEvent[]): {
-  neverStarted: GatePendingCall[];
-  unresolved: ActionStateInspection["unresolved"];
-  missingResults: ActionStateInspection["missingResults"];
-} {
+/**
+ * Reads a journal once and attributes every tool-call fact to the issuance
+ * it belongs to. The one implementation of the attribution rule.
+ */
+function scanToolCalls(events: JournalEvent[]): ToolCallScan {
   // The latest issuance per call id, and every issued call in source order.
   const latest = new Map<string, CallIssuance>();
   const issued: CallIssuance[] = [];
@@ -504,32 +1019,59 @@ function scanActionState(events: JournalEvent[]): {
     let issuance = latest.get(callId);
     if (issuance === undefined) {
       issuance = {
+        callId,
         call: null,
+        messageEventId: "",
+        messageSequence: 0,
+        messageId: "",
+        sessionId: "",
         turnId: null,
         ordinal: 1,
+        stopReason: null,
         started: false,
         hasResult: false,
         hasPlaceholder: false,
         denied: null,
         ask: null,
         openRequestEventId: null,
+        openRequestSequence: null,
+        decisions: [],
+        requests: [],
+        results: [],
+        invocations: [],
+        completions: [],
       };
       latest.set(callId, issuance);
     }
     return issuance;
   };
-  const starts = new Map<string, ActionInvocation>();
-  const invocationIssuance = new Map<string, CallIssuance>();
+  // The latest accepted model response, until the message it produced is
+  // seen: the loop appends the two back to back under one turn id.
+  let completedCall: {
+    turnId: string | null;
+    stopReason: string | null;
+  } | null = null;
+  const starts = new Map<string, ScannedInvocation>();
+  // Where each decision is, for a request that names the one it follows.
+  const decisionSequences = new Map<string, number>();
   const receipts = new Map<string, ActionReceipt>();
   const resultInvocationStatuses = new Map<string, unknown>();
-  const start = (invocation: ActionInvocation): void => {
-    starts.set(invocation.invocationId, invocation);
-    if (invocationIssuance.has(invocation.invocationId)) return;
+  const start = (invocation: ActionInvocation): ScannedInvocation => {
+    let entry = starts.get(invocation.invocationId);
+    if (entry === undefined) {
+      entry = { invocation, started: null, completions: [], issuance: null };
+      starts.set(invocation.invocationId, entry);
+    } else {
+      entry.invocation = invocation;
+    }
+    if (entry.issuance !== null) return entry;
     const callId = record(invocation.call)?.id;
-    if (typeof callId !== "string") return;
+    if (typeof callId !== "string") return entry;
     const issuance = issuanceOf(callId);
     issuance.started = true;
-    invocationIssuance.set(invocation.invocationId, issuance);
+    issuance.invocations.push(entry);
+    entry.issuance = issuance;
+    return entry;
   };
 
   for (const event of events) {
@@ -539,9 +1081,31 @@ function scanActionState(events: JournalEvent[]): {
       // `ask` holds the call from the moment it is journaled, before its
       // request event exists, until a later allow or deny answers it.
       if (typeof data.callId !== "string") continue;
+      if (
+        data.decision !== "allow" &&
+        data.decision !== "deny" &&
+        data.decision !== "ask"
+      ) {
+        continue;
+      }
       const issuance = issuanceOf(data.callId);
+      const request = record(data.request);
+      decisionSequences.set(event.id, event.sequence);
+      issuance.decisions.push({
+        eventId: event.id,
+        sequence: event.sequence,
+        decision: data.decision,
+        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+        ...(typeof data.grant === "string" ? { grant: data.grant } : {}),
+        ...(request === null ? {} : { request }),
+        ...(typeof data.invocationId === "string"
+          ? { invocationId: data.invocationId }
+          : {}),
+        ...(typeof data.idempotencyKey === "string"
+          ? { idempotencyKey: data.idempotencyKey }
+          : {}),
+      });
       if (data.decision === "ask") {
-        const request = record(data.request);
         issuance.ask = {
           decisionEventId: event.id,
           ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
@@ -550,18 +1114,36 @@ function scanActionState(events: JournalEvent[]): {
       } else if (data.decision === "deny") {
         issuance.ask = null;
         issuance.openRequestEventId = null;
+        issuance.openRequestSequence = null;
         issuance.denied ??= {
           decisionEventId: event.id,
           reason: typeof data.reason === "string" ? data.reason : "",
         };
-      } else if (data.decision === "allow") {
+      } else {
         issuance.ask = null;
         issuance.openRequestEventId = null;
+        issuance.openRequestSequence = null;
       }
     } else if (event.type === EVENT_TYPES.authorizationRequested) {
-      if (typeof data.callId === "string") {
-        issuanceOf(data.callId).openRequestEventId = event.id;
-      }
+      if (typeof data.callId !== "string") continue;
+      const issuance = issuanceOf(data.callId);
+      const request = record(data.request);
+      const decisionSequence =
+        typeof data.decisionEventId === "string"
+          ? decisionSequences.get(data.decisionEventId)
+          : undefined;
+      issuance.requests.push({
+        eventId: event.id,
+        sequence: event.sequence,
+        ...(typeof data.decisionEventId === "string"
+          ? { decisionEventId: data.decisionEventId }
+          : {}),
+        ...(decisionSequence === undefined ? {} : { decisionSequence }),
+        ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+        ...(request === null ? {} : { request }),
+      });
+      issuance.openRequestEventId = event.id;
+      issuance.openRequestSequence = event.sequence;
     } else if (event.type === EVENT_TYPES.messageAppended) {
       const message =
         typeof data.message === "object" && data.message !== null
@@ -570,9 +1152,15 @@ function scanActionState(events: JournalEvent[]): {
       if (message !== null && Array.isArray(message.content)) {
         // A placeholder keeps the transcript paired while a call awaits
         // authorization; it is not the call's result.
-        const placeholder =
-          message.metadata?.status === AWAITING_AUTHORIZATION_STATUS;
+        const status = message.metadata?.status;
+        const placeholder = status === AWAITING_AUTHORIZATION_STATUS;
         const invocationId = message.metadata?.invocationId;
+        const messageId = typeof message.id === "string" ? message.id : "";
+        const issuedStopReason =
+          completedCall !== null && completedCall.turnId === event.turnId
+            ? completedCall.stopReason
+            : null;
+        if (message.role === "assistant") completedCall = null;
         for (const candidate of message.content) {
           const block = record(candidate);
           if (
@@ -582,16 +1170,21 @@ function scanActionState(events: JournalEvent[]): {
           ) {
             const ordinal = (counts.get(block.id) ?? 0) + 1;
             counts.set(block.id, ordinal);
-            let issuance = issuanceOf(block.id);
-            if (issuance.call !== null) {
-              // The id was issued before: this is a new call, and nothing
-              // recorded for the earlier one applies to it.
-              latest.delete(block.id);
-              issuance = issuanceOf(block.id);
-            }
+            // A call block is always a new call. Nothing journaled for its
+            // id before it applies to it: not what an earlier call of the
+            // same id got, and not a result or decision that names the id
+            // before any call of this journal carried it, such as a child's
+            // own answer to a call it inherited from its parent.
+            latest.delete(block.id);
+            const issuance = issuanceOf(block.id);
             issuance.call = block as unknown as ToolCallBlock;
+            issuance.messageEventId = event.id;
+            issuance.messageSequence = event.sequence;
+            issuance.messageId = messageId;
+            issuance.sessionId = event.sessionId;
             issuance.turnId = event.turnId;
             issuance.ordinal = ordinal;
+            issuance.stopReason = issuedStopReason;
             issued.push(issuance);
           }
           if (
@@ -602,34 +1195,94 @@ function scanActionState(events: JournalEvent[]): {
             // invocation ran, even if the id has been issued again since.
             const issuance =
               (typeof invocationId === "string"
-                ? invocationIssuance.get(invocationId)
+                ? starts.get(invocationId)?.issuance
                 : undefined) ?? issuanceOf(block.toolCallId);
             if (placeholder) issuance.hasPlaceholder = true;
             else issuance.hasResult = true;
+            issuance.results.push({
+              eventId: event.id,
+              sequence: event.sequence,
+              messageId,
+              block: block as unknown as ToolCallBlockResult,
+              status: typeof status === "string" ? status : null,
+              invocationId:
+                typeof invocationId === "string" ? invocationId : null,
+              placeholder,
+            });
           }
         }
         if (typeof invocationId === "string") {
           resultInvocationStatuses.set(invocationId, message.metadata?.status);
         }
       }
+    } else if (event.type === EVENT_TYPES.modelCallCompleted) {
+      const stopReason = record(data.telemetry)?.stopReason;
+      completedCall =
+        typeof data.error === "string"
+          ? null
+          : {
+              turnId: event.turnId,
+              stopReason: typeof stopReason === "string" ? stopReason : null,
+            };
     } else if (event.type === EVENT_TYPES.actionStarted) {
       const invocation = data.invocation as ActionInvocation | undefined;
-      if (invocation?.invocationId !== undefined) start(invocation);
+      if (invocation?.invocationId !== undefined) {
+        const entry = start(invocation);
+        entry.started ??= {
+          eventId: event.id,
+          sequence: event.sequence,
+          invocation,
+        };
+      }
     } else if (event.type === EVENT_TYPES.actionCompleted) {
       const invocation = data.invocation as ActionInvocation | undefined;
       const receipt = data.receipt as ActionReceipt | undefined;
-      if (invocation?.invocationId !== undefined) start(invocation);
-      if (receipt?.invocationId !== undefined)
+      const entry =
+        invocation?.invocationId !== undefined ? start(invocation) : null;
+      if (receipt?.invocationId !== undefined) {
         receipts.set(receipt.invocationId, receipt);
+        if (entry !== null && typeof receipt.invocationId === "string") {
+          const completion = {
+            eventId: event.id,
+            sequence: event.sequence,
+            receipt,
+          };
+          entry.completions.push(completion);
+          entry.issuance?.completions.push(completion);
+        }
+      }
     }
   }
+  return {
+    issued,
+    invocations: [...starts.values()],
+    receipts,
+    resultInvocationStatuses,
+  };
+}
 
-  const neverStarted: GatePendingCall[] = issued
+/** A receipt that still has to be reconciled, or none at all. */
+function isUnresolvedReceipt(receipt: ActionReceipt | undefined): boolean {
+  return (
+    receipt === undefined ||
+    receipt.status === "pending" ||
+    receipt.status === "unknown"
+  );
+}
+
+function scanActionState(events: JournalEvent[]): {
+  neverStarted: GatePendingCall[];
+  unresolved: ActionStateInspection["unresolved"];
+  missingResults: ActionStateInspection["missingResults"];
+} {
+  const scan = scanToolCalls(events);
+  const neverStarted: GatePendingCall[] = scan.issued
     .filter((issuance) => !issuance.started && !issuance.hasResult)
     .map((issuance) => ({
       call: issuance.call!,
       turnId: issuance.turnId,
       ordinal: issuance.ordinal,
+      stopReason: issuance.stopReason,
       denied: issuance.denied,
       hold:
         issuance.ask === null && issuance.openRequestEventId === null
@@ -643,30 +1296,380 @@ function scanActionState(events: JournalEvent[]): {
     }));
   const unresolved: ActionStateInspection["unresolved"] = [];
   const missingResults: ActionStateInspection["missingResults"] = [];
-  for (const invocation of starts.values()) {
-    const receipt = receipts.get(invocation.invocationId);
-    if (
-      receipt === undefined ||
-      receipt.status === "pending" ||
-      receipt.status === "unknown"
-    ) {
+  for (const { invocation, issuance } of scan.invocations) {
+    const receipt = scan.receipts.get(invocation.invocationId);
+    if (receipt === undefined || isUnresolvedReceipt(receipt)) {
       unresolved.push({
         invocation,
         ...(receipt === undefined ? {} : { receipt }),
       });
     } else {
-      const projectedStatus = resultInvocationStatuses.get(
+      const projectedStatus = scan.resultInvocationStatuses.get(
         invocation.invocationId,
       );
       const hasMatchingProjection =
         projectedStatus === receipt.status ||
-        (projectedStatus === undefined &&
-          invocationIssuance.get(invocation.invocationId)?.hasResult === true);
+        (projectedStatus === undefined && issuance?.hasResult === true);
       if (!hasMatchingProjection) missingResults.push({ invocation, receipt });
     }
   }
   return { neverStarted, unresolved, missingResults };
 }
+
+/**
+ * How one tool call stands, read from the facts the journal holds for it.
+ *
+ * - `unstarted`: issued, and nothing else recorded. The next run executes
+ *   it, after the gate if there is one (or, for a `malformed` call under
+ *   `recoverMalformedToolCalls`, answers it with an error result).
+ * - `awaiting_authorization`: the gate's latest answer is `ask`, or a
+ *   request is unanswered. The call has not run.
+ * - `denied`: the gate denied it. It never runs. `result` is null only in
+ *   the crash window before its error result was journaled.
+ * - `malformed`: its arguments did not parse and the loop answered it with
+ *   the `malformed_call` error result. It was never run.
+ * - `started`: `action.started` is journaled and no receipt is. The side
+ *   effect may have happened; it must be reconciled, never run again.
+ * - `succeeded`, `failed`, `pending`, `unknown`: the status of its receipt.
+ *   `pending` and `unknown` still await reconciliation.
+ * - `answered`: a tool result exists with no action trace and no denial:
+ *   a result the host or an importer wrote.
+ *
+ * `started`, `pending` and `unknown` are exactly the calls with an
+ * invocation that `inspectActionState()` lists as `unresolved`, the ones
+ * the loop stops for. The loop runs a call under one invocation, and then
+ * the status is simply that invocation's. A journal the loop did not write
+ * can hold several invocations of one call (`ToolCallFacts.invocations`);
+ * the status is then that of the first one still unresolved, and only when
+ * none is, that of the most recent.
+ */
+export type ToolCallStatus =
+  | "unstarted"
+  | "awaiting_authorization"
+  | "denied"
+  | "malformed"
+  | "started"
+  | ActionReceipt["status"]
+  | "answered";
+
+/** One `authorization.decided` event, as `ToolCallFacts.decisions` lists it. */
+export interface ToolCallDecision {
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  decision: "allow" | "deny" | "ask";
+  reason?: string;
+  grant?: string;
+  request?: Metadata;
+  invocationId?: string;
+  idempotencyKey?: string;
+}
+
+/** One `authorization.requested` event, as `ToolCallFacts.requests` lists it. */
+export interface ToolCallAuthorizationRequest {
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  /** The `authorization.decided` event the request says it follows. */
+  decisionEventId?: string;
+  /**
+   * The sequence number of that decision, when the journal given has an
+   * `authorization.decided` event with that id before the request.
+   */
+  decisionSequence?: number;
+  reason?: string;
+  request?: Metadata;
+}
+
+/** One journaled tool result for a call, as `ToolCallFacts.results` lists it. */
+export interface ToolCallResult {
+  /** The `message.appended` event of the tool message. */
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  /** The tool message's id. */
+  messageId: string;
+  /** The `tool_result` block itself. */
+  block: ToolCallBlockResult;
+  /** The message's `metadata.status` when it is a string, else null. */
+  status: string | null;
+  /** The message's `metadata.invocationId` when it is a string, else null. */
+  invocationId: string | null;
+  /**
+   * True for the awaiting-authorization placeholder, which keeps the
+   * transcript paired and is not the call's result.
+   */
+  placeholder: boolean;
+}
+
+/** One `action.started` event, as the tool-call facts carry it. */
+export interface ToolCallStart {
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  invocation: ActionInvocation;
+}
+
+/** One `action.completed` event, as the tool-call facts carry it. */
+export interface ToolCallCompletion {
+  eventId: string;
+  /** The journal sequence number of that event. */
+  sequence: number;
+  receipt: ActionReceipt;
+}
+
+/**
+ * One invocation of a tool call, as `ToolCallFacts.invocations` lists it:
+ * one invocation id, with its `action.started` and its receipts.
+ */
+export interface ToolCallInvocation {
+  /** The id `action.started`, `action.completed` and the receipt share. */
+  invocationId: string;
+  /**
+   * The invocation's `action.started`, or null when the journal has only
+   * its `action.completed`.
+   */
+  started: ToolCallStart | null;
+  /** Every `action.completed` journaled for the invocation, oldest first. */
+  completions: ToolCallCompletion[];
+  /**
+   * The receipt that stands for the invocation: the latest receipt in the
+   * journal that names its id, or null. It is the one crash repair reads.
+   */
+  receipt: ActionReceipt | null;
+  /**
+   * `started` with no receipt, otherwise the receipt's status. `started`,
+   * `pending` and `unknown` mean `inspectActionState()` lists the
+   * invocation as `unresolved`.
+   */
+  status: "started" | ActionReceipt["status"];
+}
+
+type ToolCallBlockResult = Extract<
+  CanonicalMessage["content"][number],
+  { type: "tool_result" }
+>;
+
+/**
+ * Everything a journal records about one tool call: the message that issued
+ * it, what the gate said, its `action.started`, its receipts, and its tool
+ * result messages.
+ *
+ * A call is identified by the pair (`messageEventId`, `callId`), never by
+ * `callId` alone: providers reuse call ids from turn to turn, and each use
+ * is a different call with its own entry here. The pair is unique in any
+ * journal the loop wrote, because the loop rejects a response that repeats
+ * a call id within one message.
+ *
+ * Every event id here has the event's journal sequence number beside it,
+ * so facts can be put in journal order without reading the events again:
+ * an `eventId` has a `sequence` in the same object, and a `<name>EventId`
+ * has a `<name>Sequence`. To list calls in the order their receipts were
+ * journaled, sort by `completions.at(-1)?.sequence`.
+ */
+export interface ToolCallFacts {
+  /** The `tool_call` block's id. Not unique within a journal. */
+  callId: string;
+  /** The `message.appended` event whose assistant message issued the call. */
+  messageEventId: string;
+  /** The journal sequence number of that event. */
+  messageSequence: number;
+  /** That message's id. */
+  messageId: string;
+  /** The turn the call was issued in. */
+  turnId: string | null;
+  /** Which use of `callId` in this journal this is: 1 for the first. */
+  ordinal: number;
+  /** The block as journaled. */
+  call: ToolCallBlock;
+  /** True when the block has `inputParseError`: the arguments did not parse. */
+  malformed: boolean;
+  /**
+   * Stop reason of the model response that issued the call, when the
+   * journal says (the `model.call.completed` just before the message, in
+   * the same turn); otherwise null.
+   */
+  stopReason: string | null;
+  /**
+   * The `ActionInvocation.idempotencyKey` the loop gives this call:
+   * `<sessionId>:<callId>`, with `#<ordinal>` appended from the second use
+   * of an id on. It is the key the gate is shown and the one to file an
+   * approval under.
+   */
+  idempotencyKey: string;
+  /** Every `authorization.decided` for the call, oldest first. */
+  decisions: ToolCallDecision[];
+  /** Every `authorization.requested` for the call, oldest first. */
+  requests: ToolCallAuthorizationRequest[];
+  /**
+   * The unanswered `authorization.requested` event, when the call is held
+   * and its request was journaled; otherwise null.
+   */
+  openRequestEventId: string | null;
+  /** The journal sequence number of that event; null when there is none. */
+  openRequestSequence: number | null;
+  /**
+   * Every invocation the journal records for the call, in the order each
+   * first appears. The loop runs a call under exactly one, so a journal it
+   * wrote has zero or one entry here; a hand-written or imported journal
+   * may have more. Empty for a call that never started.
+   */
+  invocations: ToolCallInvocation[];
+  /**
+   * The `action.started` of the invocation `status` describes, or null when
+   * the journal has none for it. `invocation.idempotencyKey` is the key the
+   * executor was given. With one invocation, that is the call's
+   * `action.started`.
+   */
+  started: ToolCallStart | null;
+  /**
+   * Every `action.completed` for the call, oldest first, whichever of its
+   * invocations it belongs to. A reconciled action has more than one.
+   */
+  completions: ToolCallCompletion[];
+  /**
+   * The receipt that stands: that of the invocation `status` describes, or
+   * null. With one invocation it is the latest in `completions`.
+   */
+  receipt: ActionReceipt | null;
+  /**
+   * True when the gate denied the call. A denial is terminal: a later
+   * `allow` does not undo it.
+   */
+  denied: boolean;
+  /** Every tool result journaled for the call, oldest first. */
+  results: ToolCallResult[];
+  /**
+   * The result that stands: the latest in `results` that is not a
+   * placeholder, or null. It is the one the projected context shows.
+   */
+  result: ToolCallResult | null;
+  /** Where the call stands; see `ToolCallStatus`. */
+  status: ToolCallStatus;
+}
+
+/**
+ * Pairs every tool call in a journal with the facts recorded about it. A
+ * read-only projection: it writes nothing, and the loop does not use it, so
+ * it cannot change what the loop does.
+ *
+ * Returns one entry per issued call, in the order the calls were issued:
+ * by the journal position of the assistant message (`messageSequence`),
+ * then by the position of the `tool_call` block in it. That is not the
+ * order in which the calls ran or finished: the calls of one turn start
+ * together and settle in any order. Each list inside an entry (`decisions`,
+ * `requests`, `invocations`, `completions`, `results`) is in journal
+ * order, oldest first. A `tool_call` block needs a string `id` and `name`
+ * to count, as it does for the loop.
+ *
+ * Facts are attributed by the same scan the loop's own crash repair uses
+ * (`inspectActionState()`), so the two always agree, and a reused call id
+ * is safe:
+ *
+ * - a decision or a request names a call id, and belongs to the latest call
+ *   issued with that id before it was journaled;
+ * - `action.started` and `action.completed` belong to the call their
+ *   invocation started under: the latest call with that id when the
+ *   invocation first appears;
+ * - a tool result that names its invocation (`metadata.invocationId`)
+ *   belongs to that invocation's call, even if the id has been issued again
+ *   since; a result that names none belongs to the latest call with its
+ *   `toolCallId`.
+ *
+ * An action whose call id was never issued by a message in `events` has no
+ * entry. Pass a whole journal, not a slice, or early facts are missed. The
+ * objects in the result are the events' own, not copies.
+ *
+ * ```ts
+ * for (const call of projectToolCalls(events)) {
+ *   if (call.status === "awaiting_authorization") ask(call.idempotencyKey);
+ * }
+ * ```
+ */
+export function projectToolCalls(events: JournalEvent[]): ToolCallFacts[] {
+  const scan = scanToolCalls(events);
+  return scan.issued.map((issuance): ToolCallFacts => {
+    const invocations = issuance.invocations.map(
+      (entry): ToolCallInvocation => {
+        const receipt =
+          scan.receipts.get(entry.invocation.invocationId) ?? null;
+        return {
+          invocationId: entry.invocation.invocationId,
+          started: entry.started,
+          completions: entry.completions,
+          receipt,
+          status: receipt?.status ?? "started",
+        };
+      },
+    );
+    // The invocation the call's status is about: the first one crash repair
+    // would stop for, and with none, the most recent.
+    const standing =
+      invocations.find((entry) =>
+        isUnresolvedReceipt(entry.receipt ?? undefined),
+      ) ??
+      invocations.at(-1) ??
+      null;
+    const result =
+      [...issuance.results].reverse().find((entry) => !entry.placeholder) ??
+      null;
+    const held = issuance.ask !== null || issuance.openRequestEventId !== null;
+    const status: ToolCallStatus =
+      standing !== null
+        ? standing.status
+        : issuance.denied !== null
+          ? "denied"
+          : result?.status === MALFORMED_CALL_STATUS
+            ? "malformed"
+            : result !== null
+              ? "answered"
+              : held
+                ? "awaiting_authorization"
+                : "unstarted";
+    const call = issuance.call!;
+    return {
+      callId: issuance.callId,
+      messageEventId: issuance.messageEventId,
+      messageSequence: issuance.messageSequence,
+      messageId: issuance.messageId,
+      turnId: issuance.turnId,
+      ordinal: issuance.ordinal,
+      call,
+      malformed:
+        typeof (call as { inputParseError?: unknown }).inputParseError ===
+        "string",
+      stopReason: issuance.stopReason,
+      idempotencyKey: callIdempotencyKey(
+        issuance.sessionId,
+        issuance.callId,
+        issuance.ordinal,
+      ),
+      decisions: issuance.decisions,
+      requests: issuance.requests,
+      openRequestEventId: issuance.openRequestEventId,
+      openRequestSequence: issuance.openRequestSequence,
+      invocations,
+      started: standing?.started ?? null,
+      completions: issuance.completions,
+      denied: issuance.denied !== null,
+      results: issuance.results,
+      receipt: standing?.receipt ?? null,
+      result,
+      status,
+    };
+  });
+}
+
+const MODEL_STOP_REASONS: readonly string[] = [
+  "end",
+  "tool_use",
+  "length",
+  "content_filter",
+  "pause",
+  "error",
+  "aborted",
+  "unknown",
+];
 
 function telemetryProtocolError(value: unknown): string | null {
   const telemetry = record(value);
@@ -677,17 +1680,7 @@ function telemetryProtocolError(value: unknown): string | null {
     return "model telemetry model must be a non-empty string";
   if (!nonNegativeNumber(telemetry.latencyMs))
     return "model telemetry latencyMs must be a non-negative finite number";
-  const allowedStops = [
-    "end",
-    "tool_use",
-    "length",
-    "content_filter",
-    "pause",
-    "error",
-    "aborted",
-    "unknown",
-  ];
-  if (!allowedStops.includes(String(telemetry.stopReason)))
+  if (!MODEL_STOP_REASONS.includes(String(telemetry.stopReason)))
     return "model telemetry stopReason is invalid";
   const usage = record(telemetry.usage);
   if (usage === null) return "model telemetry usage must be an object";
@@ -729,6 +1722,269 @@ function telemetryProtocolError(value: unknown): string | null {
   return null;
 }
 
+const TOKEN_USAGE_COUNTS = [
+  "inputTokens",
+  "outputTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+] as const;
+
+/** Why one field of partial telemetry cannot be journaled; null when sound. */
+function failureTelemetryFieldError(
+  key: string,
+  field: unknown,
+): string | null {
+  switch (key) {
+    case "provider":
+    case "model":
+      return typeof field === "string" && field.length > 0
+        ? null
+        : `telemetry ${key} must be a non-empty string`;
+    case "requestId":
+    case "servedModel":
+    case "upstreamProvider":
+      return typeof field === "string"
+        ? null
+        : `telemetry ${key} must be a string`;
+    case "stopReason":
+      return MODEL_STOP_REASONS.includes(String(field))
+        ? null
+        : "telemetry stopReason is invalid";
+    case "retries":
+      return tokenCount(field)
+        ? null
+        : "telemetry retries must be a non-negative safe integer";
+    case "costUsd":
+      return nonNegativeNumber(field)
+        ? null
+        : "telemetry costUsd must be a non-negative finite number";
+    case "latencyMs":
+      return "telemetry latencyMs is not read; give latencyMs on the error itself";
+    default:
+      try {
+        assertJsonSerializable(withoutUndefinedProperties(field));
+        return null;
+      } catch (error) {
+        return `telemetry ${key} is not durable JSON: ${errorText(error)}`;
+      }
+  }
+}
+
+/**
+ * `value` as `JSON.stringify` would see its objects: a copy in which a
+ * plain object's property whose value is `undefined` is absent, at any
+ * depth. Nothing else is changed or forgiven. Whatever is not a plain
+ * object or a plain dense array (a class instance, an accessor, a symbol
+ * key, a hole) is kept as it is, and a cycle stays a cycle, for the JSON
+ * check that follows to reject.
+ */
+function withoutUndefinedProperties(
+  value: unknown,
+  ancestors = new Map<object, unknown>(),
+): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  if (ancestors.has(value)) return ancestors.get(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
+  const keys = Reflect.ownKeys(value);
+  try {
+    if (Array.isArray(value)) {
+      if (
+        prototype !== Array.prototype ||
+        keys.length !== value.length + 1 ||
+        !keys.every(
+          (key, index) =>
+            key === (index < value.length ? String(index) : "length") &&
+            "value" in (Object.getOwnPropertyDescriptor(value, key) ?? {}),
+        )
+      ) {
+        return value;
+      }
+      const items: unknown[] = [];
+      ancestors.set(value, items);
+      for (const item of value) {
+        items.push(withoutUndefinedProperties(item, ancestors));
+      }
+      return items;
+    }
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    const descriptors = keys.map((key) =>
+      Object.getOwnPropertyDescriptor(value, key),
+    );
+    if (
+      keys.some((key) => typeof key !== "string") ||
+      descriptors.some(
+        (descriptor) =>
+          descriptor === undefined ||
+          descriptor.enumerable !== true ||
+          !("value" in descriptor),
+      )
+    ) {
+      return value;
+    }
+    const copy: Record<string, unknown> = {};
+    ancestors.set(value, copy);
+    for (const [index, key] of keys.entries()) {
+      const item: unknown = descriptors[index]!.value;
+      if (item === undefined) continue;
+      Object.defineProperty(copy, key, {
+        value: withoutUndefinedProperties(item, ancestors),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return copy;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/**
+ * Reads the telemetry of a thrown `ModelCallError` one field at a time, so
+ * that one bad figure does not cost the rest. `telemetry` is what can be
+ * journaled, `invalid` names what could not, and `unpriced` is set when the
+ * cost of the call can no longer be read from what remains.
+ */
+function readFailureTelemetry(value: unknown): {
+  telemetry?: ModelCallFailureTelemetry;
+  invalid: string[];
+  unpriced?: string;
+} {
+  const source = record(value);
+  if (source === null) {
+    const problem = "telemetry must be an object";
+    return { invalid: [problem], unpriced: problem };
+  }
+  const invalid: string[] = [];
+  const kept: Record<string, unknown> = {};
+  let costProblem: string | undefined;
+  let usageProblem: string | undefined;
+  const read = (
+    from: Record<string, unknown>,
+    key: string,
+    label: string,
+  ): unknown => {
+    try {
+      return from[key];
+    } catch (error) {
+      const problem = `telemetry ${label} could not be read: ${errorText(error)}`;
+      invalid.push(problem);
+      if (key === "costUsd" && from === source) costProblem = problem;
+      else if (label !== key || key === "usage") usageProblem ??= problem;
+      return undefined;
+    }
+  };
+  for (const key of Object.keys(source)) {
+    const field = read(source, key, key);
+    if (field === undefined) continue;
+    if (key === "usage") {
+      const usage = record(field);
+      if (usage === null) {
+        usageProblem = "telemetry usage must be an object";
+        invalid.push(usageProblem);
+        continue;
+      }
+      const figures: Record<string, unknown> = {};
+      for (const name of Object.keys(usage)) {
+        const figure = read(usage, name, `usage.${name}`);
+        if (figure === undefined) continue;
+        const counted = (TOKEN_USAGE_COUNTS as readonly string[]).includes(
+          name,
+        );
+        let problem: string | null = null;
+        if (counted) {
+          if (!tokenCount(figure))
+            problem = `telemetry ${name} must be a non-negative safe integer`;
+        } else {
+          try {
+            assertJsonSerializable(withoutUndefinedProperties(figure));
+          } catch (error) {
+            problem = `telemetry usage.${name} is not durable JSON: ${errorText(error)}`;
+          }
+        }
+        if (problem === null)
+          figures[name] = cloneJson(withoutUndefinedProperties(figure));
+        else {
+          invalid.push(problem);
+          if (counted) usageProblem ??= problem;
+        }
+      }
+      // An object every figure of which was dropped says nothing.
+      if (Object.keys(figures).length > 0 || Object.keys(usage).length === 0)
+        kept.usage = figures;
+      continue;
+    }
+    const problem = failureTelemetryFieldError(key, field);
+    if (problem === null)
+      kept[key] = cloneJson(withoutUndefinedProperties(field));
+    else {
+      invalid.push(problem);
+      if (key === "costUsd") costProblem = problem;
+    }
+  }
+  // A cost that was given and is unusable is unknown, not absent. Without
+  // a cost, a usage figure that cannot be read leaves nothing to price.
+  const unpriced =
+    costProblem ??
+    (kept.costUsd === undefined && usageProblem !== undefined
+      ? `${usageProblem}, and no costUsd was given`
+      : undefined);
+  return {
+    ...(Object.keys(kept).length > 0 || Object.keys(source).length === 0
+      ? { telemetry: kept as ModelCallFailureTelemetry }
+      : {}),
+    invalid,
+    ...(unpriced === undefined ? {} : { unpriced }),
+  };
+}
+
+/**
+ * The `failure` field for a thrown `ModelCallError`. Never throws: whatever
+ * the error carries, the failed call still gets its completion event.
+ */
+function modelCallFailure(error: ModelCallError): ModelCallFailure {
+  const failure: ModelCallFailure = {};
+  const invalid: string[] = [];
+  let unpriced: string | undefined;
+  try {
+    const { detail, latencyMs, telemetry } = error;
+    if (detail !== undefined) {
+      try {
+        failure.detail = cloneJson(withoutUndefinedProperties(detail));
+      } catch (problem) {
+        invalid.push(`detail is not durable JSON: ${errorText(problem)}`);
+      }
+    }
+    if (latencyMs !== undefined) {
+      if (nonNegativeNumber(latencyMs)) failure.latencyMs = latencyMs;
+      else invalid.push("latencyMs must be a non-negative finite number");
+    }
+    if (telemetry !== undefined) {
+      let observed: ReturnType<typeof readFailureTelemetry>;
+      try {
+        observed = readFailureTelemetry(telemetry);
+      } catch (problem) {
+        const reason = `telemetry could not be read: ${errorText(problem)}`;
+        observed = { invalid: [reason], unpriced: reason };
+      }
+      if (observed.telemetry !== undefined)
+        failure.telemetry = observed.telemetry;
+      invalid.push(...observed.invalid);
+      unpriced = observed.unpriced;
+    }
+  } catch (problem) {
+    // The error's own fields threw when read. Whether it reported a cost
+    // is then unknown too.
+    const reason = `the error could not be read: ${errorText(problem)}`;
+    invalid.push(reason);
+    unpriced = reason;
+  }
+  if (invalid.length > 0) failure.invalid = invalid;
+  if (unpriced !== undefined) failure.unpriced = unpriced;
+  return failure;
+}
+
 /**
  * The telemetry of a response the loop is about to reject, when that part of
  * it is sound. A malformed message does not make the provider's usage and
@@ -745,7 +2001,10 @@ function usableTelemetry(response: unknown): ModelTelemetry | null {
   return telemetry as ModelTelemetry;
 }
 
-function modelProtocolError(response: NormalizedModelResponse): string | null {
+function modelProtocolError(
+  response: NormalizedModelResponse,
+  acceptMalformedToolCalls = false,
+): string | null {
   try {
     assertJsonSerializable(response);
   } catch (error) {
@@ -773,7 +2032,7 @@ function modelProtocolError(response: NormalizedModelResponse): string | null {
   const ids = new Set<string>();
   for (const call of toolCalls(response.message)) {
     if (ids.has(call.id)) return `duplicate tool call id: ${call.id}`;
-    if (call.inputParseError !== undefined) {
+    if (call.inputParseError !== undefined && !acceptMalformedToolCalls) {
       return `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`;
     }
     ids.add(call.id);
@@ -1026,6 +2285,8 @@ type GateOutcome =
       decision: "ask";
       requestEventId: string;
       requestCreated: boolean;
+      /** The key of the held call's invocation; see `HeldCall`. */
+      idempotencyKey: string;
       reason?: string;
     };
 
@@ -1069,6 +2330,9 @@ async function authorizeCall(
       callId: call.id,
       toolName: call.name,
       invocationId: invocation.invocationId,
+      // The key the gate was shown, so an approval filed under it can be
+      // matched to this decision from the journal alone.
+      idempotencyKey: invocation.idempotencyKey,
       decision: decision.decision,
       ...(decision.reason === undefined ? {} : { reason: decision.reason }),
       ...(decision.decision === "allow" && decision.grant !== undefined
@@ -1093,23 +2357,32 @@ async function authorizeCall(
   }
   const reason =
     decision.reason === undefined ? {} : { reason: decision.reason };
+  const idempotencyKey = invocation.idempotencyKey!;
   if (openRequestEventId !== null) {
     return {
       decision: "ask",
       requestEventId: openRequestEventId,
       requestCreated: false,
+      idempotencyKey,
       ...reason,
     };
   }
-  const requested = await appendAuthorizationRequest(appender, turnId, call, {
-    decisionEventId: decided.id,
-    ...reason,
-    ...(decision.request === undefined ? {} : { request: decision.request }),
-  });
+  const requested = await appendAuthorizationRequest(
+    appender,
+    turnId,
+    call,
+    idempotencyKey,
+    {
+      decisionEventId: decided.id,
+      ...reason,
+      ...(decision.request === undefined ? {} : { request: decision.request }),
+    },
+  );
   return {
     decision: "ask",
     requestEventId: requested.id,
     requestCreated: true,
+    idempotencyKey,
     ...reason,
   };
 }
@@ -1118,6 +2391,7 @@ function appendAuthorizationRequest(
   appender: SessionAppender,
   turnId: string | null,
   call: ToolCallBlock,
+  idempotencyKey: string,
   ask: Omit<CallHold, "requestEventId">,
 ): Promise<JournalEvent> {
   return appender.append({
@@ -1127,6 +2401,7 @@ function appendAuthorizationRequest(
     data: {
       callId: call.id,
       toolName: call.name,
+      idempotencyKey,
       ...(ask.decisionEventId === null
         ? {}
         : { decisionEventId: ask.decisionEventId }),
@@ -1169,7 +2444,7 @@ function denialMessage(
     call,
     `Authorization denied for tool "${call.name}"; the action was not run.` +
       (denial.reason.length === 0 ? "" : ` Reason: ${denial.reason}`),
-    { status: "denied", authorizationEventId: denial.decisionEventId },
+    { status: DENIED_STATUS, authorizationEventId: denial.decisionEventId },
     runtime,
   );
 }
@@ -1199,15 +2474,16 @@ function awaitingAuthorizationMessage(
 }
 
 /**
- * The outcome of a turn that cannot continue yet. `awaiting` and
- * `heldCallIds` let a host route an authorization checkpoint without parsing
- * `reason`; they are absent when nothing is held.
+ * The outcome of a turn that cannot continue yet. `awaiting`, `heldCallIds`
+ * and `heldCalls` let a host route an authorization checkpoint without
+ * parsing `reason`; they are absent when nothing is held.
  */
 function actionCheckpoint(
   turns: number,
   pending: boolean,
-  heldCallIds: string[],
+  heldCalls: HeldCall[],
 ): LoopOutcome {
+  const heldCallIds = heldCalls.map((held) => held.callId);
   return {
     status: "checkpointed",
     turns,
@@ -1218,9 +2494,487 @@ function actionCheckpoint(
         : []),
     ].join("; "),
     ...(heldCallIds.length > 0
-      ? { awaiting: "authorization" as const, heldCallIds }
+      ? { awaiting: "authorization" as const, heldCallIds, heldCalls }
       : {}),
   };
+}
+
+const DEFAULT_CONTINUATION_TEXT =
+  "Your previous message reached the output limit and was cut off. Continue exactly where it stopped.";
+
+/** The validated form of either cut-off option; null when it is not set. */
+interface CutOffRecovery {
+  /** The host's bound; infinite when the host set none. */
+  maxConsecutive: number;
+  /**
+   * The host's wording: a fixed text, or a function of what is being worded
+   * (`MalformedToolCallDescription` or `OutputLimitContinuationDescription`).
+   * Null for the default text.
+   */
+  message: string | ((subject: never) => unknown) | null;
+}
+
+function cutOffRecovery(
+  name: "recoverMalformedToolCalls" | "continueAfterOutputLimit",
+  value: unknown,
+): CutOffRecovery | null {
+  if (value === undefined || value === false) return null;
+  const settings = value === true ? {} : record(value);
+  const prototype = settings === null ? null : Object.getPrototypeOf(settings);
+  if (
+    settings === null ||
+    (prototype !== Object.prototype && prototype !== null)
+  ) {
+    throw new TypeError(`${name} must be a boolean or a plain object`);
+  }
+  const known = ["maxConsecutive", "message"];
+  for (const key of Object.keys(settings)) {
+    if (!known.includes(key)) {
+      throw new TypeError(`${name}.${key} is not an option`);
+    }
+  }
+  if (
+    settings.maxConsecutive !== undefined &&
+    !tokenCount(settings.maxConsecutive)
+  ) {
+    throw new TypeError(
+      `${name}.maxConsecutive must be a non-negative safe integer`,
+    );
+  }
+  const message = settings.message;
+  if (
+    message !== undefined &&
+    typeof message !== "function" &&
+    (typeof message !== "string" || message.length === 0)
+  ) {
+    throw new TypeError(
+      `${name}.message must be a non-empty string or a function`,
+    );
+  }
+  return {
+    maxConsecutive:
+      (settings.maxConsecutive as number | undefined) ??
+      Number.POSITIVE_INFINITY,
+    message: (message as CutOffRecovery["message"] | undefined) ?? null,
+  };
+}
+
+/**
+ * The host's wording of one thing: its fixed text, or what its function
+ * returns for `subject`. A function that throws or returns anything but a
+ * non-empty string is a guard failure, never a silent default. `about` ends
+ * the error's subject, for example ` for tool call call_1 (write_file)`.
+ */
+function hostWording(
+  option: "recoverMalformedToolCalls" | "continueAfterOutputLimit",
+  message: string | ((subject: never) => unknown),
+  subject: unknown,
+  about: string,
+): string {
+  if (typeof message === "string") return message;
+  let text: unknown;
+  try {
+    text = message(subject as never);
+  } catch (error) {
+    throw new GuardFailure(
+      `${option}.message failed${about}: ${errorText(error)}`,
+    );
+  }
+  if (typeof text !== "string" || text.length === 0) {
+    throw new GuardFailure(
+      `${option}.message returned an invalid text${about}: it must be a non-empty string`,
+    );
+  }
+  return text;
+}
+
+function isMalformedCall(call: ToolCallBlock): boolean {
+  return typeof call.inputParseError === "string";
+}
+
+/** The kernel's own wording of a malformed call's error result. */
+function defaultMalformedCallText(
+  call: ToolCallBlock,
+  stopReason: string | null,
+): string {
+  return (
+    `Tool "${call.name}" was not run: its arguments were incomplete or not valid JSON (${call.inputParseError}).` +
+    (stopReason === null
+      ? ""
+      : ` The model output stopped with reason "${stopReason}".`) +
+    " Send the call again with complete arguments. If the output limit cut it off, do the work in smaller steps."
+  );
+}
+
+/**
+ * The text of a malformed call's error result: the host's wording when
+ * `recoverMalformedToolCalls.message` is set, otherwise the default. A hook
+ * that throws or returns anything but a non-empty string is a guard failure.
+ */
+function malformedCallText(
+  recovery: CutOffRecovery,
+  call: ToolCallBlock,
+  stopReason: string | null,
+): string {
+  if (recovery.message === null) {
+    return defaultMalformedCallText(call, stopReason);
+  }
+  const description: MalformedToolCallDescription = {
+    call: cloneJson(call),
+    parseError: call.inputParseError as string,
+    stopReason,
+  };
+  return hostWording(
+    "recoverMalformedToolCalls",
+    recovery.message,
+    description,
+    ` for tool call ${call.id} (${call.name})`,
+  );
+}
+
+/**
+ * Words the result of every malformed call of one turn. A malformed call is
+ * not left without its result once the loop has seen it, because a later
+ * loop call without `recoverMalformedToolCalls` ends `failed` on such a
+ * call every time. So when the host's wording fails, every malformed call of
+ * the turn gets the default text and `failure` says what went wrong; the
+ * caller writes the results and ends the loop call `failed`.
+ */
+function malformedCallTexts<Key>(
+  recovery: CutOffRecovery,
+  calls: Array<{ key: Key; call: ToolCallBlock; stopReason: string | null }>,
+): { texts: Map<Key, string>; failure: string | null } {
+  const texts = new Map<Key, string>();
+  try {
+    for (const { key, call, stopReason } of calls) {
+      texts.set(key, malformedCallText(recovery, call, stopReason));
+    }
+    return { texts, failure: null };
+  } catch (error) {
+    if (!(error instanceof GuardFailure)) throw error;
+    for (const { key, call, stopReason } of calls) {
+      texts.set(key, defaultMalformedCallText(call, stopReason));
+    }
+    return { texts, failure: error.message };
+  }
+}
+
+/**
+ * The model-visible result of a call whose arguments did not parse: an error
+ * that says the call was not run and why, so the model can send it again.
+ * `stopReason` is the issuing response's, or null when the journal does not
+ * say; it is never guessed. `text` comes from `malformedCallText()`.
+ */
+function malformedCallMessage(
+  call: ToolCallBlock,
+  stopReason: string | null,
+  text: string,
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  return gateMessage(
+    call,
+    text,
+    {
+      status: MALFORMED_CALL_STATUS,
+      parseError: call.inputParseError,
+      ...(stopReason === null ? {} : { stopReason }),
+    },
+    runtime,
+  );
+}
+
+/**
+ * The user message that asks the model to go on after a cut-off answer:
+ * the host's wording when `continueAfterOutputLimit.message` is set,
+ * otherwise the default. `consecutive` counts this cut-off turn. Throws a
+ * `GuardFailure` when the host's function fails.
+ */
+function continuationMessage(
+  cutOff: CanonicalMessage,
+  recovery: CutOffRecovery,
+  consecutive: number,
+  runtime: RuntimeServices,
+): CanonicalMessage {
+  let text = DEFAULT_CONTINUATION_TEXT;
+  if (recovery.message !== null) {
+    const description: OutputLimitContinuationDescription = {
+      message: cloneJson(cutOff),
+      consecutive,
+    };
+    text = hostWording(
+      "continueAfterOutputLimit",
+      recovery.message,
+      description,
+      "",
+    );
+  }
+  return {
+    id: runtime.createId("msg"),
+    role: "user",
+    createdAt: runtime.nowIso(),
+    content: [{ type: "text", text }],
+    metadata: {
+      status: OUTPUT_LIMIT_CONTINUATION_STATUS,
+      continuesMessageId: cutOff.id,
+    },
+  };
+}
+
+function cutOffLimit(
+  kind: "malformed_tool_calls" | "output_limit",
+  recovery: CutOffRecovery,
+  turns: number,
+): LoopOutcome {
+  return { status: "limited", turns, limit: recovery.maxConsecutive, kind };
+}
+
+/**
+ * Index of the first event of the current run: the part of the journal
+ * after the most recent run.completed whose outcome is not `checkpointed`.
+ */
+function currentRunStart(events: JournalEvent[]): number {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (
+      event.type === EVENT_TYPES.runCompleted &&
+      record(eventRecord(event).outcome)?.status !== "checkpointed"
+    ) {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Index of the first event the cut-off streak counts: the one after the most
+ * recent run.completed that the bound itself wrote. Invoking the loop again
+ * after that stop is the host's decision to allow another round. No other
+ * outcome restarts the count, so a turn limit, a failure, or a cancellation
+ * between cut-off turns does not hand the model a fresh allowance.
+ */
+function cutOffSpanStart(events: JournalEvent[]): number {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.type !== EVENT_TYPES.runCompleted) continue;
+    const outcome = record(eventRecord(event).outcome);
+    if (
+      outcome?.status === "limited" &&
+      (outcome.kind === "malformed_tool_calls" ||
+        outcome.kind === "output_limit")
+    ) {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
+interface CutOffScan {
+  /** Cut-off turns in a row at the end of the journal, within the span. */
+  streak: number;
+  /** The journal's last assistant message, when that turn was cut off. */
+  last: {
+    kind: "malformed_tool_calls" | "output_limit";
+    message: CanonicalMessage;
+    turnId: string | null;
+    /** False for a turn the bound has already stopped a run on. */
+    inSpan: boolean;
+    /**
+     * True while nothing has answered the turn. For a turn with a malformed
+     * call that means it is the last thing that happened: no model call has
+     * started since and nothing context-visible follows except its own tool
+     * results. For a cut-off answer it means the context still ends with
+     * it, whether or not a model call was attempted since.
+     */
+    unanswered: boolean;
+  } | null;
+}
+
+/**
+ * Finds the cut-off turns at the end of a journal: the turns in a row that
+ * the loop answered instead of accepting. A turn with a tool call whose
+ * arguments did not parse is one; only `recoverMalformedToolCalls` journals
+ * such a message, and it always answers it. An answer that stopped with
+ * reason `length` and no tool call is one when the loop's continuation
+ * message follows it, or while it is still the end of the context and may
+ * yet be continued. A cut-off answer that something else followed (the
+ * default checkpoint and a host's reply, say) was not continued by the loop
+ * and ends the streak like any other turn. All of this is read from the
+ * journal, so the streak never depends on process memory.
+ */
+function scanCutOffTurns(events: JournalEvent[]): CutOffScan {
+  const spanStart = cutOffSpanStart(events);
+  let streak = 0;
+  let last: CutOffScan["last"] = null;
+  let lastCallIds = new Set<string>();
+  // The last turn is a cut-off answer with nothing context-visible after it.
+  let awaitingContinuation = false;
+  let completedCall: {
+    turnId: string | null;
+    stopReason: string | null;
+  } | null = null;
+  for (const [index, event] of events.entries()) {
+    const data = eventRecord(event);
+    if (event.type === EVENT_TYPES.modelCallStarted) {
+      completedCall = null;
+      if (last?.kind === "malformed_tool_calls") last.unanswered = false;
+      continue;
+    }
+    if (event.type === EVENT_TYPES.modelCallCompleted) {
+      const stopReason = record(data.telemetry)?.stopReason;
+      completedCall =
+        typeof data.error === "string"
+          ? null
+          : {
+              turnId: event.turnId,
+              stopReason: typeof stopReason === "string" ? stopReason : null,
+            };
+      continue;
+    }
+    if (!event.affectsContext) continue;
+    const message = record(data.message) as CanonicalMessage | null;
+    if (awaitingContinuation) {
+      awaitingContinuation = false;
+      const metadata = record(message?.metadata);
+      const continued =
+        event.type === EVENT_TYPES.messageAppended &&
+        message?.role === "user" &&
+        metadata?.status === OUTPUT_LIMIT_CONTINUATION_STATUS;
+      // Anything else after a cut-off answer means the loop did not
+      // continue it, so it does not count as a turn the loop answered.
+      if (!continued) streak = 0;
+    }
+    if (
+      event.type !== EVENT_TYPES.messageAppended ||
+      message?.role !== "assistant"
+    ) {
+      const ownResults =
+        message?.role === "tool" &&
+        Array.isArray(message.content) &&
+        message.content.length > 0 &&
+        message.content.every(
+          (block) =>
+            record(block)?.type === "tool_result" &&
+            lastCallIds.has((block as { toolCallId: string }).toolCallId),
+        );
+      if (last !== null && !ownResults) last.unanswered = false;
+      continue;
+    }
+    const calls = toolCalls(message);
+    const stopReason =
+      completedCall !== null && completedCall.turnId === event.turnId
+        ? completedCall.stopReason
+        : null;
+    completedCall = null;
+    const kind = calls.some(isMalformedCall)
+      ? ("malformed_tool_calls" as const)
+      : calls.length === 0 && stopReason === "length"
+        ? ("output_limit" as const)
+        : null;
+    if (kind === null) {
+      streak = 0;
+      last = null;
+      continue;
+    }
+    if (index >= spanStart) streak += 1;
+    else streak = 0;
+    awaitingContinuation = kind === "output_limit";
+    lastCallIds = new Set(calls.map((call) => call.id));
+    last = {
+      kind,
+      message,
+      turnId: event.turnId,
+      inSpan: index >= spanStart,
+      unanswered: true,
+    };
+  }
+  return { streak, last };
+}
+
+/**
+ * Applies the cut-off options to a turn an earlier invocation left as the
+ * last thing that happened: after a crash, a checkpoint, or a run that ended
+ * before either option was set. The decision is the one the live loop makes
+ * at the end of such a turn, read from the journal. Like the rest of crash
+ * repair it runs before the first turn boundary.
+ */
+async function settleCutOffTurn(
+  options: AgentLoopOptions,
+  runtime: RuntimeServices,
+  appender: SessionAppender,
+  malformed: CutOffRecovery | null,
+  continuation: CutOffRecovery | null,
+): Promise<{ outcome: LoopOutcome | null; streak: number }> {
+  const { streak, last } = scanCutOffTurns(
+    await options.journal.read(options.sessionId),
+  );
+  const proceed = { outcome: null, streak };
+  if (last === null || !last.unanswered) return proceed;
+  // Cut-off turns in a row before this one, each already answered.
+  const prior = last.inSpan ? streak - 1 : 0;
+  if (last.kind === "malformed_tool_calls") {
+    // Its error results are journaled; only the bound is left to apply, and
+    // not to a turn the bound has already stopped a run on.
+    if (
+      malformed === null ||
+      !last.inSpan ||
+      prior < malformed.maxConsecutive
+    ) {
+      return proceed;
+    }
+    return {
+      outcome: await appendOutcome(
+        appender,
+        cutOffLimit("malformed_tool_calls", malformed, 0),
+      ),
+      streak,
+    };
+  }
+  // A cut-off answer this invocation does not continue is followed by a
+  // model call or by whatever the host appends next. Either way the journal
+  // will show it was not continued, and it will not count.
+  const uncontinued = { outcome: null, streak: 0 };
+  if (continuation === null) return uncontinued;
+  if (prior >= continuation.maxConsecutive) {
+    // The bound has stopped a run on this turn once; it does not do so
+    // again. With a bound of 0 the model is called with no continuation.
+    if (!last.inSpan) return uncontinued;
+    return {
+      outcome: await appendOutcome(
+        appender,
+        cutOffLimit("output_limit", continuation, 0),
+      ),
+      streak,
+    };
+  }
+  // A host that has said stop is not asked for its wording; the request is
+  // left for the next loop call.
+  if (typeof continuation.message === "function" && isAborted(options.signal)) {
+    return {
+      outcome: await appendOutcome(appender, { status: "cancelled", turns: 0 }),
+      streak,
+    };
+  }
+  let request: CanonicalMessage;
+  try {
+    request = continuationMessage(
+      last.message,
+      continuation,
+      prior + 1,
+      runtime,
+    );
+  } catch (error) {
+    if (!(error instanceof GuardFailure)) throw error;
+    return {
+      outcome: await appendOutcome(appender, {
+        status: "failed",
+        turns: 0,
+        error: error.message,
+      }),
+      streak,
+    };
+  }
+  await appender.append(messageEvent(request, last.turnId));
+  return proceed;
 }
 
 /**
@@ -1256,17 +3010,7 @@ function completingCallIds(
  * closed does not end a later one.
  */
 function journaledReceiptCompletion(events: JournalEvent[]): string[] | null {
-  let runStart = 0;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (
-      event.type === EVENT_TYPES.runCompleted &&
-      record(eventRecord(event).outcome)?.status !== "checkpointed"
-    ) {
-      runStart = index + 1;
-      break;
-    }
-  }
+  const runStart = currentRunStart(events);
   const messageOf = (event: JournalEvent): CanonicalMessage | null => {
     const message = record(eventRecord(event).message);
     return event.type === EVENT_TYPES.messageAppended && message !== null
@@ -1359,25 +3103,61 @@ function journaledReceiptCompletion(events: JournalEvent[]): string[] | null {
 }
 
 export interface BudgetUsage {
+  /**
+   * Journaled cost in USD, read from the same three places as `tokens`,
+   * plus what the pricing hooks return. A call that threw is free unless
+   * it threw a `ModelCallError` that said what it consumed: a
+   * `failure.telemetry.costUsd` is counted, usage with no cost is priced by
+   * `priceModelCall`, and a cost that cannot be read puts the call in
+   * `unpriced`.
+   */
   costUsd: number;
-  /** Sum of `usage.inputTokens + usage.outputTokens` as journaled. */
+  /**
+   * Sum of `usage.inputTokens + usage.outputTokens` as journaled: from
+   * `telemetry` of an accepted call, `responseTelemetry` of a rejected one,
+   * and `failure.telemetry` of a call that threw a `ModelCallError`.
+   */
   tokens: number;
   /** `action.started` events. */
   actions: number;
   /** `model.call.completed` events, including failed attempts. */
   modelCalls: number;
+  /**
+   * `model.call.started` events: model calls begun, which is what
+   * `maxModelCalls` bounds. It exceeds `modelCalls` by the calls that have
+   * no completion: those lost to a crash.
+   */
+  modelCallsStarted: number;
   /** Model calls whose cost could not be established; never counted as 0. */
   unpriced: Array<{ eventId: string; reason: string }>;
 }
 
 function emptyBudgetUsage(): BudgetUsage {
-  return { costUsd: 0, tokens: 0, actions: 0, modelCalls: 0, unpriced: [] };
+  return {
+    costUsd: 0,
+    tokens: 0,
+    actions: 0,
+    modelCalls: 0,
+    modelCallsStarted: 0,
+    unpriced: [],
+  };
 }
 
 type BudgetPricing = Pick<
   LoopBudget,
   "scope" | "priceModelCall" | "priceInterruptedCall"
 >;
+
+/** Whether partial usage reports any token: one of the counts is above zero. */
+function reportsUsage(usage: unknown): boolean {
+  const figures = record(usage);
+  return (
+    figures !== null &&
+    TOKEN_USAGE_COUNTS.some(
+      (key) => tokenCount(figures[key]) && (figures[key] as number) > 0,
+    )
+  );
+}
 
 /** Folds journal events into usage, one event at a time, in journal order. */
 class BudgetMeter {
@@ -1409,6 +3189,7 @@ class BudgetMeter {
         this.usage.actions += 1;
         return;
       case EVENT_TYPES.modelCallStarted:
+        this.usage.modelCallsStarted += 1;
         this.lastStarted = event;
         this.unaccountedFailureEventId = null;
         return;
@@ -1492,16 +3273,59 @@ class BudgetMeter {
     const telemetry = record(
       rejected ? data.responseTelemetry : data.telemetry,
     );
-    const tokens = record(telemetry?.usage);
-    for (const key of ["inputTokens", "outputTokens"]) {
-      if (tokenCount(tokens?.[key]))
-        this.usage.tokens += tokens![key] as number;
+    // An invocation that threw has placeholder telemetry. What the host
+    // observed before the failure, if it threw a ModelCallError, is under
+    // `failure.telemetry` and is counted on top; with none the call adds
+    // what it always did.
+    const thrown = failed && !rejected;
+    const observed = thrown ? record(record(data.failure)?.telemetry) : null;
+    let priced = false;
+    for (const source of [telemetry, observed]) {
+      if (source === null) continue;
+      const tokens = record(source.usage);
+      for (const key of ["inputTokens", "outputTokens"]) {
+        if (tokenCount(tokens?.[key]))
+          this.usage.tokens += tokens![key] as number;
+      }
+      if (nonNegativeNumber(source.costUsd)) {
+        this.usage.costUsd += source.costUsd as number;
+        priced = true;
+      }
     }
-    if (telemetry !== null && nonNegativeNumber(telemetry.costUsd)) {
-      this.usage.costUsd += telemetry.costUsd as number;
-      return;
-    }
-    if (failed && !rejected) {
+    if (priced) return;
+    if (thrown) {
+      // A ModelCallError that said the call consumed something, with no
+      // cost that can be read, is not free.
+      const failure = record(data.failure);
+      if (typeof failure?.unpriced === "string") {
+        this.unpriced(
+          event.id,
+          `it threw a ModelCallError whose cost cannot be read (${failure.unpriced})`,
+        );
+        return;
+      }
+      if (observed !== null && reportsUsage(observed.usage)) {
+        const hook = this.pricing.priceModelCall;
+        if (hook === undefined) {
+          this.unpriced(
+            event.id,
+            "it threw a ModelCallError that reported usage and no costUsd, and no priceModelCall was supplied",
+          );
+          return;
+        }
+        const merged = {
+          ...telemetry,
+          ...observed,
+          usage: { ...record(telemetry?.usage), ...record(observed.usage) },
+          latencyMs: nonNegativeNumber(failure?.latencyMs)
+            ? failure!.latencyMs
+            : (telemetry?.latencyMs ?? 0),
+        };
+        this.addCost(event.id, "priceModelCall", () =>
+          hook(merged as unknown as ModelTelemetry),
+        );
+        return;
+      }
       this.unaccountedFailureEventId = event.id;
       return;
     }
@@ -1531,8 +3355,9 @@ class BudgetMeter {
 /**
  * Measures what a journal has spent, the way the loop's budget stop does:
  * tokens and cost from `model.call.completed` telemetry, actions from
- * `action.started`. With `scope: "run"` only events after the most recent
- * `run.completed` whose outcome is not `checkpointed` are counted. A call
+ * `action.started`, model calls begun from `model.call.started`. With
+ * `scope: "run"` only events after the most recent `run.completed` whose
+ * outcome is not `checkpointed` are counted. A call
  * with no `costUsd` is priced by `priceModelCall`, and a call lost to a crash
  * by `priceInterruptedCall`; one that cannot be priced is listed in
  * `unpriced` rather than counted as free.
@@ -1557,7 +3382,7 @@ function assertLoopBudget(budget: unknown): asserts budget is LoopBudget {
       "budget.maxCostUsd must be a non-negative finite number",
     );
   }
-  for (const key of ["maxTokens", "maxActions"]) {
+  for (const key of ["maxTokens", "maxActions", "maxModelCalls"]) {
     if (candidate[key] !== undefined && !tokenCount(candidate[key])) {
       throw new TypeError(`budget.${key} must be a non-negative safe integer`);
     }
@@ -1619,6 +3444,7 @@ async function budgetStop(
     ["cost", budget.maxCostUsd, usage.costUsd],
     ["tokens", budget.maxTokens, usage.tokens],
     ["actions", budget.maxActions, usage.actions],
+    ["model_calls", budget.maxModelCalls, usage.modelCallsStarted],
   ];
   for (const [kind, limit, measured] of bounds) {
     if (limit === undefined || measured < limit) continue;
@@ -1635,6 +3461,11 @@ async function budgetStop(
           tokens: usage.tokens,
           actions: usage.actions,
           modelCalls: usage.modelCalls,
+          // Added only with the bound that reads it, so the event a budget
+          // without `maxModelCalls` journals is what it was.
+          ...(budget.maxModelCalls === undefined
+            ? {}
+            : { modelCallsStarted: usage.modelCallsStarted }),
         },
       },
     });
@@ -1903,7 +3734,13 @@ async function recoverCrashBoundary(
   runtime: RuntimeServices,
   appender: SessionAppender,
   events: JournalEvent[],
+  malformed: CutOffRecovery | null,
+  continuation: CutOffRecovery | null,
 ): Promise<LoopOutcome | null> {
+  // Under recoverMalformedToolCalls a call whose arguments did not parse is
+  // never shown to the gate and never executed; it only needs its result.
+  const repairsAsMalformed = (call: ToolCallBlock): boolean =>
+    malformed !== null && isMalformedCall(call);
   const actionState = scanActionState(events);
   for (const missing of actionState.missingResults) {
     await appender.append(
@@ -1914,8 +3751,17 @@ async function recoverCrashBoundary(
     );
   }
 
+  // A host that has said stop is not called back: not by `reconcileAction`,
+  // not by a wording function, not by the gate, not by the executor. Repair
+  // ends `cancelled` at the first step that would need one of them; what it
+  // wrote before that stays, and the next loop call repairs the rest.
+  const stopped = (): Promise<LoopOutcome> =>
+    appendOutcome(appender, { status: "cancelled", turns: 0 });
   const unreconciled: ActionStateInspection["unresolved"] = [];
   for (const item of actionState.unresolved) {
+    if (options.reconcileAction !== undefined && isAborted(options.signal)) {
+      return stopped();
+    }
     const receipt =
       options.reconcileAction === undefined
         ? null
@@ -1961,10 +3807,91 @@ async function recoverCrashBoundary(
   // first, all of them before any runs: an allow that never reached
   // action.started is not carried across the crash, while a journaled denial
   // is terminal and only needs its model-visible result.
+  const unansweredMalformed = actionState.neverStarted.filter(
+    (unstarted) => unstarted.denied === null && isMalformedCall(unstarted.call),
+  );
+  // Without recoverMalformedToolCalls a call whose arguments did not parse
+  // is not executed with them. The live loop rejects the response that
+  // carries one; repair meets one only in a journal a loop call with the
+  // option wrote and did not get to answer, and ends the same way, before
+  // the gate is asked and before any call of the turn runs. A loop call
+  // with the option answers it.
+  if (malformed === null && unansweredMalformed.length > 0) {
+    const { call } = unansweredMalformed[0]!;
+    return appendOutcome(appender, {
+      status: "failed",
+      turns: 0,
+      error: `tool call ${call.id} has invalid JSON arguments: ${call.inputParseError}`,
+    });
+  }
+  // The wording of every malformed call's result is settled first.
+  if (
+    malformed !== null &&
+    typeof malformed.message === "function" &&
+    unansweredMalformed.length > 0 &&
+    isAborted(options.signal)
+  ) {
+    return stopped();
+  }
+  const malformedTexts =
+    malformed === null
+      ? { texts: new Map<GatePendingCall, string>(), failure: null }
+      : malformedCallTexts(
+          malformed,
+          unansweredMalformed.map((unstarted) => ({
+            key: unstarted,
+            call: unstarted.call,
+            stopReason: unstarted.stopReason,
+          })),
+        );
+  const answeredMalformed = new Set<GatePendingCall>();
+  const answerMalformed = async (unstarted: GatePendingCall): Promise<void> => {
+    answeredMalformed.add(unstarted);
+    await appender.append(
+      messageEvent(
+        malformedCallMessage(
+          unstarted.call,
+          unstarted.stopReason,
+          malformedTexts.texts.get(unstarted)!,
+          runtime,
+        ),
+        unstarted.turnId,
+      ),
+    );
+  };
+  // Repair that stops before every call is settled (a guard that failed, a
+  // host that has said stop) still answers the malformed calls: one left
+  // unanswered would be executed, with its unparsed input, by a later loop
+  // call that does not set recoverMalformedToolCalls.
+  const stopRepair = async (outcome: LoopOutcome): Promise<LoopOutcome> => {
+    for (const unstarted of actionState.neverStarted) {
+      if (
+        malformedTexts.texts.has(unstarted) &&
+        !answeredMalformed.has(unstarted)
+      ) {
+        await answerMalformed(unstarted);
+      }
+    }
+    return appendOutcome(appender, outcome);
+  };
+  if (malformedTexts.failure !== null) {
+    return stopRepair({
+      status: "failed",
+      turns: 0,
+      error: malformedTexts.failure,
+    });
+  }
+  // A host that has already said stop is not asked to decide a call and gets
+  // no new side effect: the call stays never-started for the next loop call.
+  // The malformed calls whose wording is already settled are still answered.
+  const cancelled = (): Promise<LoopOutcome> =>
+    stopRepair({ status: "cancelled", turns: 0 });
   const gates = new Map<GatePendingCall, GateOutcome>();
   if (options.authorizeAction !== undefined) {
     for (const unstarted of actionState.neverStarted) {
       if (unstarted.denied !== null) continue;
+      if (repairsAsMalformed(unstarted.call)) continue;
+      if (isAborted(options.signal)) return cancelled();
       try {
         gates.set(
           unstarted,
@@ -1980,7 +3907,7 @@ async function recoverCrashBoundary(
         );
       } catch (error) {
         if (!(error instanceof GuardFailure)) throw error;
-        return appendOutcome(appender, {
+        return stopRepair({
           status: "failed",
           turns: 0,
           error: error.message,
@@ -1989,7 +3916,7 @@ async function recoverCrashBoundary(
     }
   }
   let recoveredPending = 0;
-  const heldCallIds: string[] = [];
+  const heldCalls: HeldCall[] = [];
   for (const unstarted of actionState.neverStarted) {
     const { call, turnId } = unstarted;
     const gate = gates.get(unstarted) ?? null;
@@ -2001,9 +3928,18 @@ async function recoverCrashBoundary(
       );
       continue;
     }
+    if (repairsAsMalformed(call)) {
+      await answerMalformed(unstarted);
+      continue;
+    }
     // Without a gate a deferred call cannot be answered; executing it would
     // be a silent allow, so it stays held. The hold begins with the journaled
     // `ask`, so a crash before its request event is finished here.
+    const idempotencyKey = callIdempotencyKey(
+      options.sessionId,
+      call.id,
+      unstarted.ordinal,
+    );
     let hold: {
       requestEventId: string;
       requestCreated: boolean;
@@ -2026,6 +3962,7 @@ async function recoverCrashBoundary(
                   appender,
                   turnId,
                   call,
+                  idempotencyKey,
                   journaled,
                 )
               ).id,
@@ -2042,9 +3979,14 @@ async function recoverCrashBoundary(
           ),
         );
       }
-      heldCallIds.push(call.id);
+      heldCalls.push({
+        callId: call.id,
+        idempotencyKey,
+        requestEventId: hold.requestEventId,
+      });
       continue;
     }
+    if (isAborted(options.signal)) return cancelled();
     const { invocation, receipt } = await executeInvocation(
       options,
       appender,
@@ -2060,10 +4002,10 @@ async function recoverCrashBoundary(
       recoveredPending += 1;
     }
   }
-  if (recoveredPending > 0 || heldCallIds.length > 0) {
+  if (recoveredPending > 0 || heldCalls.length > 0) {
     return appendOutcome(
       appender,
-      actionCheckpoint(0, recoveredPending > 0, heldCallIds),
+      actionCheckpoint(0, recoveredPending > 0, heldCalls),
     );
   }
 
@@ -2121,6 +4063,14 @@ async function recoverCrashBoundary(
       toolCalls(modelState.assistantAfterLastCompleted).length === 0 &&
       modelState.lastCompleted.stopReason !== null
     ) {
+      // Under continueAfterOutputLimit an answer cut off at the output limit
+      // is not final: the caller continues it or applies the bound.
+      if (
+        continuation !== null &&
+        modelState.lastCompleted.stopReason === "length"
+      ) {
+        return null;
+      }
       // The turn finished; only the outcome append was lost. Replay it from
       // the recorded stop reason instead of re-invoking the model.
       return appendOutcome(
@@ -2140,26 +4090,62 @@ async function recoverCrashBoundary(
  * - Every append is an expected-head compare-and-append; a concurrent foreign
  *   writer surfaces as a JournalConflictError and stops the loop from writing.
  * - Action completion traces may be in completion order.
- * - Tool-result context messages are appended in source-call order.
+ * - Tool-result context messages are appended in source-call order. Two
+ *   things can put one turn's results out of that order: crash repair,
+ *   which writes a result as each call is settled, and a loop call that a
+ *   failed guard or the signal ends early, which answers the turn's
+ *   malformed calls first.
  * - Provider and action failures become events and outcomes.
  * - Crash boundaries are repaired on startup: never-started calls execute,
- *   interrupted calls go through `reconcileAction`, lost model responses are
- *   marked and re-invoked, and a finished turn's lost outcome is replayed.
- * - Guards are opt-in and leave the default event sequence untouched:
+ *   interrupted calls go through `reconcileAction`, lost model responses
+ *   are marked and re-invoked, and a finished turn's lost outcome is
+ *   replayed. A loop call whose signal is aborted when it starts or becomes
+ *   aborted during crash repair calls no host function from then on and
+ *   leaves that repair for the next loop call (see `signal`).
+ * - There is no turn limit unless the host sets `maxTurns`.
+ * - Guards are opt-in. With no guard option set on any loop call of a
+ *   session, the loop appends the events it appended before guards
+ *   existed, byte for byte, with four exceptions that the changelog of
+ *   0.3.2 states: a loop call whose signal is aborted when it starts or
+ *   becomes aborted during crash repair; a loop call with `maxTurns` unset
+ *   that would have reached 100 turns, which now continues; crash repair
+ *   of a tool call whose id a result in the same journal named before any
+ *   call of that journal carried it; and crash repair of a never-started
+ *   tool call that carries `inputParseError`, which only a host can have
+ *   appended to such a journal. Pinned digests in the tests hold the loop to the
+ *   statement. A journal written with a guard set is outside it:
+ *   its events can gain fields in a later version, as those of
+ *   `authorizeAction` did in 0.3.2, and the changelog says which. The
+ *   guard options are these seven:
  *   `authorizeAction` gates each call before action.started, `budget` stops
  *   before a model call, and `markConfigChanges` / `fingerprintContext`
  *   record config and prompt-prefix drift. `completeOnReceipt` lets a
  *   succeeded receipt marked `completesRun` end the run without another
- *   model call. See docs/GUARDS.md.
+ *   model call. `recoverMalformedToolCalls` answers a tool call whose
+ *   arguments did not parse with an error result instead of failing the
+ *   run, and `continueAfterOutputLimit` asks for the rest of an answer cut
+ *   off at the output limit; each is bounded by its `maxConsecutive` when
+ *   the host sets one, and by nothing otherwise.
+ *
+ * Guides: docs/GUARDS.md for the authorization gate and the budget;
+ * docs/LOOP.md for every option and outcome; docs/MODEL-AND-TOOLS.md for
+ * completion by a tool; docs/CUTOFF.md for cut-off tool calls and continued
+ * answers; docs/TELEMETRY.md for the config-change marker, the context
+ * fingerprint and cost figures; docs/EVENTS.md for the fields of each event;
+ * docs/internals/CRASH-CASES.md for what is repaired after each crash.
  */
 export async function runAgentLoop(
   options: AgentLoopOptions,
 ): Promise<LoopOutcome> {
   const runtime = options.runtime ?? defaultRuntime;
-  const limit = options.maxTurns ?? 100;
-  if (!Number.isSafeInteger(limit) || limit < 0) {
+  if (
+    options.maxTurns !== undefined &&
+    (!Number.isSafeInteger(options.maxTurns) || options.maxTurns < 0)
+  ) {
     throw new TypeError("maxTurns must be a non-negative safe integer");
   }
+  // No turn limit unless the host sets one.
+  const limit = options.maxTurns ?? Number.POSITIVE_INFINITY;
   if (
     options.maxMailboxMessagesPerTurn !== undefined &&
     (!Number.isSafeInteger(options.maxMailboxMessagesPerTurn) ||
@@ -2182,6 +4168,14 @@ export async function runAgentLoop(
   ) {
     throw new TypeError("authorizeAction must be a function");
   }
+  const malformedRecovery = cutOffRecovery(
+    "recoverMalformedToolCalls",
+    options.recoverMalformedToolCalls,
+  );
+  const outputContinuation = cutOffRecovery(
+    "continueAfterOutputLimit",
+    options.continueAfterOutputLimit,
+  );
   const budget: BudgetTracker | null =
     options.budget === undefined
       ? null
@@ -2224,6 +4218,8 @@ export async function runAgentLoop(
     runtime,
     appender,
     priorEvents,
+    malformedRecovery,
+    outputContinuation,
   );
   if (recovered !== null) {
     // A recovered final outcome closes the old run, but pending observations
@@ -2240,6 +4236,24 @@ export async function runAgentLoop(
     ) {
       return recovered;
     }
+  }
+  // Cut-off turns in a row at the end of the journal. Seeded from the
+  // journal and advanced with each turn of this invocation, so a checkpoint,
+  // a turn limit, or a crash does not hand the model a fresh allowance.
+  let cutOffStreak = 0;
+  if (
+    recovered === null &&
+    (malformedRecovery !== null || outputContinuation !== null)
+  ) {
+    const settled = await settleCutOffTurn(
+      options,
+      runtime,
+      appender,
+      malformedRecovery,
+      outputContinuation,
+    );
+    if (settled.outcome !== null) return settled.outcome;
+    cutOffStreak = settled.streak;
   }
 
   while (turns < limit) {
@@ -2357,6 +4371,11 @@ export async function runAgentLoop(
               usage: { inputTokens: 0, outputTokens: 0 },
               stopReason: "error",
             },
+            // Only a ModelCallError says more than its message. Any other
+            // thrown value journals exactly the two fields above.
+            ...(isModelCallError(error)
+              ? { failure: modelCallFailure(error) }
+              : {}),
           },
         });
         const retryDelay =
@@ -2375,6 +4394,13 @@ export async function runAgentLoop(
             "model retry delay must be a non-negative safe integer or null",
           );
         }
+        // A retry is a new model call, so the bounds are read again: the
+        // attempt that just failed counts as a call begun, and a
+        // ModelCallError may have said what it cost.
+        if (budget !== null) {
+          const stopped = await budgetStop(options, budget, appender, turns);
+          if (stopped !== null) return stopped;
+        }
         if (retryDelay > 0) await delay(retryDelay, options.signal);
         if (isAborted(options.signal)) {
           return appendOutcome(appender, { status: "cancelled", turns });
@@ -2382,7 +4408,10 @@ export async function runAgentLoop(
       }
     }
 
-    const protocolError = modelProtocolError(response);
+    const protocolError = modelProtocolError(
+      response,
+      malformedRecovery !== null,
+    );
     if (protocolError !== null) {
       await appender.append({
         category: "trace",
@@ -2441,8 +4470,44 @@ export async function runAgentLoop(
     if (calls.length === 0) {
       // A final answer may have raced incoming mail. Save both observations,
       // then let the next turn consider the mail within this run's turn budget.
-      if (response.telemetry.stopReason === "end" && (await receive()) > 0)
+      if (response.telemetry.stopReason === "end" && (await receive()) > 0) {
+        cutOffStreak = 0;
         continue;
+      }
+      if (
+        outputContinuation !== null &&
+        response.telemetry.stopReason === "length"
+      ) {
+        // The answer was cut off, not finished. Ask for the rest, unless
+        // that has already been done `maxConsecutive` times in a row.
+        if (cutOffStreak >= outputContinuation.maxConsecutive) {
+          return appendOutcome(
+            appender,
+            cutOffLimit("output_limit", outputContinuation, turns),
+          );
+        }
+        let request: CanonicalMessage;
+        try {
+          request = continuationMessage(
+            response.message,
+            outputContinuation,
+            cutOffStreak + 1,
+            runtime,
+          );
+        } catch (error) {
+          if (!(error instanceof GuardFailure)) throw error;
+          // The answer stays the end of the context; the next loop call
+          // under the option asks for its continuation again.
+          return appendOutcome(appender, {
+            status: "failed",
+            turns,
+            error: error.message,
+          });
+        }
+        cutOffStreak += 1;
+        await appender.append(messageEvent(request, turnId));
+        continue;
+      }
       return appendOutcome(
         appender,
         outcomeForFinalStop(response.telemetry.stopReason, turns),
@@ -2453,23 +4518,78 @@ export async function runAgentLoop(
       invocation: ActionInvocation;
       receipt: ActionReceipt;
     }>;
-    const heldCallIds: string[] = [];
+    const heldCalls: HeldCall[] = [];
+    // Only under recoverMalformedToolCalls can a call whose arguments did
+    // not parse get this far. It is not authorized and not executed; its
+    // result, in source order with the others, says why.
+    const malformedCalls = calls.filter(
+      (call) => malformedRecovery !== null && isMalformedCall(call),
+    );
+    // Worded before any call of the turn is authorized or executed.
+    const malformedTexts =
+      malformedRecovery === null
+        ? { texts: new Map<ToolCallBlock, string>(), failure: null }
+        : malformedCallTexts(
+            malformedRecovery,
+            malformedCalls.map((call) => ({
+              key: call,
+              call,
+              stopReason: response.telemetry.stopReason,
+            })),
+          );
+    const malformedResult = (call: ToolCallBlock): CanonicalMessage | null =>
+      malformedCalls.includes(call)
+        ? malformedCallMessage(
+            call,
+            response.telemetry.stopReason,
+            malformedTexts.texts.get(call)!,
+            runtime,
+          )
+        : null;
+    // A guard that fails ends the turn before any of its calls runs. The
+    // malformed calls are answered all the same: one left unanswered would
+    // be executed, with its unparsed input, by a later loop call that does
+    // not set recoverMalformedToolCalls. The other calls stay never-started
+    // for crash repair.
+    const failTurn = async (error: string): Promise<LoopOutcome> => {
+      for (const call of malformedCalls) {
+        await appender.append(messageEvent(malformedResult(call)!, turnId));
+      }
+      return appendOutcome(appender, { status: "failed", turns, error });
+    };
+    if (malformedTexts.failure !== null) {
+      return failTurn(malformedTexts.failure);
+    }
     if (options.authorizeAction === undefined) {
-      executions = await Promise.all(
+      const settled = await Promise.all(
         calls.map((call, index) =>
-          executeOne(options, appender, turnId, call, ordinals[index]!),
+          malformedCalls.includes(call)
+            ? null
+            : executeOne(options, appender, turnId, call, ordinals[index]!),
         ),
       );
-      for (const { invocation, receipt } of executions) {
+      executions = [];
+      for (const [index, call] of calls.entries()) {
+        const execution = settled[index] ?? null;
+        if (execution !== null) executions.push(execution);
         await appender.append(
-          messageEvent(resultMessage(invocation, receipt, runtime), turnId),
+          messageEvent(
+            execution === null
+              ? malformedResult(call)!
+              : resultMessage(execution.invocation, execution.receipt, runtime),
+            turnId,
+          ),
         );
       }
     } else {
       // Every call is decided, in source order, before any side effect of
       // this turn begins, so a failing gate leaves nothing half-started.
-      const gates: GateOutcome[] = [];
+      const gates: Array<GateOutcome | null> = [];
       for (const [index, call] of calls.entries()) {
+        if (malformedCalls.includes(call)) {
+          gates.push(null);
+          continue;
+        }
         try {
           gates.push(
             await authorizeCall(
@@ -2484,26 +4604,24 @@ export async function runAgentLoop(
           );
         } catch (error) {
           if (!(error instanceof GuardFailure)) throw error;
-          return appendOutcome(appender, {
-            status: "failed",
-            turns,
-            error: error.message,
-          });
+          return failTurn(error.message);
         }
       }
       const settled = await Promise.all(
         gates.map((gate) =>
-          gate.decision === "allow"
+          gate?.decision === "allow"
             ? executeInvocation(options, appender, turnId, gate.invocation)
             : null,
         ),
       );
       executions = [];
       for (const [index, call] of calls.entries()) {
-        const gate = gates[index]!;
+        const gate = gates[index] ?? null;
         const execution = settled[index] ?? null;
         let message: CanonicalMessage;
-        if (execution !== null) {
+        if (gate === null) {
+          message = malformedResult(call)!;
+        } else if (execution !== null) {
           executions.push(execution);
           message = resultMessage(
             execution.invocation,
@@ -2513,12 +4631,13 @@ export async function runAgentLoop(
         } else if (gate.decision === "deny") {
           message = denialMessage(call, gate, runtime);
         } else {
-          heldCallIds.push(call.id);
-          message = awaitingAuthorizationMessage(
-            call,
-            gate as Extract<GateOutcome, { decision: "ask" }>,
-            runtime,
-          );
+          const held = gate as Extract<GateOutcome, { decision: "ask" }>;
+          heldCalls.push({
+            callId: call.id,
+            idempotencyKey: held.idempotencyKey,
+            requestEventId: held.requestEventId,
+          });
+          message = awaitingAuthorizationMessage(call, held, runtime);
         }
         await appender.append(messageEvent(message, turnId));
       }
@@ -2528,11 +4647,24 @@ export async function runAgentLoop(
       ({ receipt }) =>
         receipt.status === "pending" || receipt.status === "unknown",
     );
-    if (pending || heldCallIds.length > 0) {
+    if (pending || heldCalls.length > 0) {
       return appendOutcome(
         appender,
-        actionCheckpoint(turns, pending, heldCallIds),
+        actionCheckpoint(turns, pending, heldCalls),
       );
+    }
+    if (malformedRecovery !== null && malformedCalls.length > 0) {
+      // Every call of the turn has its result, so the transcript is whole
+      // either way; the bound decides whether the model gets another go.
+      if (cutOffStreak >= malformedRecovery.maxConsecutive) {
+        return appendOutcome(
+          appender,
+          cutOffLimit("malformed_tool_calls", malformedRecovery, turns),
+        );
+      }
+      cutOffStreak += 1;
+    } else {
+      cutOffStreak = 0;
     }
     if (options.completeOnReceipt === true) {
       const completedByCallIds = completingCallIds(

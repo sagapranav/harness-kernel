@@ -59,7 +59,9 @@ function scripted(
 const workerConfig: ImmutableRunConfig = {
   id: "researcher-v1",
   version: 1,
-  createdAt: nowIso(),
+  // A literal, not the clock: a config is stored once under its id and
+  // compared whole, so a new timestamp on restart would be a conflict.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "openai", model: "researcher" },
   systemPrompt: "Collect one concise finding and report it.",
   tools: [
@@ -87,7 +89,7 @@ const workerActions: ActionExecutor = {
 const managerConfig: ImmutableRunConfig = {
   id: "manager-v1",
   version: 1,
-  createdAt: nowIso(),
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "anthropic", model: "manager" },
   systemPrompt: "Delegate research to a sub-agent, then summarize the finding.",
   temperature: 0.3,

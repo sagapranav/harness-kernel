@@ -33,7 +33,9 @@ const dispatcher = new SessionWorkDispatcher(sessions, queue);
 const config: ImmutableRunConfig = {
   id: "durable-config-v1",
   version: 1,
-  createdAt: nowIso(),
+  // A literal, not the clock: a config is stored once under its id and
+  // compared whole, so a new timestamp on restart would be a conflict.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: { provider: "example", model: "deterministic-demo" },
   tools: [
     {

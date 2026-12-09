@@ -303,7 +303,7 @@ export interface ActionReceipt {
    * when every other tool call of the same turn also succeeded. The loop
    * then appends the tool result as usual and ends the run `completed`
    * without another model call. Otherwise the flag is journaled with the
-   * receipt and changes nothing. See docs/GUARDS.md.
+   * receipt and changes nothing. See docs/MODEL-AND-TOOLS.md.
    */
   completesRun?: boolean;
   metadata?: Metadata;
@@ -366,8 +366,18 @@ export interface FeedbackRecord {
   metadata?: Metadata;
 }
 
+/**
+ * Who or what produced an evaluation. An evaluator is identified by `id`
+ * alone: `kind`, `version`, `model` and `promptHash` describe it and are
+ * not part of its identity. `evaluationProjection` keeps one latest verdict
+ * per `id`, so a new version of a check replaces the old one's verdict, and
+ * so would a record of another kind that reused the id. Give evaluators of
+ * different kinds different ids, for example by prefixing the kind
+ * (`code/outputs-exist`, `model/outputs-exist`).
+ */
 export interface EvaluatorRef {
   kind: "code" | "model" | "human";
+  /** The evaluator's identity; see above. Unique across kinds. */
   id: string;
   version: string;
   /** The judging model, for `kind: "model"`. */
@@ -478,6 +488,25 @@ export interface ContextProjection {
   rawThroughSequence: number;
   compactionEventId: string | null;
   evidenceRefs: ArtifactRef[];
+  /**
+   * Ids of the inherited messages that `SessionManager.project()` left out
+   * of `messages` because a tool call of the parent had no result at the
+   * fork point and none in this session: the message that issued the call
+   * and the results its other calls had. In the order they would have
+   * appeared. Counted against the whole lineage: a grandchild also names
+   * the messages its parent left out. Present only when at least one message
+   * was left out; a projection that shows everything it inherited has no
+   * such field.
+   */
+  omittedMessageIds?: string[];
+  /**
+   * Ids of the inherited messages that are in `messages` as a copy without
+   * some of their blocks, for the same reason: a message of several tool
+   * calls of which this session, or a session between it and the one that
+   * issued them, answered one itself is shown without the calls that have
+   * no result. Present only when there is one.
+   */
+  trimmedMessageIds?: string[];
 }
 
 export interface ContextCompaction {
@@ -493,8 +522,41 @@ export interface ContextCompaction {
   model?: ProviderRef;
 }
 
-/** Which bound ended a `limited` run. Absent on outcomes that predate budgets. */
-export type LoopLimitKind = "turns" | "cost" | "tokens" | "actions";
+/**
+ * Which bound ended a `limited` run. Absent on outcomes that predate budgets.
+ *
+ * - `turns`: the loop's `maxTurns`, which the host set (there is no
+ *   default), reported with a `kind` only when a `budget` is configured.
+ * - `cost`, `tokens`, `actions`, `model_calls`: a `budget` bound.
+ * - `malformed_tool_calls`, `output_limit`: the `maxConsecutive` bound of
+ *   `recoverMalformedToolCalls` or `continueAfterOutputLimit`; `limit` is
+ *   that bound.
+ */
+export type LoopLimitKind =
+  | "turns"
+  | "cost"
+  | "tokens"
+  | "actions"
+  | "model_calls"
+  | "malformed_tool_calls"
+  | "output_limit";
+
+/** One tool call held for authorization, as a `checkpointed` outcome names it. */
+export interface HeldCall {
+  /** The id of the held `tool_call` block. Ids can repeat across turns. */
+  callId: string;
+  /**
+   * The key to store the approval under. It is the `idempotencyKey` the
+   * gate was shown on the invocation for this call and will be shown again
+   * when the run is resumed, and the one the action carries if it runs:
+   * `<sessionId>:<callId>`, or `<sessionId>:<callId>#<n>` for the n-th use
+   * of a call id the provider reused. Unlike `callId` it names one call of
+   * one session.
+   */
+  idempotencyKey: string;
+  /** The unanswered `authorization.requested` event for this call. */
+  requestEventId: string;
+}
 
 export type LoopOutcome =
   | {
@@ -518,7 +580,45 @@ export type LoopOutcome =
        */
       awaiting?: "authorization";
       heldCallIds?: string[];
+      /**
+       * The same calls as `heldCallIds`, in the same order, each with the
+       * key to file its approval under and its request event. Present
+       * exactly when `heldCallIds` is, from 0.3.2 on; an outcome journaled
+       * by an earlier version has only the ids.
+       */
+      heldCalls?: HeldCall[];
     }
-  | { status: "failed"; turns: number; error: string }
+  | {
+      status: "failed";
+      turns: number;
+      /**
+       * Why the loop call failed. The outcome does not name a model call.
+       * When a model call is what failed, its `model.call.completed` is the
+       * nearest one before this outcome's `run.completed` event, in one of
+       * three arrangements:
+       *
+       * - the invocation threw and was not retried: that event comes
+       *   directly before `run.completed`, and its `error` equals this one;
+       * - the response was rejected: that event, then
+       *   `model.protocol.error`, then `run.completed`; both events carry
+       *   this `error`;
+       * - the response ended with stop reason `error` or `content_filter`:
+       *   that event (no `error`, the stop reason in its `telemetry`), then
+       *   the assistant message, then `run.completed`. `error` is `provider
+       *   returned an error termination` or `provider refused or filtered
+       *   the response`.
+       *
+       * Any other `error` is not a model call's. A guard that failed names
+       * its option first (`authorizeAction ...`,
+       * `recoverMalformedToolCalls.message ...`,
+       * `continueAfterOutputLimit.message ...`), and `budget.maxCostUsd
+       * cannot be enforced: the cost of model call <event id> is unknown
+       * (...)` names the event whose cost is missing. An outcome with
+       * `turns: 0` was reached before this loop call made a model call of
+       * its own: by crash repair, or by a check made before the first
+       * turn.
+       */
+      error: string;
+    }
   | { status: "cancelled"; turns: number }
   | { status: "limited"; turns: number; limit: number; kind?: LoopLimitKind };

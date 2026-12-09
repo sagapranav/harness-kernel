@@ -1,352 +1,297 @@
-# Agent Guide
+# Agent guide: changing this repository
 
-Start here. This file is the entry point for a coding agent, or an engineer,
-who opens the repository cold.
+Harness Kernel is a TypeScript library with no runtime dependencies. It
+records what an agent does in an append-only journal per session and runs
+the model-and-tools loop that writes it. Its value is a set of contracts
+that stay true across versions, so most of this guide is about what must
+not change.
 
-## What this repository is
-
-Harness Kernel is a zero-dependency TypeScript library of provider-neutral,
-append-only primitives for agent harnesses: an immutable event journal, pure
-projections over it, a small agent loop, provider adapters, and storage and
-execution ports. It is a reusable library, not an application: the host
-supplies the model call, the tools, the policy, and the storage. Its value is
-a set of durable contracts that must stay true across versions, so most of
-this guide is about what must not change.
-
-## Where things are
-
-| Path             | Contents                                                            |
-| ---------------- | ------------------------------------------------------------------- |
-| `src/*.ts`       | The portable core, one module per package subpath (`src/index.ts`)  |
-| `src/node/`      | Node-only filesystem adapters and the viewer, exported from `/node` |
-| `test/*.test.ts` | Contract tests, run with `node --test` against the compiled output  |
-| `examples/*.ts`  | Runnable, dependency-free examples; compiled with the build         |
-| `docs/*.md`      | One guide per subject; `docs/API.md` indexes every export           |
-| `package.json`   | `exports` lists the subpaths; `files` lists what is published       |
-| `CHANGELOG.md`   | What each version added                                             |
-
-## Reading order
-
-Read the first four before any change. Read the rest when the row applies.
-
-| Order | Document                                       | Read it                                                                                         |
-| ----- | ---------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| 1     | [README.md](README.md)                         | Always: what the library is, the package map, the core invariants                               |
-| 2     | [ARCHITECTURE.md](ARCHITECTURE.md)             | Always: the boundary, state layers, the loop, non-goals                                         |
-| 3     | [docs/SCOPE.md](docs/SCOPE.md)                 | Always: whether your change belongs in the kernel at all                                        |
-| 4     | [docs/EVENTS.md](docs/EVENTS.md)               | Always: every event type, its category, visibility, and data                                    |
-| 5     | [docs/API.md](docs/API.md)                     | To locate an export without scanning source                                                     |
-| 6     | [docs/GUARDS.md](docs/GUARDS.md)               | When changing `src/loop.ts`, authorization, budgets, config markers, or the context fingerprint |
-| 7     | [docs/CACHING.md](docs/CACHING.md)             | When changing token usage, cache hints in encoders, or the telemetry projection                 |
-| 8     | [docs/RECORD.md](docs/RECORD.md)               | When changing feedback, evaluation, environment, or workspace events, or `evaluationProjection` |
-| 9     | [docs/EXPORT.md](docs/EXPORT.md)               | When changing `toAtifTrajectory()` or adding another export                                     |
-| 10    | [docs/PROVIDERS.md](docs/PROVIDERS.md)         | When changing provider normalization or encoding                                                |
-| 11    | [docs/STORAGE.md](docs/STORAGE.md)             | When changing runtime or persistence behavior                                                   |
-| 12    | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) | When changing queues, workers, leases, or deployment                                            |
-| 13    | [docs/MAILBOX.md](docs/MAILBOX.md)             | When changing session communication, delivery, or wake-up handoff                               |
-| 14    | [docs/ADOPTION.md](docs/ADOPTION.md)           | When integrating the kernel into an existing system                                             |
-| 15    | The module and its test                        | Always, last: the source and tests are the truth                                                |
+This file is only for changing the library. If you are building on it,
+read [README.md](README.md), then [docs/LOOP.md](docs/LOOP.md) and
+[docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md), then one guide for each
+layer you need, with [docs/EVENTS.md](docs/EVENTS.md) as the reference and
+[docs/CONCEPTS.md](docs/CONCEPTS.md) for terms; those ship inside the
+package.
 
 Where a document and the code disagree, the code and its tests win. Fix the
 document in the same change.
 
-## Does it belong here?
+## File map
 
-A change belongs in the kernel only when all five hold
-([docs/SCOPE.md](docs/SCOPE.md) has the full test and a table of concerns):
+Each `src/*.ts` file in the table is one module and one package subpath
+(`src/loop.ts` is `@sagapranav/harness-kernel/loop`). Tests are in `test/`
+and guides in `docs/`. Grep the large files; do not read them whole.
 
-1. It is a durable contract, or the smallest mechanism that enforces one.
-2. Every harness needs it, whatever the task.
-3. It carries no policy: it takes a host hook or host data and records facts.
-4. It needs no runtime dependency and, in the portable core, no Node built-in.
-5. It can be pinned by a contract or conformance test.
+| Source file            | Lines | What it owns                                                                   | Tests                                            | Guide                     |
+| ---------------------- | ----- | ------------------------------------------------------------------------------ | ------------------------------------------------ | ------------------------- |
+| `src/protocol.ts`      | 624   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
+| `src/events.ts`        | 722   | The data type of every kernel event, `eventData()`                             | `events`                                         | EVENTS.md                 |
+| `src/journal.ts`       | 217   | `JournalStore`, the memory journal, chain validation                           | `journal-artifacts`                              | STORAGE.md                |
+| `src/projection.ts`    | 827   | `EVENT_TYPES`, the status constants, `projectContext()`, compaction, the fold  | `projection-sessions`, `fork`                    | CONCEPTS.md, EVENTS.md    |
+| `src/loop.ts`          | 4,710 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | The eight loop test files listed below           | The loop guides below     |
+| `src/providers.ts`     | 2,495 | Normalizers, encoders, cache hints, the stream accumulator                     | `providers`, `cache`                             | PROVIDERS.md, CACHING.md  |
+| `src/telemetry.ts`     | 513   | `telemetryProjection`, `cacheUsage()`                                          | `cache`, `loop-guards`                           | TELEMETRY.md, CACHING.md  |
+| `src/fingerprint.ts`   | 164   | The context fingerprint                                                        | `loop-guards`                                    | TELEMETRY.md              |
+| `src/sessions.ts`      | 1,229 | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`, `fork` | STORAGE.md, LOOP.md       |
+| `src/artifacts.ts`     | 102   | `ArtifactStore` and the memory store                                           | `journal-artifacts`                              | STORAGE.md                |
+| `src/storage.ts`       | 60    | The storage bundle, profiles, `createMemoryStorage()`                          | `storage-runtime`                                | STORAGE.md                |
+| `src/conformance.ts`   | 1,298 | The conformance checks for every port                                          | `storage-runtime`, `orchestration`, `mailbox`    | STORAGE.md                |
+| `src/runtime.ts`       | 63    | `RuntimeServices`: IDs, the clock, SHA-256                                     | `storage-runtime`                                | STORAGE.md                |
+| `src/json.ts`          | 123   | JSON validation, `cloneJson()`, `canonicalJson()`                              | `journal-artifacts`                              | API.md                    |
+| `src/execution.ts`     | 245   | The journal lease: `FencedJournalStore`, `bindExecutionLease()`                | `orchestration`                                  | ORCHESTRATION.md          |
+| `src/work.ts`          | 717   | `WorkQueue`, the memory queue, `WorkerHost`                                    | `orchestration`                                  | ORCHESTRATION.md          |
+| `src/orchestration.ts` | 284   | `SessionWorkDispatcher`: sessions to queue work                                | `orchestration`                                  | ORCHESTRATION.md          |
+| `src/mailbox.ts`       | 561   | `MailboxStore`, `receiveMailbox()`, `waitForMailbox()`                         | `mailbox`                                        | MAILBOX.md                |
+| `src/record.ts`        | 664   | Builders for the four record events, `evaluationProjection`                    | `record`                                         | RECORD.md                 |
+| `src/atif.ts`          | 1,144 | `toAtifTrajectory()`                                                           | `atif`                                           | EXPORT.md                 |
+| `src/testing.ts`       | 428   | `scriptedModel()` and `fixedRuntime()`, for tests and examples                 | `testing`                                        | MODEL-AND-TOOLS.md        |
+| `src/version.ts`       | 8     | `KERNEL_VERSION`                                                               | `version`                                        | API.md                    |
+| `src/node/*.ts`        | 1,335 | Filesystem adapters, `createFileStorage()`, the viewer. The only `node:` users | The four file-adapter test files listed below    | STORAGE.md, INSPECTING.md |
 
-If one fails, build it as a library on the kernel's ports and hooks. The
-kernel changes by addition only: new event types, new optional fields, new
-optional hooks, new modules. Existing events, fields, and default behavior
-stay as they are.
+`src/index.ts` re-exports the portable core except `src/testing.ts`, and
+`src/node.ts` re-exports `src/node/`. A test named `x` is `test/x.test.ts`.
 
-## Invariants you must preserve
+- **Loop tests.** `loop-guards` (3,231 lines: the gate, the budget, the
+  pinned default journal), `loop-cutoff` (1,783), `loop-additions` (1,634:
+  `ModelCallError`, the approval key, the `message` options, the budget
+  before retries), `loop-telemetry` (935), `loop-paths` (1,381: the abort
+  signal and crash rows), `tool-calls` (1,051: `projectToolCalls()`),
+  `default-journal` (565: seven more pinned journals and the gate journal),
+  and `fork` (1,754: children forked inside a turn).
+- **Loop guides.** `docs/LOOP.md` (options, outcomes, resuming, children),
+  `docs/MODEL-AND-TOOLS.md` (the invoker, the executor, ending a run from a
+  tool), `docs/CUTOFF.md`, `docs/GUARDS.md`, and
+  `docs/internals/CRASH-CASES.md`.
+- **File-adapter tests.** `journal-artifacts`, `storage-runtime`, `viewer`,
+  and `storage-processes`, which starts real processes from
+  `test/support/storage-worker.ts` against one file root.
+- **Shared fixture.** `test/support/kitchen-sink.ts` builds one session that
+  makes the kernel write every event type through every loop option. A test
+  that must hold for anything the kernel writes reads it.
+- **Examples.** `examples/*.ts` are runnable programs that import the package
+  by name; [examples/README.md](examples/README.md) lists them.
+- **Scripts.** `scripts/check-docs.mjs` is the documentation check. It is
+  not part of the package.
 
-Each rule is short. The reason is in the linked document.
+## Commands
 
-### Journal and projections
+| Command                                                 | What it does                                                                | Time       |
+| ------------------------------------------------------- | --------------------------------------------------------------------------- | ---------- |
+| `npm install`                                           | Installs the three dev dependencies and builds                              | Seconds    |
+| `npm run build`                                         | Compiles `src/`, `test/`, and `examples/` to `dist/`                        | About 2 s  |
+| `npm test`                                              | Builds, then runs every test with `node --test`                             | About 2 s  |
+| `npm run build && node --test dist/test/<name>.test.js` | Runs one test file                                                          | About 2 s  |
+| `npm run format`                                        | Runs Prettier over everything, Markdown included                            | Seconds    |
+| `npm run examples`                                      | Builds, then runs every example that needs no network or key                | About 4 s  |
+| `npm run docs:check`                                    | Builds, then checks the documents against the code (see below)              | About 3 s  |
+| `npm run check`                                         | Typecheck, tests, examples, docs check, format check. Run before you commit | About 10 s |
+| `npm run pack:check`                                    | Lists what the published tarball would contain                              | Seconds    |
 
-- Never rewrite, truncate, or silently repair a raw journal.
-- Never make a projection authoritative.
-- Never copy a parent transcript into a child journal.
-- Never silently drop unknown provider content or unknown event types.
-- Never place a compaction boundary between a tool call and its result, or
-  past a call that is still awaiting authorization.
-- Never change what an existing event type or field means. Add a new event
-  type or an optional field instead.
-- Never change the state of a released projection without raising its
-  `version`. Stored snapshots are keyed by version, so a new version is
-  rebuilt from the journal instead of extended with figures that miss earlier
-  events.
+Facts that save a failed run:
 
-### Effects and absence
+- `npm test` always rebuilds.
+- The format check covers Markdown and the code inside Markdown, so a
+  document edit can fail `npm run check`. Run `npm run format` first.
+- The build compiles `examples/`, so an API change must keep every example
+  compiling.
+- `dist/` is not committed. The package builds on install.
+- CI runs `npm run check` and `npm run pack:check` on Ubuntu and macOS, each
+  on Node 20, 22, and 24.
+- An example that passes a fixed config `id` writes `createdAt` as a literal
+  timestamp. A config is stored once and compared whole, so `new Date()`
+  makes the second run of the example fail with a config conflict.
+- Imports use the `.js` suffix, and types are imported with `import type`.
 
-- Never interpret timeout as proof that a side effect did not occur.
-- Never claim verification without evidence references.
-- Never make absence impossible to represent.
-- Never re-execute an action whose `action.started` event exists; reconcile it
-  from the external postcondition instead.
-- Never record "could not evaluate" as a failing score. An evaluation can say
-  `outcome: "not_evaluated"`, and one score can be `null`
-  ([docs/RECORD.md](docs/RECORD.md)).
-- Never let a run-record event (`feedback.recorded`, `evaluation.recorded`,
-  `environment.recorded`, `workspace.changed`) become context-visible, and
-  keep each record under its own data key so its evidence does not leak into
-  the model's context.
+## The docs check
 
-- Never treat a tool call id as unique across a journal. Providers reuse
-  ids from turn to turn; a call is identified by the message that issued
-  it, and a fact recorded by call id belongs to the latest issuance before
-  it ([docs/EVENTS.md](docs/EVENTS.md#actions)).
+`scripts/check-docs.mjs` runs inside `npm run check` and prints one
+`file:line: message` per problem. It fails when:
 
-### The loop and its guards ([docs/GUARDS.md](docs/GUARDS.md))
+- a relative link names a file or a heading that does not exist;
+- an export of any subpath has no row in `docs/API.md`, a row names
+  something that is not exported, a subpath in `package.json` `exports` has
+  no section, or the root re-exports only part of a subpath;
+- an event type in `EVENT_TYPES` has no heading in `docs/EVENTS.md`, or a
+  heading names an event type that does not exist;
+- a field of `AgentLoopOptions` has no row in the options table of
+  `docs/LOOP.md`;
+- a table that follows a `<!-- fields: TypeName -->` comment does not name
+  every field of that exported type. The guides mark the tables of
+  `ModelRequest`, `ContextProjection`, `ModelStreamEvent`, `ToolCallFacts`
+  and the types inside it, and `ActionStateInspection`;
+- a `ts` code block does not typecheck against the built package. A block
+  that is not a whole program starts with
+  `// Fragment: assumes <names> from <where>.`; it is not compiled, and it
+  must still parse as TypeScript;
+- a document uses an em dash or wording that describes history
+  ("now also", "as before"). Quoted text and `CHANGELOG.md` are exempt;
+- two headings in one document have the same text;
+- the README's install command does not pin `v` plus the `package.json`
+  version, or its status line names another version;
+- `docs/internals/CRASH-CASES.md` puts in double quotes anything that is not
+  the exact name of a test in `test/`. In that file double quotes are for
+  test names only, so renaming a test means renaming it there.
 
-- Never remove the loop's expected-head compare-and-append or write to a
-  session the loop is running.
-- Never let a guard do anything unless its option is set. With no guard
-  option set, the journal must be byte-for-byte what it was; a pinned digest
-  in `test/loop-guards.test.ts` enforces this. If that digest has to change,
-  the change is not opt-in.
-- Never execute a tool call that the gate denied or is holding. A call is
-  held from its journaled `ask` decision, whether or not the request event
-  was written before a crash, and it stays held even when the next invocation
-  supplies no gate.
-- Never let a hook edit what it is asked about. The gate receives a copy of
-  the invocation; only the `grant` it returns reaches `action.started`.
-- Never treat a hook failure as allow. A gate that throws or returns a
-  malformed decision ends the run `failed`.
-- Never carry a journaled allow across a crash. An allow authorizes one
-  start; if `action.started` was never written, ask again. A journaled deny
-  is terminal and is never reopened.
-- Never start one call of a turn before every call of that turn is decided.
-- Never count the awaiting-authorization placeholder as the call's result.
-  When the answer arrives, the context shows it where the placeholder stood,
-  so a message that arrived during the hold cannot separate a result from its
-  call.
-- Never treat unknown cost as zero. With `maxCostUsd` set, a call that cannot
-  be priced fails the run; `measureBudgetUsage()` lists it in `unpriced`.
-  That covers a call lost to a crash and a response that was rejected, both
-  of which the provider may have billed. The telemetry summary's `costUsd` is
-  a lower bound whenever `unpricedModelCalls` is above zero.
-- Never let the telemetry projection and the budget disagree about which
-  calls are unpriced. With no pricing hook, `unpricedModelCalls` equals
-  `measureBudgetUsage(events).unpriced.length` and the two `costUsd` figures
-  are equal; an invocation that threw is free to both and is counted in
-  `thrownModelCalls`. A change to one side changes the other, and
-  `test/loop-guards.test.ts` checks them against each other at every point
-  of a journal.
-- Never let a diagnostic fail a run. A context that cannot be fingerprinted
-  is journaled with `fingerprintError` and the model call proceeds.
-- Never journal a marker that can exist without the event it describes. A
-  config change is a field on the `model.call.started` that used the new
-  config, not a separate event a crash could leave behind.
-- Never measure a budget from process memory. Usage is derived from the
-  journal so it survives crashes and continuations.
-- Never complete a run on a receipt's `completesRun` past a call of the same
-  turn that did not succeed, or once anything context-visible follows the
-  turn. Only `completeOnReceipt` makes the mark mean anything, and recovery
-  decides from the journal by the same rule as the live loop.
+## What you may change
 
-### Providers and caching ([docs/CACHING.md](docs/CACHING.md))
+Free to change: the body of any function, private helpers, the layout
+inside a file, tests you add, examples, and documents.
 
-- Never let an encoder drop content or a hint silently. An encoder given a
-  cache hint it cannot honour says so: `toOpenAIInput()` throws on a `cache`
-  option, a mis-ordered or unknown hint throws, and a fifth breakpoint
-  throws. A hint with nothing to mark (no system message, no tools) places
-  nothing.
-- Never change an encoder's output when no `cache` option is passed.
-- Never reorder tool definitions or mutate canonical input while encoding.
-- Never add or subtract cache counters by hand, and never guess the
-  input-token accounting of an unknown provider. Use `cacheUsage()`; an
-  unknown accounting is `null`, and the call is counted as unattributed.
+Allowed as additions: a new event type, a new optional field, a new optional
+loop option or hook, a new export, a new module.
 
-### Exports ([docs/EXPORT.md](docs/EXPORT.md))
+Not allowed:
 
-- Never invent a value in an export. A field the journal cannot support is
-  omitted.
-- Never drop content from an export without a trace. Content with no target
-  form becomes a placeholder that names it, and events that produce no output
-  are counted.
-- Never treat an exported file as a source of truth. A journal cannot be
-  rebuilt from one.
-
-### Portability and adapters
-
-- Never add a runtime dependency when a small interface is sufficient without
-  explaining the tradeoff in `ARCHITECTURE.md`.
-- Never import Node built-ins from the portable root dependency graph.
-- Never claim an adapter is durable or distributed without declaring its
-  `StorageProfile` and running the storage conformance suite.
-- Never put policy in the kernel: no permission rules, price tables, judges,
+- Changing what an existing event type, field, export, or default behavior
+  means, or removing one. The kernel changes by addition only.
+- Changing a pinned digest in `test/loop-guards.test.ts` ("with no guard
+  option set the journal is byte-for-byte what it was") or in
+  `test/default-journal.test.ts`. If one has to change, your change is not
+  opt-in ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the rule and
+  its scope).
+- Editing an existing test's expectation so your change passes. That is a
+  contract change; stop and reconsider.
+- Putting policy in the kernel: no permission rules, price tables, judges,
   cache-key strategy, or user interface.
+- Adding a runtime dependency. Define a small interface instead.
+- Importing a `node:` module in `src/` anywhere except `src/node/`.
 
-### Execution and mailboxes
+A change belongs in the kernel only if it passes the five-part test in
+[docs/SCOPE.md](docs/SCOPE.md): a durable contract, needed by every harness,
+no policy, no dependency, and pinned by a test. Otherwise build it as a
+library on the kernel's ports and hooks.
 
-- Never treat queue acknowledgement fencing as session-writer fencing.
-- Never implement a distributed journal lease as a check-then-append race; the
-  fencing token and append must be one atomic operation.
-- Never conflate a failed delivery retry with a successful host continuation.
-- Never write directly to another actively running session to deliver a note
-  or child result; send through its mailbox.
-- Never acknowledge mail before its recipient journal event commits, or
-  discard the raw delivery identity needed for retry.
-- Never confuse mailbox delivery with model consumption or application
-  completion.
-- Never rely only on a transient notification for wake-up or drop active work
-  recovery after acknowledgement.
+## Rules most easily broken
+
+The full table, with reasons and the test that pins each rule, is
+[docs/internals/INVARIANTS.md](docs/internals/INVARIANTS.md). Before
+changing `src/loop.ts`, read
+[docs/internals/CRASH-CASES.md](docs/internals/CRASH-CASES.md).
+
+- Never rewrite, truncate, or repair a journaled event.
+- Never make a derived view the source of truth, and raise a projection's
+  `version` whenever its state changes shape or meaning.
+- Never keep in memory what a later loop call needs. Budget usage, held
+  calls, and cut-off streaks are read from the journal.
+- Never execute an action whose `action.started` event exists. Reconcile it.
+- Never treat a tool call ID as unique across a journal. Providers reuse
+  them; a call is identified by the message that issued it.
+- Never leave a tool call without exactly one result in the context, next
+  to its call. This binds compaction, placeholders, and recovery alike.
+- Never read a hook failure as permission. A hook that throws or returns a
+  malformed value ends the loop call `failed`. Hand a hook a copy of anything it
+  must not edit.
+- Never count unknown as zero or "not evaluated" as failed. The telemetry
+  projection and the budget must agree on which model calls are unpriced.
+- Never let a guard event or a record event become context-visible.
+- Never let an encoder drop content or a cache hint silently (reasoning
+  written by another provider is the one exception), reorder
+  tools, or change its output when no `cache` option is passed.
+- Never journal a marker that can exist without the event it describes.
+  Make it a field on that event.
+- Never check a fencing token and append in two steps, and never treat the
+  queue lease as the journal lease.
+- Never acknowledge mail before the recipient's journal event commits, and
+  never write to a session another loop call is running.
 
 ## How to make a change
 
-1. **Check scope.** Apply the five-part test above. If the change carries
-   policy or needs a dependency, it belongs in a library built on the kernel.
-2. **Branch** from `main`. Existing branches are named `kernel/<topic>`.
-3. **Run `npm install` and `npm run check`** before touching anything, so you
-   know the starting state is green.
-4. **Write the test first where you can.** Tests live in `test/<area>.test.ts`
-   and import from `../src/index.js`. Use a fixed runtime (counter IDs, fixed
-   clock) and a scripted model so journals are reproducible; `fixedRuntime()`
-   and `scriptedModel()` in `test/loop-guards.test.ts` are the pattern. For a
-   loop change, write the crash table first: what the next run does when the
-   journal ends after each new event.
-5. **Make the change by addition.** Imports use the `.js` suffix and
-   `import type` for types. The portable core imports nothing from `node:`.
-6. **Update the documents in the same change:** the subject guide,
-   `docs/EVENTS.md` for an event, `docs/API.md` for an export, `README.md`
-   and `ARCHITECTURE.md` when the feature list or a non-goal moved, and
+1. Branch from `main`. Branches are named `kernel/<topic>`.
+2. Run `npm install` and `npm run check` first, so you know the starting
+   state is green.
+3. Write the test first where you can. Tests import from `../src/index.js`.
+   Use a fixed runtime (counter IDs, fixed clock) and a scripted model so
+   journals are reproducible: `fixedRuntime()` and `scriptedModel()`,
+   imported from `../src/testing.js`, and `userMessage(text, { runtime })`
+   ([docs/MODEL-AND-TOOLS.md](docs/MODEL-AND-TOOLS.md#testing-without-a-provider)).
+   For a loop change, write the
+   crash table first: what the next loop call does when the journal ends
+   after each new event.
+4. Make the change by addition.
+5. Update the documents in the same change: the subject guide,
+   `docs/EVENTS.md` for an event, `docs/LOOP.md` for a loop option,
+   `docs/API.md` for an export, the invariants table if a rule changed, and
    `CHANGELOG.md`.
-7. **Run `npm run format`, then `npm run check`** (typecheck, build, tests,
-   format check). Run one file with
-   `npm run build && node --test dist/test/<name>.test.js`.
-8. **Run `npm run pack:check`** when you added a file or a subpath, and
-   confirm it is in the tarball.
-9. **Commit.** The subject is an imperative sentence that says what changed.
-   The body says why: the problem first, then what the change does and what
-   it deliberately leaves to the host, then a `Validation:` line. No tool or
-   assistant attribution lines and no co-author trailers. `git log` shows the
-   style.
+6. Run `npm run format`, then `npm run check`. Run `npm run pack:check` if
+   you added a file or a subpath, and confirm it is in the tarball.
 
-## How to add things
+## Recipes
 
-### A provider
+**An event.** Use a namespaced past-tense name such as
+`browser.navigation.completed`. Decide separately whether it is
+context-visible. Keep the data JSON-serializable, and carry IDs and
+evidence references, not prose claims. For a kernel event: add the name to
+`EVENT_TYPES` in `src/projection.ts`, type its data in `src/protocol.ts`,
+give it a validating builder if hosts append it, and add a row and a data
+table to `docs/EVENTS.md`. Add a test that older readers ignore it
+harmlessly.
 
-- Put normalization and encoding in `src/providers.ts` or a separate adapter
-  package.
-- Preserve stable semantic content as canonical blocks.
-- Preserve unsupported content as a `provider` block or artifact.
-- Record requested model, served model, usage, request ID, latency, stop reason,
-  and provider errors where available, and the upstream provider when the
-  response comes through an aggregator that names it.
-- Say what `inputTokens` contains: use a built-in provider name or set
-  `usage.inputAccounting` to `cache_inclusive` or `cache_exclusive`.
-- Either honour `cache` hints in the encoder or throw when given them.
-- Add fixtures covering text, tools, usage, unusual content, and failure modes.
+**A loop option.** Make it an optional field of `AgentLoopOptions`.
+Validate it up front and throw `TypeError` before anything is journaled.
+Journal what the hook decided or measured, as a new event type or as an
+optional field on the event it describes when a crash must not separate
+the two. Fail closed. Keep no state a resume would need, and test every row
+of the crash table. Give it a row in the options table of `docs/LOOP.md`
+(the docs check requires one) and document its behavior in the guide for
+its subject (`docs/GUARDS.md`, `docs/CUTOFF.md`, `docs/MODEL-AND-TOOLS.md`,
+or `docs/LOOP.md` itself), with its events in `docs/EVENTS.md`, its exports
+in `docs/API.md`, and its crash rows in `docs/internals/CRASH-CASES.md`.
 
-### An event
+**A derived view.** Write a `ProjectionDefinition` (`name`, `version`,
+`initial`, `reduce`). The fold is pure: no I/O, no clock, no mutation of
+the prior state. Return the state unchanged for event types you do not
+know, and count known events whose data you cannot read instead of
+throwing. Use `null` for "no figure", never `0` or `false`. Test a rebuild
+from the events, and a journal with unknown and older events mixed in.
+`telemetryProjection` and `evaluationProjection` are the models.
 
-- Use a namespaced past-tense name such as `browser.navigation.completed`.
-- Decide independently whether it is context-visible.
-- Keep data JSON-serializable.
-- Include causal identifiers and evidence references rather than prose-only
-  claims.
-- For a kernel event: add the name to `EVENT_TYPES` in `src/projection.ts`,
-  type its data in `src/protocol.ts`, give it a validating builder if hosts
-  append it, and add a table row and a data section to `docs/EVENTS.md`.
-- Add a projection test proving older unknown events remain harmless.
+**A provider.** Put normalizing and encoding in `src/providers.ts` or in a
+separate package. Keep shared content as canonical blocks and everything
+else as a `provider` block or an artifact. Record the requested and served
+model, usage, request ID, latency, stop reason, provider errors, and the
+upstream provider when an aggregator names it. Say what `inputTokens`
+contains: use a built-in provider name or set `usage.inputAccounting`.
+Honor `cache` hints in the encoder or throw when given them. Add fixtures
+for text, tools, usage, unusual content, and failures.
 
-### A loop hook
+**An export.** Write a pure function over the session descriptor, its
+events, and its config: no I/O, no Node built-in, no dependency. Validate
+the event chain and throw before inventing a required value. Omit what the
+journal cannot support, leave a named placeholder for content with no
+target form, and count the events that produced no output. Keep
+kernel-specific data under one key in the format's extension area. Add the
+module to `src/index.ts`, a subpath to `package.json` `exports`, a section
+to `docs/API.md`, and a guide. `src/atif.ts` and `docs/EXPORT.md` are the
+model.
 
-- Make it an optional field of `AgentLoopOptions`. Unset, the loop must append
-  exactly the events it did before; leave the pinned digest alone.
-- Validate the option up front and throw `TypeError` before anything is
-  journaled.
-- Journal what the hook decided or measured: as a new event type, or as an
-  optional field on the event it describes when the two must not be
-  separable by a crash. The hook carries the host's policy; the kernel
-  records the fact.
-- Hand the hook a copy of anything it must not edit.
-- Fail closed. A hook that throws or returns a malformed value ends the run
-  `failed` with the message in the journaled outcome.
-- Keep no state in memory that a resume would need. Re-derive it from the
-  journal, and test every row of the crash table.
-- Keep the transcript paired: every tool call has exactly one result in the
-  projected context.
-- Document it in `docs/GUARDS.md`, `docs/EVENTS.md`, and `docs/API.md`.
+## Release
 
-### A projection
+1. Set the version in `package.json` and `package-lock.json`
+   (`npm version --no-git-tag-version X.Y.Z` does both), in `KERNEL_VERSION`
+   in `src/version.ts`, and in the README (the status line and the install
+   command, which pins the tag). `test/version.test.ts` and the docs check
+   fail when one of them is behind.
+2. Add the `CHANGELOG.md` entry. History goes there and nowhere else.
+3. Merge, then tag the merge commit `vX.Y.Z` and push the tag. The tag name
+   is what `npm install github:sagapranav/harness-kernel#vX.Y.Z` resolves.
+4. Never land a change under a version that is already tagged. Bump first.
 
-- Write a `ProjectionDefinition` (`name`, `version`, `initial`, `reduce`).
-  The fold is pure: no I/O, no clock, no mutation of the prior state.
-- Return the state unchanged for event types you do not know. Count known
-  events whose data you cannot read instead of throwing.
-- Represent absence: `null` for "no figure", never `0` or `false`.
-- Raise `version` whenever the state's shape or meaning changes.
-- Test a rebuild from raw events, and a journal with unknown and older events
-  mixed in. `telemetryProjection` and `evaluationProjection` are the models.
+## Commits
 
-### An export
-
-- Write a pure function over the session descriptor, its events, and its
-  config. No I/O, no Node built-ins, no dependency; an exporter that needs a
-  dependency belongs outside the kernel.
-- Validate the input chain. Throw rather than invent a required value.
-- Omit what the journal cannot support. Leave a named placeholder for content
-  with no target form, and count the events that produced no output.
-- Keep kernel-specific data in the format's extension area under one key.
-- Add the module to `src/index.ts`, a subpath to `package.json` `exports`, a
-  section to `docs/API.md`, and a guide with the field mapping and the list
-  of what the format cannot carry. `src/atif.ts` and `docs/EXPORT.md` are the
-  model.
-
-## How to reuse the library in another harness
-
-1. Implement or choose a `JournalStore`.
-2. Choose the remaining artifact, projection, and session catalog ports.
-3. Run `checkHarnessStorage()` against an isolated adapter namespace.
-4. Store one immutable `ImmutableRunConfig` per configuration version.
-5. Normalize provider output into `NormalizedModelResponse`.
-6. Wrap every tool surface behind `ActionExecutor`.
-7. Append user observations with `messageEvent()`.
-8. Pass an application-specific context projector to `runAgentLoop()` when
-   retrieval or inherited state is needed.
-9. Materialize UI, telemetry, and search views with projections.
-10. Use `SessionManager.fork()` only when a separate context window buys
-    isolation or independent evidence.
-11. For asynchronous work, dispatch immutable session references through
-    `WorkQueue` and qualify the adapter with `checkOrchestration()`.
-12. For multi-machine execution, pass a `bindExecutionLease()` journal view to
-    the loop and renew queue plus journal leases before each turn.
-13. For approvals and spend limits, pass `authorizeAction` and `budget` to
-    `runAgentLoop()`; keep the rules, the approval store, and the prices in
-    the host.
-14. Record the starting environment, feedback, and evaluations with the
-    run-record builders, between runs.
+The subject is an imperative sentence that says what changed. The body says
+why: the problem first, then what the change does and what it leaves to the
+host, then a `Validation:` line with the commands you ran. No tool or
+assistant attribution lines and no co-author trailers. `git log` shows the
+style.
 
 ## Pull request checklist
 
-- [ ] The change passes the scope test in `docs/SCOPE.md`.
-- [ ] Raw events remain immutable and forward compatible.
-- [ ] With no new option set, the loop's event sequence is unchanged.
-- [ ] New hooks fail closed, and a hook failure is journaled as the outcome.
-- [ ] New side effects have receipts and idempotency semantics.
-- [ ] New derived state can be rebuilt, and its projection version was raised
-      if its shape changed.
-- [ ] Child results can express no findings; new results can express "not
-      found", "not evaluated", or "unknown" without looking like failure or
-      zero.
-- [ ] Provider-native semantics are not flattened unnecessarily.
-- [ ] New event types are in `EVENT_TYPES` and `docs/EVENTS.md`.
-- [ ] New exports are in `docs/API.md`; a new module has a subpath in
-      `package.json` `exports`.
-- [ ] Public APIs, examples, the subject guide, and `CHANGELOG.md` are updated.
-- [ ] Portable imports do not reach Node-only modules.
-- [ ] Storage/runtime adapter changes pass conformance tests.
-- [ ] Work queue and fenced-journal changes pass orchestration conformance.
-- [ ] `npm run check` passes.
-- [ ] `npm run pack:check` contains the expected public files.
-- [ ] Commit messages say what and why, with no attribution lines.
+Beyond everything above:
+
+- [ ] New side effects have receipts and an idempotency key.
+- [ ] New results can say "not found", "not evaluated", or "unknown"
+      without looking like failure or zero.
+- [ ] A storage, queue, or mailbox adapter change passes the conformance
+      checks.
+- [ ] Public APIs, the examples, the subject guide, and `CHANGELOG.md` are
+      updated together.

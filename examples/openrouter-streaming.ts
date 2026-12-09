@@ -7,7 +7,7 @@
 // Completions endpoint: canonical context encodes with toOpenAIChatInput(),
 // SSE chunks stream through sseJsonEvents() into an accumulator that emits
 // live ModelStreamEvents, and the loop journals only the complete
-// normalized response — streaming is a live projection, not durable state.
+// normalized response. Streaming is a live projection, not durable state.
 import {
   MemoryJournalStore,
   MemorySessionCatalog,
@@ -35,7 +35,9 @@ if (key === undefined || key.length === 0) {
 const config: ImmutableRunConfig = {
   id: "openrouter-streaming-v1",
   version: 1,
-  createdAt: nowIso(),
+  // A literal, not the clock: a config is stored once under its id and
+  // compared whole, so a new timestamp on restart would be a conflict.
+  createdAt: "2026-01-01T00:00:00.000Z",
   provider: {
     provider: "openai-chat",
     model: process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini",
@@ -131,6 +133,9 @@ const outcome = await runAgentLoop({
   journal,
   model,
   actions,
+  // The loop has no turn limit of its own. This is the host's backstop
+  // against a model that keeps calling the tool and never answers.
+  maxTurns: 8,
   modelRetryDelayMs: (_error, attempt) => (attempt <= 2 ? 500 * attempt : null),
   onModelStream: (event) => {
     if (event.type === "text_delta") process.stdout.write(event.text);
