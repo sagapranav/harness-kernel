@@ -4,7 +4,7 @@ The kernel changes by addition. Unless an entry says otherwise, existing
 events, fields, and default behavior are unchanged, and journals written by an
 earlier version read the same.
 
-## 0.3.2 — 2026-12-06
+## 0.3.2 — 2026-12-08
 
 This release makes two failure modes of long-running models recoverable
 inside the loop, and then closes gaps found by reading, probing and adopting
