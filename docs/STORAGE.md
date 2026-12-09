@@ -248,9 +248,27 @@ Write a config with a fixed `id` as a constant, `createdAt` included, and
 give a changed config a new `id`.
 
 A session ID is used once. `sessions.create()` and `sessions.fork()` throw
-when the ID they are given already has a session. Test for that error with
-its guard function, not by its message, which is not part of the contract.
-To find out beforehand, call `getSession(id)`.
+`ImmutableSessionConflictError` when the ID they are given already has a
+session. Creating the same ID twice is refused even with an identical
+descriptor, because the journal already has its first event.
+
+- Test for it with `isImmutableSessionConflictError(error)`, which also
+  recognizes an error thrown by a second copy of the kernel.
+- The error has `sessionId` and, as `cause`, what the adapter threw. Its
+  message is `immutable session conflict: <id>`.
+- The session that is there and its journal are left as they were, and a
+  failed `fork()` appends nothing to the parent. To use that session, read
+  it with `getSession(error.sessionId)`.
+- A config conflict is checked first and throws
+  `ImmutableConfigConflictError`.
+- Only `SessionManager.create()` and `fork()` throw it. A catalog or a
+  journal adapter that is called directly throws its own error.
+
+A process that stops between the descriptor write and the first append
+leaves a descriptor with an empty journal and no `session.started`. A later
+`create()` with that ID throws the same conflict error, unless it writes an
+identical descriptor (the same `createdAt` included), in which case it
+appends the missing `session.started`.
 
 ### Listing sessions
 

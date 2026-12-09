@@ -346,7 +346,7 @@ the test that pins each rule.
 | Every tool call has exactly one result in the context, next to its call                  | Providers reject a transcript with a missing, repeated, or separated result              |
 | A child session owns its journal. No parent event is copied                              | Each journal can be compacted and audited alone; inherited context is computed on demand |
 | Derived views are disposable and never the source of truth                               | Context, telemetry, and indexes are rebuilt from the journal and artifacts               |
-| With none of the opt-in loop options set, a loop call journals the same in every version | Existing sessions gain no event they did not ask for; the scope is below                 |
+| With no opt-in loop options set for a session, a loop call journals as version 0.3.1 did | Sessions gain no event they did not ask for; the scope and exceptions are below          |
 | Hooks fail closed, and a denied or held tool call never executes                         | A broken check, or a loop call without the gate, is never read as permission             |
 | Unknown cost is not zero                                                                 | With `maxCostUsd`, an unpriced call fails the run; telemetry counts it as unpriced       |
 | Every limit is one the host set, and each is measured from the journal                   | The kernel has no limit of its own, and a crash or a new process hands out no allowance  |
@@ -371,12 +371,24 @@ types.
 `recoverMalformedToolCalls` and `continueAfterOutputLimit`. The changelog
 and the test that pins this rule call them the guard options, a wider sense
 than the [glossary](#glossary)'s guards, which are the first two. With none
-of them set and no `ModelCallError` thrown, a loop call appends the same
-events and returns the same outcomes in every version, byte for byte. Pinned
-digests of whole journals hold the loop to this, in
+of them set on any loop call of a session and no `ModelCallError` thrown, a
+loop call appends the events and returns the outcomes that version 0.3.1
+did, byte for byte, with four exceptions:
+
+- A loop call whose signal is aborted when it starts, or becomes aborted
+  during repair ([LOOP.md](LOOP.md#resuming)).
+- A loop call with `maxTurns` unset that reaches 100 turns: it goes on
+  ([LOOP.md](LOOP.md#turn-limit-and-model-call-budget)).
+- Repair of a tool call whose ID a result in the same journal named before
+  any call of that journal carried it
+  ([EVENTS.md](EVENTS.md#tool-call-identity)).
+- Repair of a never-started tool call that carries `inputParseError`, which
+  only a host can have appended to such a journal
+  ([CUTOFF.md](CUTOFF.md#when-a-turn-with-a-malformed-call-ends-early)).
+
+Pinned digests of whole journals hold the loop to this, in
 `test/loop-guards.test.ts` and `test/default-journal.test.ts`. The rule
-covers the default path only. A release may add a field to the events
-written under an option that already existed, and says so in the changelog.
-A fix to the default path is an exception the changelog names; a loop call
-that starts with its signal already aborted is one
-([LOOP.md](LOOP.md#cancelling-a-loop-call)).
+covers the default path only. A journal written with one of the options set
+is outside it: a release may add a field to the events written under an
+option that already existed, and says so in the changelog. Any further
+exception is a fix to the default path that the changelog names.

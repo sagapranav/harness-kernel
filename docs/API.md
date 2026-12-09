@@ -214,23 +214,25 @@ Types only; this module has no code.
 
 ## `/sessions`
 
-| Name                             | Kind     | What it is                                                                              | Guide                                        |
-| -------------------------------- | -------- | --------------------------------------------------------------------------------------- | -------------------------------------------- |
-| `assertChildResult`              | function | Throws when a `ChildResult` is malformed                                                | [LOOP.md](LOOP.md#running-a-child-session)   |
-| `assertRunConfig`                | function | Throws when a config is malformed                                                       | [STORAGE.md](STORAGE.md#the-session-catalog) |
-| `assertSessionDescriptor`        | function | Throws when a session descriptor is malformed                                           | [STORAGE.md](STORAGE.md#the-session-catalog) |
-| `compareSessionOrder`            | function | Compares two sessions in the order `listSessions()` returns them; for adapters          | [STORAGE.md](STORAGE.md#listing-sessions)    |
-| `CreateSessionOptions`           | type     | Options of `SessionManager.create()`: an ID, a purpose, metadata                        | [LOOP.md](LOOP.md#create-options)            |
-| `DEFAULT_SESSION_PAGE_SIZE`      | constant | The page size of `listSessions()` when `limit` is omitted (100)                         | [STORAGE.md](STORAGE.md#listing-sessions)    |
-| `ForkSessionOptions`             | type     | Options of `SessionManager.fork()`: the fork point and whether to link it in the parent | [LOOP.md](LOOP.md#fork-options)              |
-| `ImmutableConfigConflictError`   | class    | Thrown when a config ID already holds a different config; names the fields that differ  | [STORAGE.md](STORAGE.md#the-session-catalog) |
-| `isImmutableConfigConflictError` | function | Says whether a value is an `ImmutableConfigConflictError`, from any copy of the kernel  | [STORAGE.md](STORAGE.md#the-session-catalog) |
-| `MemorySessionCatalog`           | class    | A session catalog kept in memory                                                        | [STORAGE.md](STORAGE.md#the-session-catalog) |
-| `selectSessionPage`              | function | Sorts descriptors and cuts one page of `listSessions()`; for adapters                   | [STORAGE.md](STORAGE.md#listing-sessions)    |
-| `SessionCatalog`                 | type     | The interface that stores session descriptors and configs                               | [STORAGE.md](STORAGE.md#the-session-catalog) |
-| `SessionListOptions`             | type     | Options of `listSessions()`: `limit` and `cursor`                                       | [STORAGE.md](STORAGE.md#listing-sessions)    |
-| `SessionListPage`                | type     | One page of `listSessions()`: the sessions and the cursor of the next page              | [STORAGE.md](STORAGE.md#listing-sessions)    |
-| `SessionManager`                 | class    | Creates, forks and completes sessions, and computes a child's context                   | [LOOP.md](LOOP.md#running-a-child-session)   |
+| Name                              | Kind     | What it is                                                                                  | Guide                                        |
+| --------------------------------- | -------- | ------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `assertChildResult`               | function | Throws when a `ChildResult` is malformed                                                    | [LOOP.md](LOOP.md#running-a-child-session)   |
+| `assertRunConfig`                 | function | Throws when a config is malformed                                                           | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `assertSessionDescriptor`         | function | Throws when a session descriptor is malformed                                               | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `compareSessionOrder`             | function | Compares two sessions in the order `listSessions()` returns them; for adapters              | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `CreateSessionOptions`            | type     | Options of `SessionManager.create()`: an ID, a purpose, metadata                            | [LOOP.md](LOOP.md#create-options)            |
+| `DEFAULT_SESSION_PAGE_SIZE`       | constant | The page size of `listSessions()` when `limit` is omitted (100)                             | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `ForkSessionOptions`              | type     | Options of `SessionManager.fork()`: the fork point and whether to link it in the parent     | [LOOP.md](LOOP.md#fork-options)              |
+| `ImmutableConfigConflictError`    | class    | Thrown when a config ID already holds a different config; names the fields that differ      | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `ImmutableSessionConflictError`   | class    | Thrown by `create()` and `fork()` when the session ID is taken; has `sessionId` and `cause` | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `isImmutableConfigConflictError`  | function | Says whether a value is an `ImmutableConfigConflictError`, from any copy of the kernel      | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `isImmutableSessionConflictError` | function | Says whether a value is an `ImmutableSessionConflictError`, from any copy of the kernel     | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `MemorySessionCatalog`            | class    | A session catalog kept in memory                                                            | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `selectSessionPage`               | function | Sorts descriptors and cuts one page of `listSessions()`; for adapters                       | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `SessionCatalog`                  | type     | The interface that stores session descriptors and configs                                   | [STORAGE.md](STORAGE.md#the-session-catalog) |
+| `SessionListOptions`              | type     | Options of `listSessions()`: `limit` and `cursor`                                           | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `SessionListPage`                 | type     | One page of `listSessions()`: the sessions and the cursor of the next page                  | [STORAGE.md](STORAGE.md#listing-sessions)    |
+| `SessionManager`                  | class    | Creates, forks and completes sessions, and computes a child's context                       | [LOOP.md](LOOP.md#running-a-child-session)   |
 
 ## `/providers`
 

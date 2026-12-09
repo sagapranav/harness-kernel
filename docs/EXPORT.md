@@ -425,8 +425,9 @@ rule in
 [What a child inherits](LOOP.md#what-a-child-inherits): a child forked
 inside a parent's tool call does not inherit the assistant message that
 issued the call, unless the child's own journal answers that call. The
-copied steps of the export are then exactly the inherited part of the
-child's first context. It returns an empty list for a root session.
+copied steps of the export are then the inherited messages the child's
+model is shown; a placeholder that the child's own answer replaces is not
+among them. It returns an empty list for a root session.
 
 Copied steps carry the message's `createdAt` as `timestamp` and its ID in
 `extra.harness_kernel.message_id`. They have no metrics.

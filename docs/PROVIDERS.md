@@ -474,21 +474,28 @@ message and keeps the results in order.
 ### Empty assistant messages
 
 A journal can hold an assistant message with nothing to send: a model call
-that was aborted before any output, a reply that ended with none, or a
-message whose only content is reasoning the target provider does not take
-back. Providers reject an empty assistant message, so the encoders leave it
-out of the request. Such a message has no tool call, so no tool result
-depends on it. The journal and the context keep the message.
+that was aborted before any output, a reply that ended with none, a message
+whose blocks are all empty text, or a message whose only content is
+reasoning the target provider does not take back. Providers reject an empty
+assistant message, so the encoders leave it out of the request. Such a
+message has no tool call, so no tool result depends on it. The journal and
+the context keep the message.
 
-| Encoder               | Leaves out an assistant message that                                            |
-| --------------------- | ------------------------------------------------------------------------------- |
-| `toAnthropicInput()`  | Encodes to nothing: no content blocks, or only reasoning it cannot send back    |
-| `toOpenAIInput()`     | Encodes to nothing: no content blocks, or only reasoning it cannot send back    |
-| `toOpenAIChatInput()` | Has no content blocks. One with blocks and no text is sent with `content: null` |
+| Encoder               | Leaves out an assistant message that                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------------ |
+| `toAnthropicInput()`  | Has no blocks, only empty text, or only reasoning it cannot send back                            |
+| `toOpenAIInput()`     | Has no blocks, only empty text, or only reasoning it cannot send back                            |
+| `toOpenAIChatInput()` | Has no blocks or only empty text. One with blocks and no text block is sent with `content: null` |
 
-Only assistant messages are left out. A message of another role that
-encodes to nothing is the host's to fix: `toAnthropicInput()` throws
-`Anthropic messages cannot be empty` for it.
+An empty text block beside other blocks does not get a message left out.
+When every message is left out, the result holds no messages and nothing is
+thrown: `toAnthropicInput()` returns `messages: []` beside its `system`, and
+the two OpenAI encoders return an empty list.
+
+This rule leaves out assistant messages only. A user message with no blocks
+is the host's to fix: `toAnthropicInput()` throws
+`Anthropic messages cannot be empty` for it, `toOpenAIChatInput()` sends it
+with `content: ""`, and `toOpenAIInput()` produces no item for it.
 
 An encoder you write yourself has to do the same: skip an assistant message
 that encodes to nothing. A loop call that was cancelled during a model call

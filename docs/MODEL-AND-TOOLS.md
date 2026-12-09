@@ -589,12 +589,18 @@ Every field of a scripted reply is optional:
   model object lives; pass `recordSeen: false` for a long script whose
   contexts no assertion reads, and `seen` stays empty.
 - The telemetry's `provider` and `model` come from the request's config. The
-  reply is not validated, and the abort signal is ignored.
+  abort signal is ignored.
+- What a reply holds is not validated; what an entry is, is. An entry that
+  is not a string, an object or a function throws `TypeError` when the
+  model is made, and a function that returns none of them throws it at that
+  model call, which the loop journals like any thrown model call.
 - `userMessage()` is not a stand-in: it is exported from the package root.
   Pass it `{ runtime }` when a test compares whole journals
   ([EVENTS.md](EVENTS.md#messageappended)).
 - `fixedRuntime()` hashes with real SHA-256. Each call returns a new counter,
   so pass one instance to the storage, the `SessionManager`, the loop and
   the helpers of a test. Journals are then the same from run to run as long
-  as the tools of a turn finish in the same order. Its IDs repeat across instances and processes: use
-  it in tests only. The default `now` is exported as `FIXED_RUNTIME_NOW`.
+  as the tools of a turn finish in the same order. Its IDs repeat across
+  instances and processes: use it in tests only. It takes `{ now }` and
+  throws `TypeError` for a bare timestamp string and for a key it does not
+  have. The default `now` is exported as `FIXED_RUNTIME_NOW`.

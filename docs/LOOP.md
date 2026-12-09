@@ -181,11 +181,12 @@ of the limits a host sets
 
 ### The session has to exist
 
-The loop reads and appends under `sessionId` and checks nothing else about
-it. Under an ID that no session was created with, a loop call makes a model
-call with an empty context and leaves a journal with no `session.started`.
-Create the session first, with `sessions.create()` or `sessions.fork()`. To
-check an ID, ask the catalog of the storage bundle:
+The loop reads and appends under `sessionId` and does not check that a
+session was created with it. An ID with an empty journal gets a model call
+with an empty context (plus what `project` adds), and its journal then has
+no `session.started`. Create the session first, with `sessions.create()` or
+`sessions.fork()`, when anything reads that event or the session catalog.
+To check an ID, ask the catalog of the storage bundle:
 `storage.sessions.getSession(id)` returns `null` for an unknown session ID,
 and `getConfig(id)` returns `null` for an unknown config ID.
 
@@ -319,16 +320,17 @@ the budget is `status === "limited"` with `kind` one of `cost`, `tokens`,
 
 ### Cancelling a loop call
 
-The loop reads `signal` before each turn, and before repair starts a tool
-call or consults the gate. What an abort does depends on when it arrives.
+The loop reads `signal` before each turn, and repair reads it before every
+step that would call a host function. What an abort does depends on when it
+arrives.
 
-| The signal is aborted               | What the loop call does                                                                 |
-| ----------------------------------- | --------------------------------------------------------------------------------------- |
-| Before the loop call starts         | Starts no tool call, asks no gate, makes no model call; returns `cancelled`, `turns: 0` |
-| While repair is running a tool call | Lets that call finish and appends its result, starts no other; returns `cancelled`      |
-| While tool calls are running        | Lets the turn finish with its receipts and results, then returns `cancelled`            |
-| While waiting to retry a model call | Ends the wait at once and returns `cancelled`                                           |
-| During a model call                 | Whatever the invoker makes of it: a reply marked `aborted`, or a thrown error           |
+| The signal is aborted               | What the loop call does                                                             |
+| ----------------------------------- | ----------------------------------------------------------------------------------- |
+| Before the loop call starts         | Calls no host function and makes no model call; returns `cancelled` with `turns: 0` |
+| While repair is running a tool call | Lets that call finish and appends its result, starts no other; returns `cancelled`  |
+| While tool calls are running        | Lets the turn finish with its receipts and results, then returns `cancelled`        |
+| While waiting to retry a model call | Ends the wait at once and returns `cancelled`                                       |
+| During a model call                 | Whatever the invoker makes of it: a reply marked `aborted`, or a thrown error       |
 
 The signal is also passed to the invoker and the executor. A model call that
 returns a reply with stop reason `aborted` ends the loop call `cancelled`,
@@ -336,6 +338,10 @@ with the partial message journaled. A model call that throws because of the
 abort ends it `failed` with the thrown message, and the retry hook is not
 consulted. To get `cancelled` for a user's cancel, write the invoker as in
 [Cancelling a model call](MODEL-AND-TOOLS.md#cancelling-a-model-call).
+
+An aborted loop call calls no host function during repair.
+[Resuming](#resuming) lists what it still writes and when it returns an
+outcome other than `cancelled`.
 
 ### What a loop call journals
 
@@ -370,6 +376,11 @@ finds:
 | A tool call the gate is holding                            | Consults the gate again; without a gate, checkpoints again        | `authorizeAction` with the answer            |
 | `run.completed` with any outcome except `completed`        | Goes on to the next turn                                          | Whatever the outcome called for              |
 | `run.completed` with `completed`, nothing appended since   | Calls the model again on the same context                         | A new message first, or no loop call at all  |
+
+One never-started call is not run: a call whose arguments did not parse
+(it carries `inputParseError`). Without `recoverMalformedToolCalls` the
+loop call returns `failed` for it
+([CUTOFF.md](CUTOFF.md#when-a-turn-with-a-malformed-call-ends-early)).
 
 A started tool call is never run a second time; it has to be reconciled. The
 `reconcileAction` hook receives the `ActionInvocation` and, when one was
@@ -428,14 +439,30 @@ tool call that was journaled and never started: a tool call the model
 already issued is completed. It then returns `limited` with `turns: 0` and
 makes no model call.
 
-The abort signal is the exception. A loop call that starts with its signal
-already aborted does not execute a never-started tool call and does not
-consult the gate. It returns `cancelled` with `turns: 0` and leaves the call
-for the next loop call. An abort that arrives while repair is running one
-call stops repair before the next call starts. Repair that only appends to
-the journal is still made: the result message of a receipt that has none
-and, when those options are set, the error result of a cut-off tool call
-and the continue message.
+The abort signal is the exception. A loop call whose signal is aborted when
+it starts, or becomes aborted during repair, calls no host function from
+then on: not `reconcileAction`, not a `message` function of the cut-off
+options, not the gate, not the executor. Repair ends at the first step that
+would need one of them, the loop call returns `cancelled` with `turns: 0`,
+and the next loop call repairs the rest. An abort that arrives while repair
+is running one call lets that call finish and stops repair before the next.
+
+Repair that needs no host function and comes before that step is still
+written:
+
+- the result message of a receipt that has none;
+- the result of a call the gate had already denied;
+- the marker of a model call that was interrupted;
+- under the cut-off options, the error result of a malformed call and the
+  continue message, when their wording is a fixed string or the default.
+
+Calls are settled in the order the model issued them. A journaled denial or
+hold that stands after the first call that needs the executor is therefore
+written by the next loop call. A repair outcome that needs no host function
+is returned in place of `cancelled`: an action with no receipt and no
+`reconcileAction` still ends the loop call `checkpointed`, a finished turn
+whose outcome was lost still gets that outcome, and a cut-off bound that is
+reached still returns `limited`.
 
 Repair appends a result where the journal ends, so a turn that a later loop
 call finished can hold its results in an order other than the one the model
@@ -481,6 +508,7 @@ parent's `reconcileAction` calls it again.
 import {
   EVENT_TYPES,
   eventData,
+  isImmutableSessionConflictError,
   runAgentLoop,
   userMessage,
   type ActionExecutor,
@@ -491,13 +519,11 @@ import {
   type JournalEvent,
   type JournalStore,
   type ModelInvoker,
-  type SessionCatalog,
   type SessionManager,
 } from "@sagapranav/harness-kernel";
 
 export interface ChildHost {
   journal: JournalStore;
-  catalog: SessionCatalog; // `storage.sessions`
   sessions: SessionManager;
   childConfig: ImmutableRunConfig;
   model: ModelInvoker;
@@ -521,14 +547,17 @@ export async function runChildFor(
   invocation: ActionInvocation,
   task: string,
 ): Promise<ActionReceipt> {
-  // 1. Get or create. The ID names this tool call and survives a crash.
+  // 1. Create, or find. The ID names this tool call and survives a crash.
   const childId = `child_${invocation.idempotencyKey}`;
-  if ((await host.catalog.getSession(childId)) === null) {
+  try {
     await host.sessions.fork(invocation.sessionId, host.childConfig, {
       id: childId,
       purpose: "Sub-agent for one tool call",
       linkInParent: false,
     });
+  } catch (error) {
+    // The child of this call is already there: an earlier attempt forked it.
+    if (!isImmutableSessionConflictError(error)) throw error;
   }
 
   // 2. Append the task only if the child has no message yet.
@@ -606,11 +635,12 @@ What each part is for:
 
 - **The child ID comes from `invocation.idempotencyKey`.** The key names this
   one tool call and is the same after a crash, so the child of a call can be
-  found again. The call ID alone can repeat on a later turn. `create()` and
-  `fork()` throw for an ID that already has a session
-  ([STORAGE.md](STORAGE.md#the-session-catalog)), so the recipe asks the
-  catalog first. `SessionWorkDispatcher.forkAndDispatch()` does the same for
-  a child it dispatches to a worker ([ORCHESTRATION.md](ORCHESTRATION.md)).
+  found again. The call ID alone can repeat on a later turn. `fork()` throws
+  `ImmutableSessionConflictError` for an ID that already has a session and
+  writes nothing ([STORAGE.md](STORAGE.md#the-session-catalog)), so the
+  recipe forks and takes that error to mean the child is there.
+  `SessionWorkDispatcher.forkAndDispatch()` reuses an existing child by
+  itself ([ORCHESTRATION.md](ORCHESTRATION.md)).
 - **`linkInParent: false`.** The loop is the only writer of the parent's
   journal during a loop call. A `child.started` append from the executor
   would make the loop's next append fail with `JournalConflictError`. The
@@ -679,6 +709,11 @@ everything inherited is shown:
 | `omittedMessageIds`     | Inherited messages left out: the assistant message and its results |
 | `trimmedMessageIds`     | Inherited messages shown as a copy without their unanswered calls  |
 
+Both lists are counted against the whole lineage, so a grandchild also names
+what its parent left out. A copy keeps the message's text, the calls that
+have a result, and the reasoning before or between them. Reasoning left at
+the end of a copy is dropped, so a copy never ends in a reasoning block.
+
 What a few fork points give:
 
 | Fork point                                      | The child inherits                                                         |
@@ -688,16 +723,23 @@ What a few fork points give:
 | While the gate holds a call of the turn         | That turn with the held call's placeholder as its result                   |
 | The parent's first event                        | Nothing                                                                    |
 
-Five consequences:
+Six consequences:
 
 - A child that does not answer its spawn call does not see the text the
   parent's model wrote in the spawning message ("I will delegate this"). Put
   what the child needs in its task.
-- A call is judged against the session that projects. A result counts when
-  it is in what that session inherits or in its own journal that the model
-  still sees. A grandchild forked before its parent answered the call does
-  not inherit the answer, and a child whose own compaction has summarized
-  its answer away no longer counts as having answered.
+- Lineage is resolved one level at a time: a grandchild inherits what its
+  parent's model was shown at the fork point, which includes the answers
+  the parent wrote in its own journal before that point. A result counts
+  for an inherited call when it follows the call on the way down: in the
+  journal of the child forked inside the call, in that of a session in
+  between (each up to the next fork point), or in the projecting session's
+  own journal where its model still sees it.
+- So a grandchild forked before its parent answered the call does not
+  inherit the answer. A grandchild that answers the call itself is shown
+  the call with its own result, even though its parent's model was not
+  shown that call at the fork point. A child whose own compaction has
+  summarized its answer away no longer counts as having answered.
 - A placeholder stands for a held call's result only while the call is
   held. A child forked between two loop calls of the parent, while a call
   is held, inherits the turn with the placeholder and keeps it after the
@@ -710,10 +752,25 @@ Five consequences:
   never left out, the parent's projection does not change, and no journal
   is written.
 
-`sessions.inheritedMessages(child.id)` returns the inherited part alone,
-judged against everything the child has journaled, whatever the child has
-compacted since. `omitUnansweredToolCalls(messages, options)` applies the rule to one
-list of messages, for a host that assembles a child's context itself:
+`sessions.inheritedMessages(child.id)` returns the inherited part of what
+`sessions.project(child.id)` shows, taken before any compaction of the
+child's own. For a child that has not compacted, these are the messages of
+the projection that are not the child's own, in order. They are not always
+its first messages: when the child answers a call the gate was holding at
+the fork point, the answer stands where the placeholder stood, ahead of
+later inherited results, and the placeholder is not in the inherited part.
+
+**Known limitation: compacting a child that answered an inherited call.**
+`compactionBoundaryError()` reads one journal, so it knows nothing of a call
+the child inherited. In a child that answers an inherited call itself, it
+reports a boundary before that answer as safe, and the boundary is not: an
+`including_inherited` compaction leaves the result without its call, and a
+`local` one puts the summary between the call and its result. Choose a
+boundary at or after the child's own answer; from there on both scopes are
+safe.
+
+`omitUnansweredToolCalls(messages, options)` applies the rule to one list of
+messages, for a host that assembles a child's context itself:
 
 | Option                  | Meaning                                                                                    |
 | ----------------------- | ------------------------------------------------------------------------------------------ |

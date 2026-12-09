@@ -24,15 +24,15 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 
 | Source file            | Lines | What it owns                                                                   | Tests                                            | Guide                     |
 | ---------------------- | ----- | ------------------------------------------------------------------------------ | ------------------------------------------------ | ------------------------- |
-| `src/protocol.ts`      | 621   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
-| `src/events.ts`        | 610   | The data type of every kernel event, `eventData()`                             | `events`                                         | EVENTS.md                 |
+| `src/protocol.ts`      | 624   | Every shared type: messages, events, config, receipts, outcomes. No code       | All                                              | EVENTS.md, API.md         |
+| `src/events.ts`        | 722   | The data type of every kernel event, `eventData()`                             | `events`                                         | EVENTS.md                 |
 | `src/journal.ts`       | 217   | `JournalStore`, the memory journal, chain validation                           | `journal-artifacts`                              | STORAGE.md                |
-| `src/projection.ts`    | 765   | `EVENT_TYPES`, the status constants, `projectContext()`, compaction, the fold  | `projection-sessions`, `fork`                    | CONCEPTS.md, EVENTS.md    |
-| `src/loop.ts`          | 4,575 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | The eight loop test files listed below           | The loop guides below     |
-| `src/providers.ts`     | 2,466 | Normalizers, encoders, cache hints, the stream accumulator                     | `providers`, `cache`                             | PROVIDERS.md, CACHING.md  |
+| `src/projection.ts`    | 827   | `EVENT_TYPES`, the status constants, `projectContext()`, compaction, the fold  | `projection-sessions`, `fork`                    | CONCEPTS.md, EVENTS.md    |
+| `src/loop.ts`          | 4,710 | `runAgentLoop()`, crash recovery, the gate, the budget, cut-off recovery       | The eight loop test files listed below           | The loop guides below     |
+| `src/providers.ts`     | 2,495 | Normalizers, encoders, cache hints, the stream accumulator                     | `providers`, `cache`                             | PROVIDERS.md, CACHING.md  |
 | `src/telemetry.ts`     | 513   | `telemetryProjection`, `cacheUsage()`                                          | `cache`, `loop-guards`                           | TELEMETRY.md, CACHING.md  |
 | `src/fingerprint.ts`   | 164   | The context fingerprint                                                        | `loop-guards`                                    | TELEMETRY.md              |
-| `src/sessions.ts`      | 906   | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`, `fork` | STORAGE.md, LOOP.md       |
+| `src/sessions.ts`      | 1,229 | `SessionManager` (create, fork, complete, project), `SessionCatalog`           | `projection-sessions`, `storage-runtime`, `fork` | STORAGE.md, LOOP.md       |
 | `src/artifacts.ts`     | 102   | `ArtifactStore` and the memory store                                           | `journal-artifacts`                              | STORAGE.md                |
 | `src/storage.ts`       | 60    | The storage bundle, profiles, `createMemoryStorage()`                          | `storage-runtime`                                | STORAGE.md                |
 | `src/conformance.ts`   | 1,298 | The conformance checks for every port                                          | `storage-runtime`, `orchestration`, `mailbox`    | STORAGE.md                |
@@ -44,7 +44,7 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 | `src/mailbox.ts`       | 561   | `MailboxStore`, `receiveMailbox()`, `waitForMailbox()`                         | `mailbox`                                        | MAILBOX.md                |
 | `src/record.ts`        | 664   | Builders for the four record events, `evaluationProjection`                    | `record`                                         | RECORD.md                 |
 | `src/atif.ts`          | 1,144 | `toAtifTrajectory()`                                                           | `atif`                                           | EXPORT.md                 |
-| `src/testing.ts`       | 348   | `scriptedModel()` and `fixedRuntime()`, for tests and examples                 | `testing`                                        | MODEL-AND-TOOLS.md        |
+| `src/testing.ts`       | 428   | `scriptedModel()` and `fixedRuntime()`, for tests and examples                 | `testing`                                        | MODEL-AND-TOOLS.md        |
 | `src/version.ts`       | 8     | `KERNEL_VERSION`                                                               | `version`                                        | API.md                    |
 | `src/node/*.ts`        | 1,335 | Filesystem adapters, `createFileStorage()`, the viewer. The only `node:` users | The four file-adapter test files listed below    | STORAGE.md, INSPECTING.md |
 
@@ -52,12 +52,12 @@ and guides in `docs/`. Grep the large files; do not read them whole.
 `src/node.ts` re-exports `src/node/`. A test named `x` is `test/x.test.ts`.
 
 - **Loop tests.** `loop-guards` (3,231 lines: the gate, the budget, the
-  pinned default journal), `loop-cutoff` (1,661), `loop-additions` (1,634:
+  pinned default journal), `loop-cutoff` (1,783), `loop-additions` (1,634:
   `ModelCallError`, the approval key, the `message` options, the budget
-  before retries), `loop-telemetry` (935), `loop-paths` (1,122: the abort
+  before retries), `loop-telemetry` (935), `loop-paths` (1,381: the abort
   signal and crash rows), `tool-calls` (1,051: `projectToolCalls()`),
   `default-journal` (565: seven more pinned journals and the gate journal),
-  and `fork` (1,098: children forked inside a turn).
+  and `fork` (1,754: children forked inside a turn).
 - **Loop guides.** `docs/LOOP.md` (options, outcomes, resuming, children),
   `docs/MODEL-AND-TOOLS.md` (the invoker, the executor, ending a run from a
   tool), `docs/CUTOFF.md`, `docs/GUARDS.md`, and

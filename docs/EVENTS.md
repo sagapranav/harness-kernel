@@ -47,7 +47,7 @@ use `eventData()`.
 
 `eventData(event, type)` returns the event's data typed for that event type,
 or `null` when the event is of another type or its data does not have that
-type's required fields:
+type's shape:
 
 ```ts
 import {
@@ -67,8 +67,30 @@ export function requestedApprovalKeys(events: JournalEvent[]): string[] {
 }
 ```
 
-The check is shallow: required fields and their kinds, with extra fields
-ignored. It returns the event's own data object, not a copy.
+It returns the event's own data object, not a copy. The check guards
+against a mistyped read; it is not a substitute for the `assert...`
+functions. What it checks:
+
+- Every field the type names, required or optional, is of the right kind,
+  down to the nested records the kernel writes (a message, an invocation
+  and its call, a receipt, an outcome, telemetry, a `failure` record, a
+  session descriptor) and the members of lists.
+- An outcome's `turns` is a non-negative safe integer, and the figures of
+  `budget.exceeded` are not negative.
+- The receipt of an `action.completed` names the event's invocation.
+
+What it does not check:
+
+- The blocks inside a message's or a receipt's `content`, and the fields of
+  an artifact reference.
+- `metadata`, `providerMetadata`, `request` and `failure.detail`, beyond
+  being an object where one is required.
+- Whether a string is non-empty, a timestamp parses, or any other number is
+  in range.
+- Stop reasons and limit kinds, beyond being strings: a value a later
+  version adds still reads.
+- Fields the type does not name. They are ignored, so an event from a newer
+  writer still reads.
 
 - **It never throws.** An event of another type, a host event that reuses a
   kernel type name with other data, a damaged event, and an event whose
@@ -235,8 +257,10 @@ package root:
 `createdAt` come from `runtime` (default `defaultRuntime`), so pass the
 runtime the journal and the loop were given. `metadata` becomes the
 message's `metadata`. It throws `TypeError` for a `text` that is not a
-string, for a second argument that is not an options object (a runtime
-passed bare is refused), and for a `metadata` that is not an object.
+string or is empty, for a second argument that is not an options object (a
+runtime passed bare and an array are refused), for an option key it does
+not have, for a `runtime` without `createId` and `nowIso` functions, and
+for a `metadata` that is not an object.
 
 #### Message metadata the loop writes
 
@@ -517,11 +541,15 @@ text as content and `metadata: { thrown: true }`. What a host does with
 A tool call ID identifies a call only within the assistant message that
 issued it. Providers may reuse IDs from turn to turn (`call_0` on every
 turn), so the kernel never treats a call ID as unique across a journal.
-Readers follow the same two rules:
+Readers follow the same three rules:
 
+- A `tool_call` block always starts a new call. Nothing journaled for its
+  ID before it applies to it.
 - A fact recorded by call ID (a `tool_result`, an `authorization.decided`, an
   `authorization.requested`) belongs to the most recent issuance of that ID
-  before it in the journal.
+  before it in the journal. One that names an ID before any call of that
+  journal carried it belongs to no call of that journal: a child's own
+  answer to a call it inherited is such a fact.
 - A fact that names an `invocationId` belongs to the call that action
   executed. `invocationId` is always unique.
 

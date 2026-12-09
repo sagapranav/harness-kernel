@@ -127,18 +127,21 @@ and before the turn's results are: an `authorizeAction` hook that throws, a
 settling a turn a crash left. In each case the loop first appends the error
 result of every malformed call of the turn. Those results then come before
 the results of the turn's other calls, whatever the order the model issued
-them in, and the other calls are left for the next loop call.
+them in, and the other calls are left for the next loop call. One case
+writes nothing: a loop call that is already aborted when it reaches the
+turn calls no host function ([LOOP.md](LOOP.md#resuming)), so when `message`
+is a function the results are not worded and the malformed calls wait for
+the next loop call.
 
-This matters because of what an unanswered malformed call is. The option is
-what makes the loop treat a journaled `inputParseError` as "do not run": a
-loop call without the option executes a call that has no result yet, with
-`input: { raw }`. Answering the malformed calls before returning closes that
-door for every ending the loop controls.
-
-**Known limitation.** One window stays open. If the process dies between
-the assistant message and the turn's results, and the next loop call runs
-without `recoverMalformedToolCalls`, that loop call executes the malformed
-call. Keep the option set for the life of a session that uses it.
+A malformed call is never run, with or without the option. A loop call
+without `recoverMalformedToolCalls` that finds a never-started call with
+`inputParseError` and no result ends
+`{ status: "failed", turns: 0, error: "tool call <id> has invalid JSON arguments: <parse error>" }`.
+It does so before the gate is asked and before any call of the turn runs,
+and every loop call does the same until one with the option answers the
+call. So keep the option set on every later loop call of a session that
+uses it. Answering the malformed calls before returning, as above, leaves
+nothing for such a loop call to stop at.
 
 ### Sending the malformed call back to the provider
 
@@ -273,13 +276,20 @@ if (outcome.status === "limited") {
 
 The streak is counted from the journal, so a host that runs the loop in
 slices (`maxTurns: 2` at a time, or one checkpoint after another) gets one
-allowance across the slices, and a crash in the middle changes nothing. Both
-options count the same streak and each applies its own `maxConsecutive`, so a
-model that alternates between a cut-off call and a cut-off answer reaches a
-bound too, when both options have one. `maxTurns` and `budget` apply as
-usual when they are set: a cut-off turn is a turn, and its model call is
-counted and priced like any other. The model is told of none of these
-limits ([GUARDS.md](GUARDS.md#the-model-does-not-see-the-limits)).
+allowance across the slices, and a crash in the middle changes nothing.
+
+The two options share one streak: it counts the cut-off turns of both kinds.
+Each option's `maxConsecutive` applies to turns of its own kind only. A
+model that alternates between a cut-off call and a cut-off answer therefore
+reaches a bound too, at the next turn of a kind that has one. When only one
+option sets a bound, a turn of that kind ends the loop call once that many
+cut-off turns of either kind came directly before it, and a turn of the
+other kind is always answered.
+
+`maxTurns` and `budget` apply as usual when they are set: a cut-off turn is
+a turn, and its model call is counted and priced like any other. The model
+is told of none of these limits
+([GUARDS.md](GUARDS.md#the-model-does-not-see-the-limits)).
 
 An invalid option throws `TypeError` before anything is appended: a
 `maxConsecutive` that is not a non-negative integer, a `message` that is

@@ -125,9 +125,9 @@ hook, which is an addition.
   they are.
 - **Opt-in behavior.** A new loop feature does nothing unless the host sets
   its option. With none of the opt-in loop options set, a loop call
-  journals and returns the same in every release
-  ([CONCEPTS.md](CONCEPTS.md#invariants) has the exact rule and names the
-  options).
+  journals and returns what version 0.3.1 did
+  ([CONCEPTS.md](CONCEPTS.md#invariants) has the exact rule, its
+  exceptions, and the options).
 - **Fail loud.** A new encoder path either encodes or throws. A new hook that
   throws ends the loop call `failed` with the error journaled.
 - **Absence is representable.** A new result type can say "nothing found" or

@@ -98,8 +98,9 @@ Four properties follow from how those steps are written.
   changes nothing. `maxTurns` is the one deliberate exception: it bounds a
   single loop call.
 - **Opt-in options.** The gate, the budget, and the other additions do
-  nothing until set, and with none set a loop call journals the same in every release
-  ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the exact rule, and
+  nothing until set, and with none set a loop call journals what version
+  0.3.1 did ([docs/CONCEPTS.md](docs/CONCEPTS.md#invariants) has the exact
+  rule and its exceptions, and
   [docs/internals/INVARIANTS.md](docs/internals/INVARIANTS.md) every rule
   with the test that pins it).
   Each is a host hook or flag plus journaled facts: the loop records what
